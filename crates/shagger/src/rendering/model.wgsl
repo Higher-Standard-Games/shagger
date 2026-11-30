@@ -46,7 +46,7 @@ struct DynamicLights {
 struct Globals {
     view_proj: mat4x4f,
     eye: vec4f,
-    // z: diffuse model (0 Lambert, 1 Burley); x, y unused
+    // x: specular probe intensity, y: max roughness mip, z: diffuse model (0 Lambert, 1 Burley)
     image: vec4f,
     lights: array<Light, 4>,
     fog: Fog,
@@ -89,6 +89,8 @@ struct Material {
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
+@group(0) @binding(1) var specular_probe: texture_cube<f32>;
+@group(0) @binding(2) var probe_sampler: sampler;
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var<storage, read> joints: array<mat4x4f>;
 @group(2) @binding(0) var base_texture: texture_2d<f32>;
@@ -368,6 +370,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let brdf = environment_brdf(n_dot_v, roughness);
             let reflectance = f0 * brdf.x + vec3f(brdf.y);
             color += reflection_fill(r, roughness) * draw.reflection.rgb * reflectance * draw.reflection.w * energy;
+        } else if globals.image.x > 0.0 {
+            // The supplied mip chain is prefiltered in linear light with
+            // perceptual roughness spaced uniformly from zero to one.
+            let r = reflect(-v, n);
+            let radiance = textureSampleLevel(specular_probe, probe_sampler, r, clamp(roughness, 0.0, 1.0) * globals.image.y).rgb;
+            let reflectance = f0 * lookup.x + vec3f(lookup.y);
+            color += radiance * reflectance * globals.image.x * energy;
         }
     }
     // The material's emissive: emissiveColor times its texture, which
