@@ -82,7 +82,7 @@ struct Material {
     base_color: vec4f,
     // x: metallic, y: roughness, z: 1 unlit, w: alpha
     params: vec4f,
-    // x: 1 with a normal map, y: 1 with two-sided lighting.
+    // x: 1 with a normal map, y: 1 with two-sided lighting, z: lightmap range (0 off).
     maps: vec4f,
     // rgb: emissiveColor, w: 1 with an emissive texture.
     emissive: vec4f,
@@ -97,6 +97,7 @@ struct Material {
 @group(2) @binding(3) var normal_texture: texture_2d<f32>;
 @group(2) @binding(4) var metallic_roughness_texture: texture_2d<f32>;
 @group(2) @binding(5) var emissive_texture: texture_2d<f32>;
+@group(2) @binding(6) var lightmap_texture: texture_2d<f32>;
 
 // Babylon's cotangent_frame (bumpFragmentFunctions): the tangent frame from
 // the screen-space derivatives of the position and the texture coordinates.
@@ -121,6 +122,7 @@ struct VertexIn {
     @location(0) position: vec3f,
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,
+    @location(5) lightmap_uv: vec2f,
 };
 
 struct VertexOut {
@@ -131,6 +133,7 @@ struct VertexOut {
     // The vertex as the model stores it, before skin and world
     // (Babylon's positionUpdated).
     @location(3) model_position: vec3f,
+    @location(4) lightmap_uv: vec2f,
 };
 
 struct SkinIn {
@@ -156,6 +159,7 @@ fn shade_vertex(in: VertexIn, model: mat4x4f) -> VertexOut {
     // transpose would.
     out.normal = (model * vec4f(in.normal, 0.0)).xyz;
     out.uv = in.uv;
+    out.lightmap_uv = in.lightmap_uv;
     out.model_position = in.position;
     return out;
 }
@@ -274,6 +278,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let bump = textureSample(normal_texture, base_sampler, in.uv).xyz * 2.0 - 1.0;
     let metal_rough = textureSample(metallic_roughness_texture, base_sampler, in.uv);
     let emissive_texel = textureSample(emissive_texture, base_sampler, in.uv).rgb;
+    let lm_dx = dpdx(in.lightmap_uv);
+    let lm_dy = dpdy(in.lightmap_uv);
     let ripple = pole_ripple(in);
     let frame = cotangent_frame(normalize(in.normal), in.world_position, in.uv, NORMAL_MAP_SIGNS);
     let albedo_color = select(material.base_color.rgb, draw.tint.rgb, draw.tint.w > 0.5);
@@ -347,6 +353,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // lookup y is the fit's scale plus bias).
         let lookup = environment_brdf(n_dot_v, roughness);
         let energy = vec3f(1.0) + f0 * (1.0 / max(lookup.x + lookup.y, 1e-3) - 1.0);
+        // A static bake replaces diffuse only; never apply the same direct
+        // lighting twice. Unmapped primitives follow the original path.
+        if material.maps.z > 0.0 && all(in.lightmap_uv >= vec2f(0.0)) {
+            let encoded = textureSampleGrad(lightmap_texture, base_sampler, in.lightmap_uv, lm_dx, lm_dy).rgb;
+            diffuse = pow(encoded, vec3f(2.2)) * material.maps.z;
+        }
         color = diffuse * albedo * (1.0 - metallic) + specular * energy;
         // A reflection texture with no irradiance (its spherical polynomial
         // is empty): specular only, the fill along the reflected view ray,
