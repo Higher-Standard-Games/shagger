@@ -21,6 +21,7 @@ pub mod model_renderer;
 pub mod model_stage;
 pub mod offscreen;
 pub mod player_outline_smoothing;
+pub mod reflection_probe;
 pub mod render_toggles;
 pub mod render_vars;
 pub mod sky_renderer;

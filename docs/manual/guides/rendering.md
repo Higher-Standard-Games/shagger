@@ -51,6 +51,12 @@ Supply diffuse direct + indirect irradiance without receiver albedo, encoded per
 
 This path is independent of BSP lighting and requires explicit opt-in by the caller. A model without a lightmap needs no asset or application changes.
 
+## Optional specular environment probe
+
+`rendering::reflection_probe::SpecularProbe` contains a prefiltered cubemap in engine coordinates. Supply linear RGB floats for faces `+X, -X, +Y, -Y, +Z, -Z`, top-down rows, with a power-of-two base face and descending mip sizes. The first level is sharp and the final level represents roughness one; intermediate perceptual roughness levels are evenly spaced. SHAGGER uploads the data as linear RGBA16Float, so a cubemap sample and its mip interpolation operate in radiance space instead of display color space.
+
+Call `ModelRenderer::set_specular_probe(gpu, Some(&probe))` before `prepare` to enable environment specular on lit PBR models. `None` disables it. This is one global, distant probe per model renderer; it is not a local parallax-corrected reflection, nor does it provide diffuse irradiance. It complements baked diffuse lightmaps. Legacy per-draw `ReflectionFill` takes precedence, and StandardMaterial, BSP, movement and simulation are unchanged. The default remains disabled.
+
 ## Render variables
 
 `render_vars::register_render_vars(cvars)` registers SHAG's `r_*` variables with their defaults, ranges and words, plus the ones SHAG's `PostProcessingManager.ts` owns (`r_cel_outlines`, `r_colorcorrection`, `r_colorcorrection_strength`, `r_colorsimulation`). The settings screen and the console read and write them as in the browser. `render_toggles` ports `RenderToggles.ts`, the frame-cost switches (`r_dynamiclight`, `r_marks`, `r_gibs`, `r_teleport_ghost`) that the video page's presets turn off.

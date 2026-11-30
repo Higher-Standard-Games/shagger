@@ -40,6 +40,7 @@ glam = { version = "0.34", features = ["bytemuck"] }
 # the server never simulates bodies.
 rapier3d = "0.36"
 bytemuck = { version = "1", features = ["derive"] }
+half = "2"
 pollster = "0.4"
 # KHR_draco_mesh_compression for the player model (RUST.md 20.7): a pure
 # Rust port of Google's Draco decoder, Apache-2.0, decoding only.

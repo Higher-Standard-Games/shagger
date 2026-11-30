@@ -42,6 +42,7 @@ use crate::rendering::world_fog_controller::FogUniforms;
 
 /// The world fog evaluation every fogged shader starts with.
 const FOG_WGSL: &str = include_str!("fog.wgsl");
+use super::reflection_probe::SpecularProbe;
 use crate::babylon::materials::standard_material::StandardAlphaMode;
 use crate::babylon::materials::standard_material::StandardMaterialParams;
 use crate::babylon::materials::texture::TextureMatrix;
@@ -476,7 +477,12 @@ pub struct ModelRenderer {
     material_layout: wgpu::BindGroupLayout,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     globals_buffer: wgpu::Buffer,
+    globals_layout: wgpu::BindGroupLayout,
     globals_bind_group: wgpu::BindGroup,
+    probe_sampler: wgpu::Sampler,
+    black_probe: wgpu::TextureView,
+    probe_intensity: f32,
+    probe_max_lod: f32,
     /// The last `prepare`'s globals, and a second set for another view of
     /// the same frame (the water's actor reflection).
     globals: Globals,
@@ -568,13 +574,44 @@ fn uniform_entry(binding: u32, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+fn model_globals_bind_group(
+    gpu: &Gpu,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+    probe: &wgpu::TextureView,
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("model globals"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(probe),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+        ],
+    })
+}
+
 impl ModelRenderer {
     #[must_use]
     pub fn new(gpu: &Gpu, color_format: wgpu::TextureFormat) -> Self {
         let device = &gpu.device;
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("model globals"),
-            entries: &[uniform_entry(0, false)],
+            entries: &[
+                uniform_entry(0, false),
+                texture_entry(1, wgpu::TextureViewDimension::Cube),
+                sampler_entry(2),
+            ],
         });
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("model draw"),
@@ -626,28 +663,24 @@ impl ModelRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("model globals"),
-            layout: &globals_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: globals_buffer.as_entire_binding(),
-            }],
+        let black_probe = SpecularProbe::black().upload(gpu).expect("valid fallback probe");
+        let probe_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("specular probe"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            ..Default::default()
         });
+        let globals_bind_group =
+            model_globals_bind_group(gpu, &globals_layout, &globals_buffer, &black_probe, &probe_sampler);
         let view_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("model view globals"),
             size: std::mem::size_of::<Globals>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let view_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("model view globals"),
-            layout: &globals_layout,
-            entries: &[wgpu::BindGroupEntry {
-                binding: 0,
-                resource: view_buffer.as_entire_binding(),
-            }],
-        });
+        let view_bind_group =
+            model_globals_bind_group(gpu, &globals_layout, &view_buffer, &black_probe, &probe_sampler);
         let draw_capacity = 64;
         let draw_buffer = create_buffer(
             gpu,
@@ -685,7 +718,12 @@ impl ModelRenderer {
             material_layout,
             pipelines: HashMap::new(),
             globals_buffer,
+            globals_layout,
             globals_bind_group,
+            probe_sampler,
+            black_probe,
+            probe_intensity: 0.0,
+            probe_max_lod: 0.0,
             globals: Globals::zeroed(),
             view_buffer,
             view_bind_group,
@@ -732,6 +770,27 @@ impl ModelRenderer {
     /// Chooses the directional lights' diffuse BRDF: Burley's, or Lambert's.
     pub fn set_burley_diffuse(&mut self, burley: bool) {
         self.burley = burley;
+    }
+
+    /// Sets an optional prefiltered specular environment for this renderer.
+    /// Call before prepare, when the environment changes, not every frame.
+    /// `None` restores the original model lighting behavior. Explicit per-draw
+    /// legacy reflection fills take precedence. Diffuse and BSP are unchanged.
+    pub fn set_specular_probe(&mut self, gpu: &Gpu, probe: Option<&SpecularProbe>) -> Result<(), &'static str> {
+        let uploaded = probe.map(|p| p.upload(gpu)).transpose()?;
+        let view = uploaded.as_ref().unwrap_or(&self.black_probe);
+        self.globals_bind_group = model_globals_bind_group(
+            gpu,
+            &self.globals_layout,
+            &self.globals_buffer,
+            view,
+            &self.probe_sampler,
+        );
+        self.view_bind_group =
+            model_globals_bind_group(gpu, &self.globals_layout, &self.view_buffer, view, &self.probe_sampler);
+        self.probe_intensity = probe.map_or(0.0, |p| p.intensity);
+        self.probe_max_lod = probe.map_or(0.0, |p| (p.levels.len() - 1) as f32);
+        Ok(())
     }
 
     /// Uploads a model; `mode` says how each of its materials draws.
@@ -1325,7 +1384,12 @@ impl ModelRenderer {
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             eye: [eye.x, eye.y, eye.z, 0.0],
-            image: [0.0, 0.0, if self.burley { 1.0 } else { 0.0 }, 0.0],
+            image: [
+                self.probe_intensity,
+                self.probe_max_lod,
+                if self.burley { 1.0 } else { 0.0 },
+                0.0,
+            ],
             lights,
             fog: self.fog,
             dynamic: self.dynamic,

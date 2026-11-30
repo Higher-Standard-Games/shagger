@@ -3221,6 +3221,7 @@ dependencies = [
  "futures-util",
  "gilrs",
  "glam 0.34.2",
+ "half",
  "image",
  "lewton",
  "libc",
