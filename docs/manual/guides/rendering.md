@@ -43,6 +43,14 @@ As SHAG's `DefaultRenderingPipeline` with `hdr: true` does, the scene renders in
 
 `rendering::model_stage` is the native side of SHAG's preview scenes (wash-fps `WeaponPreview.ts`, `PlayerTeamPreview.ts`): a few models drawn into an image that an egui panel shows.
 
+## Optional static model lightmaps (native extension)
+
+Existing `GltfModel::from_glb` and `ModelRenderer::upload` remain the default path. An application that has baked static lighting may instead use `GltfModel::from_glb_with_lightmap_uvs` to read `TEXCOORD_1` in primitive order, and `ModelRenderer::upload_lightmapped` with the resulting streams, a shared `Rgba8Image` atlas and positive intensity range. No fields in the existing public model structs are changed.
+
+Supply diffuse direct + indirect irradiance without receiver albedo, encoded per RGB channel as `pow(clamp(irradiance / range, 0, 1), 1/2.2)`. The texture must be treated as data rather than automatically sRGB-decoded. UV0 still controls the original base-color, normal and material maps. Where UV1 exists on an opaque lit primitive, the bake replaces runtime diffuse illumination; runtime specular and emissive remain. Missing UV1 and transparent/unlit/StandardMaterial draws retain ordinary lighting. This is for fixed geometry, not animated or streamed meshes. The bake is uploaded uncompressed at one mip level to avoid atlas-island bleeding; island-aware mip filtering and directional irradiance are future work.
+
+This path is independent of BSP lighting and requires explicit opt-in by the caller. A model without a lightmap needs no asset or application changes.
+
 ## Render variables
 
 `render_vars::register_render_vars(cvars)` registers SHAG's `r_*` variables with their defaults, ranges and words, plus the ones SHAG's `PostProcessingManager.ts` owns (`r_cel_outlines`, `r_colorcorrection`, `r_colorcorrection_strength`, `r_colorsimulation`). The settings screen and the console read and write them as in the browser. `render_toggles` ports `RenderToggles.ts`, the frame-cost switches (`r_dynamiclight`, `r_marks`, `r_gibs`, `r_teleport_ghost`) that the video page's presets turn off.

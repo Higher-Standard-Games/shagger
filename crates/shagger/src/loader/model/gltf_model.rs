@@ -113,6 +113,9 @@ pub struct GltfModel {
     pub skeleton: Skeleton,
 }
 
+/// Optional second UV stream per imported primitive, in model draw order.
+pub type LightmapUvs = Vec<Option<Vec<[f32; 2]>>>;
+
 /// A node's local translation, rotation and scaling, as Babylon's
 /// `TransformNode` holds a glTF node's.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -308,17 +311,25 @@ fn vec3s(values: &[f32]) -> Vec<[f32; 3]> {
 impl GltfModel {
     /// Loads a `.glb` posed at its first animation frame, skinned once.
     pub fn from_glb(bytes: &[u8]) -> Result<Self, GlbError> {
-        Self::load(bytes, true)
+        Self::load(bytes, true, None)
+    }
+
+    /// Loads a static model and its optional TEXCOORD_1 streams in primitive order.
+    /// Existing model types and ordinary loading remain unchanged.
+    pub fn from_glb_with_lightmap_uvs(bytes: &[u8]) -> Result<(Self, LightmapUvs), GlbError> {
+        let mut uvs = Vec::new();
+        let model = Self::load(bytes, true, Some(&mut uvs))?;
+        Ok((model, uvs))
     }
 
     /// Loads a `.glb` at rest with its skins kept for posing at run time
     /// (a player model): vertices stay in bind space and each skinned
     /// primitive carries [`ModelPrimitive::skin`].
     pub fn from_glb_rigged(bytes: &[u8]) -> Result<Self, GlbError> {
-        Self::load(bytes, false)
+        Self::load(bytes, false, None)
     }
 
-    fn load(bytes: &[u8], pose: bool) -> Result<Self, GlbError> {
+    fn load(bytes: &[u8], pose: bool, mut lightmap_uvs: Option<&mut LightmapUvs>) -> Result<Self, GlbError> {
         let glb = Glb::parse(bytes)?;
         let doc = &glb.document;
         let locals = node_transforms(&glb, pose)?;
@@ -501,6 +512,19 @@ impl GltfModel {
                         Vec3::ZERO
                     }
                 };
+                if let Some(streams) = lightmap_uvs.as_deref_mut() {
+                    let uv = match read("TEXCOORD_1")? {
+                        Some((2, v))
+                            if node.skin.is_none()
+                                && v.len() == positions.len() * 2
+                                && v.iter().all(|x| x.is_finite() && (0.0..=1.0).contains(x)) =>
+                        {
+                            Some(v.as_chunks::<2>().0.to_vec())
+                        }
+                        _ => None,
+                    };
+                    streams.push(uv);
+                }
                 primitives.push(ModelPrimitive {
                     name: if several {
                         format!("{node_name}_primitive{p}")
@@ -776,6 +800,44 @@ mod tests {
         let globals = skeleton.global_matrices(&skeleton.rest());
         assert_eq!(skeleton.joint_matrices(0, &globals), vec![Mat4::IDENTITY]);
         assert_eq!(globals[1].transform_point3(Vec3::ZERO), Vec3::new(1.0, 2.0, 0.0));
+    }
+
+    #[test]
+    fn opt_in_loader_preserves_legacy_models_without_uv1() {
+        let bytes = glb();
+        let ordinary = GltfModel::from_glb(&bytes).unwrap();
+        let (lightmapped, streams) = GltfModel::from_glb_with_lightmap_uvs(&bytes).unwrap();
+        assert_eq!(streams, vec![None]);
+        assert_eq!(ordinary.primitives[0].positions, lightmapped.primitives[0].positions);
+        assert_eq!(ordinary.primitives[0].uvs, lightmapped.primitives[0].uvs);
+        assert_eq!(ordinary.materials, lightmapped.materials);
+    }
+
+    #[test]
+    fn reads_independent_lightmap_coordinates_in_primitive_order() {
+        let mut bin = Vec::new();
+        for v in [
+            0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.25, 0.25, 0.75, 0.25,
+            0.25, 0.75,
+        ] {
+            bin.extend_from_slice(&v.to_le_bytes());
+        }
+        let mut json = br#"{"asset":{"version":"2.0"},"scene":0,"scenes":[{"nodes":[0]}],"nodes":[{"mesh":0}],"meshes":[{"primitives":[{"attributes":{"POSITION":0,"TEXCOORD_0":1,"TEXCOORD_1":2}},{"attributes":{"POSITION":0,"TEXCOORD_0":1}}]}],"buffers":[{"byteLength":84}],"bufferViews":[{"buffer":0,"byteOffset":0,"byteLength":36},{"buffer":0,"byteOffset":36,"byteLength":24},{"buffer":0,"byteOffset":60,"byteLength":24}],"accessors":[{"bufferView":0,"componentType":5126,"type":"VEC3","count":3},{"bufferView":1,"componentType":5126,"type":"VEC2","count":3},{"bufferView":2,"componentType":5126,"type":"VEC2","count":3}]}"#.to_vec();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let mut bytes = b"glTF".to_vec();
+        bytes.extend_from_slice(&2u32.to_le_bytes());
+        bytes.extend_from_slice(&((28 + json.len() + bin.len()) as u32).to_le_bytes());
+        bytes.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"JSON");
+        bytes.extend_from_slice(&json);
+        bytes.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        bytes.extend_from_slice(b"BIN\0");
+        bytes.extend_from_slice(&bin);
+        let (model, uv) = GltfModel::from_glb_with_lightmap_uvs(&bytes).unwrap();
+        assert_eq!(model.primitives[0].uvs, vec![[0.0, 0.0], [1.0, 0.0], [0.0, 1.0]]);
+        assert_eq!(uv, vec![Some(vec![[0.25, 0.25], [0.75, 0.25], [0.25, 0.75]]), None]);
     }
 
     #[test]

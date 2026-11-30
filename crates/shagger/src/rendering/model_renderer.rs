@@ -46,6 +46,8 @@ use crate::babylon::materials::standard_material::StandardAlphaMode;
 use crate::babylon::materials::standard_material::StandardMaterialParams;
 use crate::babylon::materials::texture::TextureMatrix;
 use crate::loader::model::gltf_model::{AlphaMode, GltfModel, ModelMaterial, ModelPrimitive};
+
+type LightmapUpload<'a> = (&'a [Option<Vec<[f32; 2]>>], &'a wgpu::TextureView, f32);
 use crate::loader::texture::decode_image;
 
 /// How a material draws.
@@ -208,6 +210,8 @@ struct ModelVertex {
     position: [f32; 3],
     normal: [f32; 3],
     uv: [f32; 2],
+    /// Negative coordinates mean this primitive has no lightmap.
+    lightmap_uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -266,7 +270,7 @@ struct Globals {
 struct MaterialUniform {
     base_color: [f32; 4],
     params: [f32; 4],
-    /// x: 1 with a normal map, y: 1 with two-sided lighting.
+    /// x: 1 with a normal map, y: 1 with two-sided lighting, z: lightmap range (0 off).
     maps: [f32; 4],
     /// rgb: `emissiveColor` (glTF's factor times its strength), w: 1 with
     /// an emissive texture.
@@ -600,6 +604,7 @@ impl ModelRenderer {
                 texture_entry(4, wgpu::TextureViewDimension::D2),
                 // A PBR material's emissive map; white without.
                 texture_entry(5, wgpu::TextureViewDimension::D2),
+                texture_entry(6, wgpu::TextureViewDimension::D2),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -736,6 +741,77 @@ impl ModelRenderer {
         model: &GltfModel,
         mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
     ) -> ModelHandle {
+        self.upload_inner(gpu, model, mode, None)
+    }
+
+    /// Opt-in static diffuse irradiance. UV1 streams correspond to the model's
+    /// primitives; absent streams retain ordinary lighting. Atlas RGB contains
+    /// `(irradiance / range)^(1/2.2)` in UNORM bytes. The bake includes direct
+    /// and indirect diffuse light, WITHOUT receiver albedo. Runtime specular
+    /// and emissive still apply. Static meshes only; do not stream their vertices.
+    pub fn upload_lightmapped(
+        &mut self,
+        gpu: &Gpu,
+        model: &GltfModel,
+        mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
+        uvs: &[Option<Vec<[f32; 2]>>],
+        atlas: &Rgba8Image,
+        range: f32,
+    ) -> Result<ModelHandle, &'static str> {
+        if !range.is_finite()
+            || range <= 0.0
+            || atlas.width == 0
+            || atlas.height == 0
+            || atlas.width > gpu.device.limits().max_texture_dimension_2d
+            || atlas.height > gpu.device.limits().max_texture_dimension_2d
+            || (atlas.width as usize)
+                .checked_mul(atlas.height as usize)
+                .and_then(|n| n.checked_mul(4))
+                != Some(atlas.pixels.len())
+            || uvs.len() != model.primitives.len()
+            || uvs.iter().zip(&model.primitives).any(|(uv, p)| {
+                uv.as_ref().is_some_and(|v| {
+                    v.len() != p.positions.len()
+                        || p.skin.is_some()
+                        || v.iter().flatten().any(|x| !x.is_finite() || !(0.0..=1.0).contains(x))
+                })
+            })
+        {
+            return Err("invalid static lightmap atlas or UV stream");
+        }
+        // Preserve the encoded radiance; neither BC7 nor ordinary color mip
+        // generation is appropriate for this UV-island atlas. A future
+        // atlas-specific mip generator can filter in linear light.
+        let texture = gpu.device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("static lightmap"),
+                size: wgpu::Extent3d {
+                    width: atlas.width,
+                    height: atlas.height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            &atlas.pixels,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        Ok(self.upload_inner(gpu, model, mode, Some((uvs, &view, range))))
+    }
+
+    fn upload_inner(
+        &mut self,
+        gpu: &Gpu,
+        model: &GltfModel,
+        mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
+        lightmap: Option<LightmapUpload<'_>>,
+    ) -> ModelHandle {
         let device = &gpu.device;
         let mut views: HashMap<usize, wgpu::TextureView> = HashMap::new();
         let mut materials = Vec::new();
@@ -807,7 +883,7 @@ impl ModelRenderer {
                 materials.push(GpuMaterial {
                     bind_group: self.material_bind_group(
                         gpu,
-                        [view, &self.flat_normal, &self.white, &self.white],
+                        [view, &self.flat_normal, &self.white, &self.white, &self.white],
                         &buffer,
                     ),
                     blend: match (params.blends(), params.alpha_mode) {
@@ -859,7 +935,9 @@ impl ModelRenderer {
                 maps: [
                     f32::from(u8::from(normal_view.is_some())),
                     f32::from(u8::from(m.double_sided)),
-                    0.0,
+                    lightmap
+                        .filter(|_| blend == BlendKind::Opaque && unlit == 0.0)
+                        .map_or(0.0, |(_, _, range)| range),
                     0.0,
                 ],
                 emissive: [
@@ -882,6 +960,7 @@ impl ModelRenderer {
                         normal_view.unwrap_or(&self.flat_normal),
                         mr_view,
                         emissive_view.unwrap_or(&self.white),
+                        lightmap.map_or(&self.white, |(_, view, _)| view),
                     ],
                     &buffer,
                 ),
@@ -896,7 +975,8 @@ impl ModelRenderer {
         let primitives = model
             .primitives
             .iter()
-            .map(|p| {
+            .enumerate()
+            .map(|(primitive_index, p)| {
                 let vertices: Vec<ModelVertex> = p
                     .positions
                     .iter()
@@ -905,6 +985,9 @@ impl ModelRenderer {
                         position,
                         normal: p.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
                         uv: p.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+                        lightmap_uv: lightmap
+                            .and_then(|(uvs, _, _)| uvs[primitive_index].as_ref())
+                            .map_or([-1.0, -1.0], |uvs| uvs[i]),
                     })
                     .collect();
                 // The outline's own normals: a hard edge's split vertices
@@ -986,6 +1069,7 @@ impl ModelRenderer {
             position,
             normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
             uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+            lightmap_uv: [-1.0, -1.0],
         }));
         let bytes: &[u8] = bytemuck::cast_slice(vertices);
         if bytes.len() as u64 <= p.vertex.size() {
@@ -999,8 +1083,8 @@ impl ModelRenderer {
 
     /// The base colour, normal, metallic-roughness and emissive textures
     /// and the material's uniform.
-    fn material_bind_group(&self, gpu: &Gpu, views: [&wgpu::TextureView; 4], buffer: &wgpu::Buffer) -> wgpu::BindGroup {
-        let [view, normal, metallic_roughness, emissive] = views;
+    fn material_bind_group(&self, gpu: &Gpu, views: [&wgpu::TextureView; 5], buffer: &wgpu::Buffer) -> wgpu::BindGroup {
+        let [view, normal, metallic_roughness, emissive, lightmap] = views;
         gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("model material"),
             layout: &self.material_layout,
@@ -1028,6 +1112,10 @@ impl ModelRenderer {
                 wgpu::BindGroupEntry {
                     binding: 5,
                     resource: wgpu::BindingResource::TextureView(emissive),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 6,
+                    resource: wgpu::BindingResource::TextureView(lightmap),
                 },
             ],
         })
@@ -1081,7 +1169,7 @@ impl ModelRenderer {
         let mesh_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<ModelVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2],
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x2],
         };
         let skin_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<SkinVertex>() as u64,
