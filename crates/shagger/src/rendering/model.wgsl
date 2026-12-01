@@ -143,6 +143,19 @@ struct SkinIn {
     @location(4) weights: vec4f,
 };
 
+struct SecondarySkinIn {
+    @location(6) joints: vec4u,
+    @location(7) weights: vec4f,
+};
+
+fn secondary_skin_matrix(skin: SecondarySkinIn) -> mat4x4f {
+    let base = draw.skin.x;
+    return joints[base + skin.joints.x] * skin.weights.x
+        + joints[base + skin.joints.y] * skin.weights.y
+        + joints[base + skin.joints.z] * skin.weights.z
+        + joints[base + skin.joints.w] * skin.weights.w;
+}
+
 fn skin_matrix(skin: SkinIn) -> mat4x4f {
     let base = draw.skin.x;
     return joints[base + skin.joints.x] * skin.weights.x
@@ -176,6 +189,11 @@ fn vs_skinned(in: VertexIn, skin: SkinIn) -> VertexOut {
     return shade_vertex(in, draw.world * skin_matrix(skin));
 }
 
+@vertex
+fn vs_skinned_extended(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn) -> VertexOut {
+    return shade_vertex(in, draw.world * (skin_matrix(skin) + secondary_skin_matrix(extra)));
+}
+
 fn outline_vertex(in: VertexIn, model: mat4x4f) -> VertexOut {
     var pushed = in;
     pushed.position = in.position + in.normal * draw.outline.w;
@@ -190,6 +208,11 @@ fn vs_outline(in: VertexIn) -> VertexOut {
 @vertex
 fn vs_outline_skinned(in: VertexIn, skin: SkinIn) -> VertexOut {
     return outline_vertex(in, draw.world * skin_matrix(skin));
+}
+
+@vertex
+fn vs_outline_skinned_extended(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn) -> VertexOut {
+    return outline_vertex(in, draw.world * (skin_matrix(skin) + secondary_skin_matrix(extra)));
 }
 
 @fragment
