@@ -116,6 +116,10 @@ pub struct GltfModel {
 /// Optional second UV stream per imported primitive, in model draw order.
 pub type LightmapUvs = Vec<Option<Vec<[f32; 2]>>>;
 
+/// Optional second joint/weight stream in primitive order. The legacy
+/// four-influence model and its public struct layouts remain unchanged.
+pub type ExtendedSkinStreams = Vec<Option<PrimitiveSkin>>;
+
 /// A node's local translation, rotation and scaling, as Babylon's
 /// `TransformNode` holds a glTF node's.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -311,14 +315,14 @@ fn vec3s(values: &[f32]) -> Vec<[f32; 3]> {
 impl GltfModel {
     /// Loads a `.glb` posed at its first animation frame, skinned once.
     pub fn from_glb(bytes: &[u8]) -> Result<Self, GlbError> {
-        Self::load(bytes, true, None)
+        Self::load(bytes, true, None, None)
     }
 
     /// Loads a static model and its optional TEXCOORD_1 streams in primitive order.
     /// Existing model types and ordinary loading remain unchanged.
     pub fn from_glb_with_lightmap_uvs(bytes: &[u8]) -> Result<(Self, LightmapUvs), GlbError> {
         let mut uvs = Vec::new();
-        let model = Self::load(bytes, true, Some(&mut uvs))?;
+        let model = Self::load(bytes, true, Some(&mut uvs), None)?;
         Ok((model, uvs))
     }
 
@@ -326,10 +330,28 @@ impl GltfModel {
     /// (a player model): vertices stay in bind space and each skinned
     /// primitive carries [`ModelPrimitive::skin`].
     pub fn from_glb_rigged(bytes: &[u8]) -> Result<Self, GlbError> {
-        Self::load(bytes, false, None)
+        Self::load(bytes, false, None, None)
     }
 
-    fn load(bytes: &[u8], pose: bool, mut lightmap_uvs: Option<&mut LightmapUvs>) -> Result<Self, GlbError> {
+    /// Opt-in rigged loading with up to eight influences per vertex. The
+    /// returned stream must accompany the model when uploaded for rendering.
+    pub fn from_glb_rigged_extended(bytes: &[u8]) -> Result<(Self, ExtendedSkinStreams), GlbError> {
+        let mut streams = Vec::new();
+        let model = Self::load(bytes, false, None, Some(&mut streams))?;
+        Ok((model, streams))
+    }
+
+    /// Opt-in CPU posing of a GLB using both influence sets.
+    pub fn from_glb_extended(bytes: &[u8]) -> Result<Self, GlbError> {
+        Self::load(bytes, true, None, Some(&mut Vec::new()))
+    }
+
+    fn load(
+        bytes: &[u8],
+        pose: bool,
+        mut lightmap_uvs: Option<&mut LightmapUvs>,
+        mut extended: Option<&mut ExtendedSkinStreams>,
+    ) -> Result<Self, GlbError> {
         let glb = Glb::parse(bytes)?;
         let doc = &glb.document;
         let locals = node_transforms(&glb, pose)?;
@@ -409,6 +431,16 @@ impl GltfModel {
                 if primitive.mode.unwrap_or(4) != 4 {
                     continue;
                 }
+                if extended.is_some()
+                    && primitive.attributes.keys().any(|name| {
+                        name.strip_prefix("JOINTS_")
+                            .or_else(|| name.strip_prefix("WEIGHTS_"))
+                            .and_then(|index| index.parse::<u32>().ok())
+                            .is_some_and(|index| index > 1)
+                    })
+                {
+                    return Err(GlbError("more than eight skin influences are not supported".into()));
+                }
                 let draco = glb.decode_draco(primitive)?;
                 let read = |name: &str| -> Result<Option<(usize, Vec<f32>)>, GlbError> {
                     if let Some(d) = &draco
@@ -449,11 +481,51 @@ impl GltfModel {
                 }
                 let mut node_matrix = globals[node_index];
                 let mut kept_skin = None;
+                let mut secondary = None;
                 if let (Some(skin_index), Some((4, joint_ids)), Some((4, weights))) =
                     (node.skin, read("JOINTS_0")?, read("WEIGHTS_0")?)
                     && let Some(joints) = skins.get(skin_index)
                 {
                     node_matrix = Mat4::IDENTITY;
+                    let mut weights = weights;
+                    if extended.is_some() {
+                        match (read("JOINTS_1")?, read("WEIGHTS_1")?) {
+                            (None, None) => {}
+                            (Some((4, ids)), Some((4, mut additional))) => {
+                                let count = positions.len() * 4;
+                                if [joint_ids.len(), weights.len(), ids.len(), additional.len()]
+                                    .iter()
+                                    .any(|&n| n != count)
+                                    || joint_ids.iter().chain(&ids).any(|&j| {
+                                        !j.is_finite() || j < 0.0 || j.fract() != 0.0 || j as usize >= joints.len()
+                                    })
+                                    || weights.iter().chain(&additional).any(|&w| !w.is_finite() || w < 0.0)
+                                {
+                                    return Err(GlbError("invalid extended skin attributes".into()));
+                                }
+                                for (a, b) in weights
+                                    .as_chunks_mut::<4>()
+                                    .0
+                                    .iter_mut()
+                                    .zip(additional.as_chunks_mut::<4>().0)
+                                {
+                                    let total = a.iter().chain(b.iter()).sum::<f32>();
+                                    if total <= 0.0 || !total.is_finite() {
+                                        return Err(GlbError("invalid extended skin weight sum".into()));
+                                    }
+                                    for weight in a.iter_mut().chain(b.iter_mut()) {
+                                        *weight /= total;
+                                    }
+                                }
+                                secondary = Some(PrimitiveSkin {
+                                    skin: skin_index,
+                                    joints: ids.as_chunks::<4>().0.iter().map(|j| j.map(|x| x as u32)).collect(),
+                                    weights: additional.as_chunks::<4>().0.to_vec(),
+                                });
+                            }
+                            _ => return Err(GlbError("incomplete or invalid extended skin attributes".into())),
+                        }
+                    }
                     if pose {
                         for (v, (pos, nor)) in positions.iter_mut().zip(normals.iter_mut()).enumerate() {
                             let mut skin = Mat4::ZERO;
@@ -466,6 +538,15 @@ impl GltfModel {
                                 let j = joint_ids.get(v * 4 + k).copied().unwrap_or(0.0) as usize;
                                 skin += joints.get(j).copied().unwrap_or(Mat4::IDENTITY) * w;
                                 total += w;
+                            }
+                            if let Some(extra) = &secondary {
+                                for k in 0..4 {
+                                    let w = extra.weights[v][k];
+                                    if w != 0.0 {
+                                        skin += joints[extra.joints[v][k] as usize] * w;
+                                        total += w;
+                                    }
+                                }
                             }
                             // Babylon skins on the GPU and keeps the weighted
                             // matrix's w, which the perspective divide then
@@ -499,6 +580,12 @@ impl GltfModel {
                         });
                     }
                 }
+                if extended.is_some()
+                    && secondary.is_none()
+                    && (read("JOINTS_1")?.is_some() || read("WEIGHTS_1")?.is_some())
+                {
+                    return Err(GlbError("extended skin requires valid primary skin attributes".into()));
+                }
                 let bounds_center = {
                     let mut min = Vec3::splat(f32::INFINITY);
                     let mut max = Vec3::splat(f32::NEG_INFINITY);
@@ -524,6 +611,9 @@ impl GltfModel {
                         _ => None,
                     };
                     streams.push(uv);
+                }
+                if let Some(streams) = extended.as_deref_mut() {
+                    streams.push(secondary);
                 }
                 primitives.push(ModelPrimitive {
                     name: if several {
@@ -635,6 +725,153 @@ mod tests {
     /// `tag_barrel` child; a WebP-only texture.
     fn glb() -> Vec<u8> {
         glb_weighted(1.0)
+    }
+
+    fn extended_glb(second_count: usize, second_joint: u8, include_weights: bool) -> Vec<u8> {
+        let mut bin = Vec::new();
+        for x in [0.0_f32, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0] {
+            bin.extend_from_slice(&x.to_le_bytes());
+        }
+        bin.extend_from_slice(&[0, 1, 2, 3].repeat(3));
+        bin.extend_from_slice(&[4, 5, 6, second_joint].repeat(3));
+        for _ in 0..24 {
+            bin.extend_from_slice(&0.125_f32.to_le_bytes());
+        }
+        let mut nodes: Vec<_> = (0..8).map(|i| serde_json::json!({"translation":[i,0,0]})).collect();
+        nodes.push(serde_json::json!({"mesh":0,"skin":0}));
+        let mut doc = serde_json::json!({
+            "asset":{"version":"2.0"},
+            "scene":0, "scenes":[{"nodes":[0,1,2,3,4,5,6,7,8]}],
+            "nodes":nodes, "skins":[{"joints":[0,1,2,3,4,5,6,7]}],
+            "meshes":[{"primitives":[{"attributes":{"POSITION":0,"JOINTS_0":1,"JOINTS_1":2,"WEIGHTS_0":3,"WEIGHTS_1":4}}]}],
+            "buffers":[{"byteLength":bin.len()}],
+            "bufferViews":[
+                {"buffer":0,"byteOffset":0,"byteLength":36},
+                {"buffer":0,"byteOffset":36,"byteLength":12},
+                {"buffer":0,"byteOffset":48,"byteLength":12},
+                {"buffer":0,"byteOffset":60,"byteLength":48},
+                {"buffer":0,"byteOffset":108,"byteLength":48}
+            ],
+            "accessors":[
+                {"bufferView":0,"componentType":5126,"count":3,"type":"VEC3"},
+                {"bufferView":1,"componentType":5121,"count":3,"type":"VEC4"},
+                {"bufferView":2,"componentType":5121,"count":second_count,"type":"VEC4"},
+                {"bufferView":3,"componentType":5126,"count":3,"type":"VEC4"},
+                {"bufferView":4,"componentType":5126,"count":3,"type":"VEC4"}
+            ]
+        });
+        if !include_weights {
+            doc["meshes"][0]["primitives"][0]["attributes"]
+                .as_object_mut()
+                .unwrap()
+                .remove("WEIGHTS_1");
+        }
+        let mut json = serde_json::to_vec(&doc).unwrap();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let mut out = b"glTF".to_vec();
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&((28 + json.len() + bin.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&json);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn extended_skin_is_opt_in_and_poses_all_eight_joints() {
+        let bytes = extended_glb(3, 7, true);
+        let legacy = GltfModel::from_glb(&bytes).unwrap();
+        let posed = GltfModel::from_glb_extended(&bytes).unwrap();
+        assert_eq!(legacy.primitives[0].positions[0], [1.5, 0.0, 0.0]);
+        assert_eq!(posed.primitives[0].positions[0], [3.5, 0.0, 0.0]);
+        let (rigged, streams) = GltfModel::from_glb_rigged_extended(&bytes).unwrap();
+        assert_eq!(rigged.primitives[0].skin.as_ref().unwrap().weights[0], [0.125; 4]);
+        let secondary = streams[0].as_ref().unwrap();
+        assert_eq!(secondary.joints[0], [4, 5, 6, 7]);
+        assert_eq!(secondary.weights[0], [0.125; 4]);
+    }
+
+    #[test]
+    fn extended_skin_preserves_four_weight_models_and_rejects_bad_streams() {
+        let bytes = glb();
+        let (model, streams) = GltfModel::from_glb_rigged_extended(&bytes).unwrap();
+        assert_eq!(streams, vec![None]);
+        assert_eq!(
+            model.primitives[0].skin,
+            GltfModel::from_glb_rigged(&bytes).unwrap().primitives[0].skin
+        );
+        for bytes in [
+            extended_glb(2, 7, true),
+            extended_glb(3, 8, true),
+            extended_glb(3, 7, false),
+        ] {
+            assert!(GltfModel::from_glb_rigged_extended(&bytes).is_err());
+        }
+    }
+
+    #[test]
+    fn extended_skin_gpu_matches_cpu_pose() {
+        use crate::rendering::gpu::Gpu;
+        use crate::rendering::model_renderer::{ModelDraw, ModelMaterialMode, ModelRenderer};
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let bytes = extended_glb(3, 7, true);
+        let (rigged, streams) = GltfModel::from_glb_rigged_extended(&bytes).unwrap();
+        let posed = GltfModel::from_glb_extended(&bytes).unwrap();
+        let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        // Compile the lit, outlined and StandardMaterial variants as well
+        // as the unlit pass used for the numerical image comparison.
+        renderer
+            .upload_extended_skin(&gpu, &rigged, |_| ModelMaterialMode::Lit, &streams)
+            .unwrap();
+        renderer
+            .upload_extended_skin(
+                &gpu,
+                &rigged,
+                |_| ModelMaterialMode::Standard(Default::default()),
+                &streams,
+            )
+            .unwrap();
+        let mode = |_: &ModelMaterial| ModelMaterialMode::AddedLight;
+        let extended = renderer.upload_extended_skin(&gpu, &rigged, mode, &streams).unwrap();
+        let reference = renderer.upload(&gpu, &posed, mode);
+        assert!(renderer.precompile(&gpu) > 0);
+        let world =
+            Mat4::from_scale_rotation_translation(Vec3::splat(0.25), Quat::IDENTITY, Vec3::new(-0.875, 0.0, 0.5));
+        let mut draw = ModelDraw::new(extended, 0, world);
+        draw.skin = Some(0);
+        draw.cull = false;
+        let globals = rigged.skeleton.global_matrices(&rigged.skeleton.rest());
+        let joints = rigged.skeleton.joint_matrices(0, &globals);
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::new(0.0, 0.0, -2.0), &[draw], &joints);
+        let actual = render_to_rgba(&gpu, 64, 64, wgpu::Color::BLACK, |pass| {
+            renderer.draw_opaque(pass);
+            renderer.draw_blended(pass);
+        });
+        draw = ModelDraw::new(reference, 0, world);
+        draw.cull = false;
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::new(0.0, 0.0, -2.0), &[draw], &[]);
+        let expected = render_to_rgba(&gpu, 64, 64, wgpu::Color::BLACK, |pass| {
+            renderer.draw_opaque(pass);
+            renderer.draw_blended(pass);
+        });
+        assert!(
+            expected
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] != 0 || p[1] != 0 || p[2] != 0)
+        );
+        assert_eq!(actual, expected);
     }
 
     /// [`glb`] with every vertex's one weight `w`.

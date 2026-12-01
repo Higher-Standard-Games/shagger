@@ -46,7 +46,7 @@ use super::reflection_probe::SpecularProbe;
 use crate::babylon::materials::standard_material::StandardAlphaMode;
 use crate::babylon::materials::standard_material::StandardMaterialParams;
 use crate::babylon::materials::texture::TextureMatrix;
-use crate::loader::model::gltf_model::{AlphaMode, GltfModel, ModelMaterial, ModelPrimitive};
+use crate::loader::model::gltf_model::{AlphaMode, ExtendedSkinStreams, GltfModel, ModelMaterial, ModelPrimitive};
 
 type LightmapUpload<'a> = (&'a [Option<Vec<[f32; 2]>>], &'a wgpu::TextureView, f32);
 use crate::loader::texture::decode_image;
@@ -293,6 +293,7 @@ struct PipelineKey {
     /// Clockwise faces front: the world matrix mirrors.
     mirrored: bool,
     skinned: bool,
+    extended_skin: bool,
     pass: PassKind,
 }
 
@@ -303,6 +304,7 @@ fn pipeline_keys(
     material: &GpuMaterial,
     mirrored: bool,
     skinned: bool,
+    extended_skin: bool,
     outlined: bool,
 ) -> impl Iterator<Item = PipelineKey> + use<> {
     let key = PipelineKey {
@@ -313,6 +315,7 @@ fn pipeline_keys(
         standard: material.standard,
         mirrored,
         skinned,
+        extended_skin,
         pass: PassKind::Color,
     };
     // At most three passes a draw: a fixed array, no allocation per draw.
@@ -387,6 +390,7 @@ struct GpuPrimitive {
     /// (`PlayerOutlineSmoothing`), when they differ from its own.
     outline_vertex: Option<wgpu::Buffer>,
     skin: Option<wgpu::Buffer>,
+    secondary_skin: Option<wgpu::Buffer>,
     index: wgpu::Buffer,
     count: u32,
     material: usize,
@@ -800,7 +804,58 @@ impl ModelRenderer {
         model: &GltfModel,
         mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
     ) -> ModelHandle {
-        self.upload_inner(gpu, model, mode, None)
+        self.upload_inner(gpu, model, mode, None, None)
+    }
+
+    /// Upload an opt-in rigged model with a second skin stream. Models
+    /// without one retain their ordinary four-influence buffers and pipeline.
+    pub fn upload_extended_skin(
+        &mut self,
+        gpu: &Gpu,
+        model: &GltfModel,
+        mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
+        streams: &ExtendedSkinStreams,
+    ) -> Result<ModelHandle, &'static str> {
+        if streams.len() != model.primitives.len()
+            || streams.iter().zip(&model.primitives).any(|(extra, p)| {
+                extra.as_ref().is_some_and(|extra| {
+                    let Some(primary) = &p.skin else { return true };
+                    let Some(binding) = model.skeleton.skins.get(primary.skin) else {
+                        return true;
+                    };
+                    let n = p.positions.len();
+                    primary.skin != extra.skin
+                        || [
+                            primary.joints.len(),
+                            primary.weights.len(),
+                            extra.joints.len(),
+                            extra.weights.len(),
+                        ]
+                        .iter()
+                        .any(|&len| len != n)
+                        || primary
+                            .joints
+                            .iter()
+                            .chain(&extra.joints)
+                            .flatten()
+                            .any(|&j| j as usize >= binding.joints.len())
+                        || primary
+                            .weights
+                            .iter()
+                            .chain(&extra.weights)
+                            .flatten()
+                            .any(|&w| !w.is_finite() || w < 0.0)
+                        || primary
+                            .weights
+                            .iter()
+                            .zip(&extra.weights)
+                            .any(|(a, b)| (a.iter().chain(b).sum::<f32>() - 1.0).abs() > 0.0001)
+                })
+            })
+        {
+            return Err("invalid extended skin stream");
+        }
+        Ok(self.upload_inner(gpu, model, mode, None, Some(streams)))
     }
 
     /// Opt-in static diffuse irradiance. UV1 streams correspond to the model's
@@ -861,7 +916,7 @@ impl ModelRenderer {
             &atlas.pixels,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(self.upload_inner(gpu, model, mode, Some((uvs, &view, range))))
+        Ok(self.upload_inner(gpu, model, mode, Some((uvs, &view, range)), None))
     }
 
     fn upload_inner(
@@ -870,6 +925,7 @@ impl ModelRenderer {
         model: &GltfModel,
         mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
         lightmap: Option<LightmapUpload<'_>>,
+        extended: Option<&ExtendedSkinStreams>,
     ) -> ModelHandle {
         let device = &gpu.device;
         let mut views: HashMap<usize, wgpu::TextureView> = HashMap::new();
@@ -1055,7 +1111,28 @@ impl ModelRenderer {
                     .skin
                     .as_ref()
                     .and_then(|skin| {
-                        smooth_player_outline_normals(&p.positions, &p.normals, &skin.joints, &skin.weights)
+                        if let Some(extra) = extended.and_then(|s| s[primitive_index].as_ref()) {
+                            let joints: Vec<[u32; 8]> = skin
+                                .joints
+                                .iter()
+                                .zip(&extra.joints)
+                                .map(|(a, b)| std::array::from_fn(|i| if i < 4 { a[i] } else { b[i - 4] }))
+                                .collect();
+                            let weights: Vec<[f32; 8]> = skin
+                                .weights
+                                .iter()
+                                .zip(&extra.weights)
+                                .map(|(a, b)| std::array::from_fn(|i| if i < 4 { a[i] } else { b[i - 4] }))
+                                .collect();
+                            super::player_outline_smoothing::smooth_outline_normals(
+                                &p.positions,
+                                &p.normals,
+                                &joints,
+                                &weights,
+                            )
+                        } else {
+                            smooth_player_outline_normals(&p.positions, &p.normals, &skin.joints, &skin.weights)
+                        }
                     })
                     .map(|normals| {
                         let smoothed: Vec<ModelVertex> = vertices
@@ -1081,6 +1158,19 @@ impl ModelRenderer {
                         device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                             label: Some("model skin"),
                             contents: bytemuck::cast_slice(&skin),
+                            usage: wgpu::BufferUsages::VERTEX,
+                        })
+                    }),
+                    secondary_skin: extended.and_then(|s| s[primitive_index].as_ref()).map(|skin| {
+                        let vertices: Vec<SkinVertex> = skin
+                            .joints
+                            .iter()
+                            .zip(&skin.weights)
+                            .map(|(&joints, &weights)| SkinVertex { joints, weights })
+                            .collect();
+                        device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+                            label: Some("model secondary skin"),
+                            contents: bytemuck::cast_slice(&vertices),
                             usage: wgpu::BufferUsages::VERTEX,
                         })
                     }),
@@ -1219,11 +1309,13 @@ impl ModelRenderer {
             BlendKind::Opaque | BlendKind::Alpha => 0.0,
             BlendKind::Add | BlendKind::OneOne => 1.0,
         };
-        let vertex_entry = match (outline, key.skinned) {
-            (false, false) => "vs_main",
-            (false, true) => "vs_skinned",
-            (true, false) => "vs_outline",
-            (true, true) => "vs_outline_skinned",
+        let vertex_entry = match (outline, key.skinned, key.extended_skin) {
+            (false, true, true) => "vs_skinned_extended",
+            (true, true, true) => "vs_outline_skinned_extended",
+            (false, false, _) => "vs_main",
+            (false, true, false) => "vs_skinned",
+            (true, false, _) => "vs_outline",
+            (true, true, false) => "vs_outline_skinned",
         };
         let mesh_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<ModelVertex>() as u64,
@@ -1235,7 +1327,12 @@ impl ModelRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![3 => Uint32x4, 4 => Float32x4],
         };
-        let buffers = [Some(mesh_layout), Some(skin_layout)];
+        let secondary_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkinVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![6 => Uint32x4, 7 => Float32x4],
+        };
+        let buffers = [Some(mesh_layout), Some(skin_layout), Some(secondary_layout)];
         let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("model"),
             layout: Some(&self.layout),
@@ -1247,7 +1344,13 @@ impl ModelRenderer {
                 },
                 entry_point: Some(vertex_entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &buffers[..if key.skinned { 2 } else { 1 }],
+                buffers: &buffers[..if key.extended_skin {
+                    3
+                } else if key.skinned {
+                    2
+                } else {
+                    1
+                }],
             },
             primitive: wgpu::PrimitiveState {
                 topology: wgpu::PrimitiveTopology::TriangleList,
@@ -1336,7 +1439,13 @@ impl ModelRenderer {
                 let outlines: &[bool] = if material.standard { &[false] } else { &[false, true] };
                 for mirrored in [false, true] {
                     for &outlined in outlines {
-                        keys.extend(pipeline_keys(material, mirrored, skinned, outlined));
+                        keys.extend(pipeline_keys(
+                            material,
+                            mirrored,
+                            skinned,
+                            primitive.secondary_skin.is_some(),
+                            outlined,
+                        ));
                     }
                 }
             }
@@ -1418,7 +1527,13 @@ impl ModelRenderer {
             let material = &model.materials[primitive.material];
             let mirrored = draw.world.determinant() < 0.0;
             let outlined = draw.outline.is_some_and(|o| o.width > 0.0);
-            let keys = pipeline_keys(material, mirrored, skinned, outlined);
+            let keys = pipeline_keys(
+                material,
+                mirrored,
+                skinned,
+                primitive.secondary_skin.is_some(),
+                outlined,
+            );
             if material.blend == BlendKind::Opaque {
                 opaque.extend(keys.map(|key| (*draw, key)));
             } else {
@@ -1605,6 +1720,9 @@ impl ModelRenderer {
             pass.set_vertex_buffer(0, vertex.slice(..));
             if let Some(skin) = &primitive.skin {
                 pass.set_vertex_buffer(1, skin.slice(..));
+            }
+            if let Some(skin) = &primitive.secondary_skin {
+                pass.set_vertex_buffer(2, skin.slice(..));
             }
             pass.set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32);
             bound.buffers = Some(buffers);

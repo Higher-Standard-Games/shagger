@@ -30,6 +30,15 @@ pub fn smooth_player_outline_normals(
     joints: &[[u32; 4]],
     weights: &[[f32; 4]],
 ) -> Option<Vec<[f32; 3]>> {
+    smooth_outline_normals(positions, normals, joints, weights)
+}
+
+pub(super) fn smooth_outline_normals<const N: usize>(
+    positions: &[[f32; 3]],
+    normals: &[[f32; 3]],
+    joints: &[[u32; N]],
+    weights: &[[f32; N]],
+) -> Option<Vec<[f32; 3]>> {
     let count = positions.len();
     if normals.len() != count || joints.len() != count || weights.len() != count {
         return None;
@@ -38,7 +47,7 @@ pub fn smooth_player_outline_normals(
     // Each place's distinct normals, in the order first seen.
     let mut groups: HashMap<Key, Vec<DistinctNormal>> = HashMap::new();
     for vertex in 0..count {
-        let mut influences: Vec<(u32, i64)> = (0..4)
+        let mut influences: Vec<(u32, i64)> = (0..N)
             .filter(|&i| weights[vertex][i] > 0.0)
             .map(|i| (joints[vertex][i], key(weights[vertex][i])))
             .collect();

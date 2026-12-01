@@ -107,6 +107,19 @@ struct SkinIn {
     @location(4) weights: vec4f,
 };
 
+struct SecondarySkinIn {
+    @location(6) joints: vec4u,
+    @location(7) weights: vec4f,
+};
+
+fn secondary_skin_matrix(skin: SecondarySkinIn) -> mat4x4f {
+    let base = draw.skin.x;
+    return joints[base + skin.joints.x] * skin.weights.x
+        + joints[base + skin.joints.y] * skin.weights.y
+        + joints[base + skin.joints.z] * skin.weights.z
+        + joints[base + skin.joints.w] * skin.weights.w;
+}
+
 fn skin_matrix(skin: SkinIn) -> mat4x4f {
     let base = draw.skin.x;
     return joints[base + skin.joints.x] * skin.weights.x
@@ -134,6 +147,11 @@ fn vs_main(in: VertexIn) -> VertexOut {
 @vertex
 fn vs_skinned(in: VertexIn, skin: SkinIn) -> VertexOut {
     return standard_vertex(in, draw.world * skin_matrix(skin));
+}
+
+@vertex
+fn vs_skinned_extended(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn) -> VertexOut {
+    return standard_vertex(in, draw.world * (skin_matrix(skin) + secondary_skin_matrix(extra)));
 }
 
 // Texture use bits (params.z).
