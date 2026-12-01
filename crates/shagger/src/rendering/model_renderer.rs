@@ -35,6 +35,7 @@ use wgpu::util::DeviceExt;
 use super::dynamic_lights::{DynamicLight, DynamicLightBlock};
 use super::frustum::Frustum;
 use super::gpu::Gpu;
+use super::morph_compute::MorphInstance;
 use super::player_outline_smoothing::smooth_player_outline_normals;
 use super::world_renderer::{DEPTH_FORMAT, Rgba8Image, sampler_entry, texture_entry, upload_texture};
 use crate::babylon::materials::STANDARD_WGSL;
@@ -207,12 +208,12 @@ impl ModelDraw {
 
 #[repr(C)]
 #[derive(Debug, Clone, Copy, Pod, Zeroable)]
-struct ModelVertex {
-    position: [f32; 3],
-    normal: [f32; 3],
-    uv: [f32; 2],
+pub(super) struct ModelVertex {
+    pub(super) position: [f32; 3],
+    pub(super) normal: [f32; 3],
+    pub(super) uv: [f32; 2],
     /// Negative coordinates mean this primitive has no lightmap.
-    lightmap_uv: [f32; 2],
+    pub(super) lightmap_uv: [f32; 2],
 }
 
 #[repr(C)]
@@ -408,11 +409,11 @@ struct Bound {
     /// Model and material index.
     material: Option<(usize, usize)>,
     /// Model and primitive index, and whether the outline's vertices.
-    buffers: Option<(usize, usize, bool)>,
+    buffers: Option<(usize, usize, bool, Option<usize>)>,
 }
 
 /// The box of `positions` (empty: a point at the origin).
-fn position_bounds(positions: &[[f32; 3]]) -> (Vec3, Vec3) {
+pub(super) fn position_bounds(positions: &[[f32; 3]]) -> (Vec3, Vec3) {
     let (min, max) = positions
         .iter()
         .fold((Vec3::splat(f32::MAX), Vec3::splat(f32::MIN)), |(lo, hi), v| {
@@ -473,7 +474,18 @@ struct GpuModel {
     materials: Vec<GpuMaterial>,
 }
 
+#[derive(Clone)]
+struct FrameMorph {
+    vertex: wgpu::Buffer,
+    outline: Option<wgpu::Buffer>,
+    bounds: (Vec3, Vec3),
+}
+
+static NEXT_RENDERER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+
 pub struct ModelRenderer {
+    identity: u64,
+    gpu_serial: u64,
     color_format: wgpu::TextureFormat,
     shader: wgpu::ShaderModule,
     standard_shader: wgpu::ShaderModule,
@@ -514,6 +526,8 @@ pub struct ModelRenderer {
     fog: FogUniforms,
     /// This frame's draws, in drawing order, with their pipeline.
     frame: Vec<(ModelDraw, PipelineKey)>,
+    /// Only populated by the opt-in morph preparation path, in sorted order.
+    frame_morphs: Vec<Option<FrameMorph>>,
     /// Whether each of `frame` is in the main view (the second view draws
     /// them all).
     frame_visible: Vec<bool>,
@@ -521,8 +535,8 @@ pub struct ModelRenderer {
     /// ([`Self::set_second_view`]'s frustum).
     second_visible: Vec<bool>,
     /// `prepare`'s scratch: the draws sorted, and their uniforms' bytes.
-    opaque_scratch: Vec<(ModelDraw, PipelineKey)>,
-    blended_scratch: Vec<(ModelDraw, PipelineKey, f32, usize)>,
+    opaque_scratch: Vec<(ModelDraw, PipelineKey, usize)>,
+    blended_scratch: Vec<(ModelDraw, PipelineKey, f32, usize, usize)>,
     upload_scratch: Vec<u8>,
     /// [`Self::update_vertices`]' vertices, kept for their storage.
     vertex_scratch: Vec<ModelVertex>,
@@ -715,6 +729,8 @@ impl ModelRenderer {
         let flat_normal = upload_texture(gpu, "model flat normal", &Rgba8Image::solid([128, 128, 255, 255]))
             .create_view(&wgpu::TextureViewDescriptor::default());
         Self {
+            identity: NEXT_RENDERER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            gpu_serial: gpu.serial(),
             color_format,
             shader,
             standard_shader,
@@ -746,6 +762,7 @@ impl ModelRenderer {
             dynamic: DynamicLightBlock::default(),
             fog: FogUniforms::default(),
             frame: Vec::new(),
+            frame_morphs: Vec::new(),
             frame_visible: Vec::new(),
             second_visible: Vec::new(),
             opaque_scratch: Vec::new(),
@@ -1456,7 +1473,57 @@ impl ModelRenderer {
         self.pipelines.len()
     }
 
+    pub(super) fn identity(&self) -> u64 {
+        self.identity
+    }
+
+    pub(super) fn gpu_serial(&self) -> u64 {
+        self.gpu_serial
+    }
+
     pub fn prepare(&mut self, gpu: &Gpu, view_proj: Mat4, eye: Vec3, draws: &[ModelDraw], joints: &[Mat4]) {
+        self.prepare_inner(gpu, view_proj, eye, draws, joints, None);
+    }
+
+    /// The optional morph instances parallel the source draws, before
+    /// sorting. Compute updates must have been submitted before this call.
+    /// Regular draws can be mixed with morph draws in the same frame.
+    pub fn prepare_with_morphs(
+        &mut self,
+        gpu: &Gpu,
+        view_proj: Mat4,
+        eye: Vec3,
+        draws: &[ModelDraw],
+        joints: &[Mat4],
+        morphs: &[Option<&MorphInstance>],
+    ) -> Result<(), &'static str> {
+        if self.gpu_serial != gpu.serial()
+            || morphs.len() != draws.len()
+            || morphs.iter().zip(draws).any(|(m, d)| {
+                m.is_some_and(|m| {
+                    !m.ready
+                        || m.serial != gpu.serial()
+                        || m.renderer_id != self.identity
+                        || m.model != d.model
+                        || m.primitive != d.primitive
+                })
+            })
+        {
+            return Err("invalid morph draw instances");
+        }
+        self.prepare_inner(gpu, view_proj, eye, draws, joints, Some(morphs));
+        Ok(())
+    }
+
+    fn prepare_inner(
+        &mut self,
+        gpu: &Gpu,
+        view_proj: Mat4,
+        eye: Vec3,
+        draws: &[ModelDraw],
+        joints: &[Mat4],
+        morphs: Option<&[Option<&MorphInstance>]>,
+    ) {
         let mut lights = [LightUniform::zeroed(); MAX_LIGHTS];
         for (slot, light) in lights.iter_mut().zip(&self.lights) {
             *slot = match *light {
@@ -1513,7 +1580,7 @@ impl ModelRenderer {
         opaque.clear();
         blended.clear();
         let frustum = Frustum::from_view_projection(view_proj);
-        for draw in draws {
+        for (source_index, draw) in draws.iter().enumerate() {
             let Some(model) = self.models.get(draw.model.0) else {
                 continue;
             };
@@ -1535,16 +1602,35 @@ impl ModelRenderer {
                 outlined,
             );
             if material.blend == BlendKind::Opaque {
-                opaque.extend(keys.map(|key| (*draw, key)));
+                opaque.extend(keys.map(|key| (*draw, key, source_index)));
             } else {
-                let distance = draw.world.transform_point3(primitive.bounds_center).distance(eye);
-                blended.extend(keys.map(|key| (*draw, key, distance, primitive.creation_order)));
+                let center = morphs
+                    .and_then(|m| m[source_index])
+                    .map_or(primitive.bounds_center, |m| (m.bounds.0 + m.bounds.1) * 0.5);
+                let distance = draw.world.transform_point3(center).distance(eye);
+                blended.extend(keys.map(|key| (*draw, key, distance, primitive.creation_order, source_index)));
             }
         }
         blended.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.3.cmp(&b.3)));
         self.frame.clear();
-        self.frame.extend_from_slice(&opaque);
-        self.frame.extend(blended.iter().map(|&(d, k, _, _)| (d, k)));
+        self.frame.extend(opaque.iter().map(|&(d, k, _)| (d, k)));
+        self.frame.extend(blended.iter().map(|&(d, k, _, _, _)| (d, k)));
+        self.frame_morphs.clear();
+        if let Some(morphs) = morphs {
+            self.frame_morphs.extend(
+                opaque
+                    .iter()
+                    .map(|&(_, _, i)| i)
+                    .chain(blended.iter().map(|&(_, _, _, _, i)| i))
+                    .map(|i| {
+                        morphs[i].map(|m| FrameMorph {
+                            vertex: m.vertex.clone(),
+                            outline: m.outline.clone(),
+                            bounds: m.bounds,
+                        })
+                    }),
+            );
+        }
         self.opaque_scratch = opaque;
         self.blended_scratch = blended;
         self.frame_visible.clear();
@@ -1552,9 +1638,14 @@ impl ModelRenderer {
             let (draw, key) = self.frame[i];
             self.pipeline(gpu, key);
             let primitive = &self.models[draw.model.0].primitives[draw.primitive];
-            let bounds = (primitive.bounds_min, primitive.bounds_max);
-            self.frame_visible
-                .push(draw_visible(&frustum, &draw, bounds, primitive.skin.is_some()));
+            let morph = self.frame_morphs.get(i).and_then(Option::as_ref);
+            let bounds = morph.map_or((primitive.bounds_min, primitive.bounds_max), |m| m.bounds);
+            // An arbitrary skeletal pose can move morphed vertices beyond
+            // this bind-space interval. Do not incorrectly cull such draws.
+            self.frame_visible.push(
+                (morph.is_some() && primitive.skin.is_some())
+                    || draw_visible(&frustum, &draw, bounds, primitive.skin.is_some()),
+            );
         }
         let mut rebind = false;
         if self.frame.len() > self.draw_capacity {
@@ -1655,11 +1746,14 @@ impl ModelRenderer {
     pub fn set_second_view(&mut self, gpu: &Gpu, view_proj: Mat4, eye: Vec3) {
         let frustum = Frustum::from_view_projection(view_proj);
         self.second_visible.clear();
-        for (draw, _) in &self.frame {
+        for (i, (draw, _)) in self.frame.iter().enumerate() {
             let primitive = &self.models[draw.model.0].primitives[draw.primitive];
-            let bounds = (primitive.bounds_min, primitive.bounds_max);
-            self.second_visible
-                .push(draw_visible(&frustum, draw, bounds, primitive.skin.is_some()));
+            let morph = self.frame_morphs.get(i).and_then(Option::as_ref);
+            let bounds = morph.map_or((primitive.bounds_min, primitive.bounds_max), |m| m.bounds);
+            self.second_visible.push(
+                (morph.is_some() && primitive.skin.is_some())
+                    || draw_visible(&frustum, draw, bounds, primitive.skin.is_some()),
+            );
         }
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
@@ -1711,11 +1805,20 @@ impl ModelRenderer {
             bound.material = Some(material);
         }
         let outline = key.pass != PassKind::Color && primitive.outline_vertex.is_some();
-        let buffers = (draw.model.0, draw.primitive, outline);
+        let morph = self.frame_morphs.get(i).and_then(Option::as_ref);
+        let buffers = (draw.model.0, draw.primitive, outline, morph.map(|_| i));
         if bound.buffers != Some(buffers) {
-            let vertex = match (&primitive.outline_vertex, outline) {
-                (Some(smoothed), true) => smoothed,
-                _ => &primitive.vertex,
+            let vertex = if let Some(morph) = morph {
+                if outline {
+                    morph.outline.as_ref().unwrap_or(&morph.vertex)
+                } else {
+                    &morph.vertex
+                }
+            } else {
+                match (&primitive.outline_vertex, outline) {
+                    (Some(smoothed), true) => smoothed,
+                    _ => &primitive.vertex,
+                }
             };
             pass.set_vertex_buffer(0, vertex.slice(..));
             if let Some(skin) = &primitive.skin {

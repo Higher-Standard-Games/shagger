@@ -455,11 +455,11 @@ impl MorphModel {
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use serde_json::{Value, json};
 
-    fn fixture(mut edit: impl FnMut(&mut Value)) -> Vec<u8> {
+    pub(crate) fn fixture(mut edit: impl FnMut(&mut Value)) -> Vec<u8> {
         let mut bin = Vec::new();
         let mut views = Vec::new();
         let mut accessors = Vec::new();
@@ -486,6 +486,10 @@ mod tests {
         views.push(json!({"buffer":0,"byteOffset":bin.len(),"byteLength":12}));
         accessors.push(json!({"bufferView":joints,"type":"VEC4","componentType":5121,"count":3}));
         bin.extend_from_slice(&[0; 12]);
+        let second_joints = views.len();
+        views.push(json!({"buffer":0,"byteOffset":bin.len(),"byteLength":12}));
+        accessors.push(json!({"bufferView":second_joints,"type":"VEC4","componentType":5121,"count":3}));
+        bin.extend_from_slice(&[1, 0, 0, 0].repeat(3));
         let primitive = json!({"attributes":{"POSITION":pos,"NORMAL":normal},
             "targets":[{"POSITION":dx,"NORMAL":dn},{"POSITION":dy}]});
         let mut skinned = primitive.clone();
