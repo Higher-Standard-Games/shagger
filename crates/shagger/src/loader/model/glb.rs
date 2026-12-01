@@ -257,6 +257,12 @@ fn u32_at(bytes: &[u8], at: usize) -> Result<u32, GlbError> {
 impl Glb {
     /// Parses glb version 2: a 12-byte header, then chunks.
     pub fn parse(bytes: &[u8]) -> Result<Self, GlbError> {
+        Self::parse_with_json(bytes).map(|(glb, _)| glb)
+    }
+
+    /// Opt-in extensions can deserialize their own metadata without changing
+    /// the public core document structs or copying the JSON chunk.
+    pub(super) fn parse_with_json(bytes: &[u8]) -> Result<(Self, &[u8]), GlbError> {
         if u32_at(bytes, 0)? != GLB_MAGIC {
             return Err(err("not a glb"));
         }
@@ -282,7 +288,7 @@ impl Glb {
         }
         let json = json.ok_or_else(|| err("glb has no JSON chunk"))?;
         let document: Document = serde_json::from_slice(json).map_err(|e| err(format!("glb JSON: {e}")))?;
-        Ok(Self { document, bin })
+        Ok((Self { document, bin }, json))
     }
 
     /// The bytes of a buffer view (only the GLB's own buffer 0 is read).

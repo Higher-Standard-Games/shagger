@@ -4,5 +4,6 @@
 pub mod glb;
 pub mod gltf_animation;
 pub mod gltf_model;
+pub mod gltf_morph;
 pub mod md3_loader;
 pub mod tags_loader;

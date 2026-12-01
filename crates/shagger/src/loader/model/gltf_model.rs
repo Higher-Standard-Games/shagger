@@ -336,8 +336,12 @@ impl GltfModel {
     /// Opt-in rigged loading with up to eight influences per vertex. The
     /// returned stream must accompany the model when uploaded for rendering.
     pub fn from_glb_rigged_extended(bytes: &[u8]) -> Result<(Self, ExtendedSkinStreams), GlbError> {
+        Self::from_parsed_glb_rigged_extended(&Glb::parse(bytes)?)
+    }
+
+    pub(super) fn from_parsed_glb_rigged_extended(glb: &Glb) -> Result<(Self, ExtendedSkinStreams), GlbError> {
         let mut streams = Vec::new();
-        let model = Self::load(bytes, false, None, Some(&mut streams))?;
+        let model = Self::load_parsed(glb, false, None, Some(&mut streams))?;
         Ok((model, streams))
     }
 
@@ -349,13 +353,21 @@ impl GltfModel {
     fn load(
         bytes: &[u8],
         pose: bool,
+        lightmap_uvs: Option<&mut LightmapUvs>,
+        extended: Option<&mut ExtendedSkinStreams>,
+    ) -> Result<Self, GlbError> {
+        Self::load_parsed(&Glb::parse(bytes)?, pose, lightmap_uvs, extended)
+    }
+
+    fn load_parsed(
+        glb: &Glb,
+        pose: bool,
         mut lightmap_uvs: Option<&mut LightmapUvs>,
         mut extended: Option<&mut ExtendedSkinStreams>,
     ) -> Result<Self, GlbError> {
-        let glb = Glb::parse(bytes)?;
         let doc = &glb.document;
-        let locals = node_transforms(&glb, pose)?;
-        let rest = node_transforms(&glb, false)?;
+        let locals = node_transforms(glb, pose)?;
+        let rest = node_transforms(glb, false)?;
 
         let mut parents = vec![None; doc.nodes.len()];
         for (i, n) in doc.nodes.iter().enumerate() {
