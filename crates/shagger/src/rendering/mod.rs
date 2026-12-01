@@ -19,6 +19,7 @@ pub mod hdr_target;
 pub mod hud_2d_renderer;
 pub mod model_renderer;
 pub mod model_stage;
+pub mod morph_compute;
 pub mod offscreen;
 pub mod player_outline_smoothing;
 pub mod reflection_probe;

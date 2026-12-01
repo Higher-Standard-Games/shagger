@@ -3,8 +3,8 @@
 The opt-in `loader::model::gltf_morph::MorphModel` imports the rest mesh,
 extended skin streams, morph target deltas and weight animation channels
 without changing the original `GltfModel` or skeletal animation public
-structures. It is the data and numerical reference layer; GPU upload and
-per-draw weight binding are separate work.
+structures. It is also the numerical reference for the optional GPU
+compute path described below.
 
 ```rust,ignore
 let asset = MorphModel::from_glb(&bytes)?;
@@ -45,10 +45,80 @@ unchanged.
 
 Synthetic tests cover node overrides, shared data with independent
 weights, unclamped weights, normal deltas, interpolation and deformation
-order. Future GPU validation will compare against this CPU reference.
+order.
 
 Inspect an exported GLB without rendering:
 
 ```text
 cargo run -p shagger --example inspect_morph -- path/to/model.glb
 ```
+
+## GPU compute path
+
+`rendering::morph_compute::MorphCompute` pre-deforms the packed bind
+vertices into a normal vertex stream. The existing render pipelines
+then skin and draw it. No shader permutations, storage bindings, or
+extra vertex buffers are allocated by the ordinary model upload path.
+
+```rust,ignore
+let compute = MorphCompute::new(gpu);
+let model = compute.upload(gpu, &mut renderer, &asset, |_| ModelMaterialMode::Lit)?;
+let mut instance = compute.create_instance(gpu, &model, primitive_index)?;
+let mut weights = instance.default_weights().to_vec();
+weights[0] = 0.75;
+compute.update(gpu, &mut [MorphUpdate { instance: &mut instance, weights: &weights }])?;
+let draw = ModelDraw::new(model.model(), primitive_index, world);
+// For a skinned primitive, set draw.skin and supply the normal joint palette.
+renderer.prepare_with_morphs(gpu, view_proj, eye, &[draw], &joints, &[Some(&instance)])?;
+```
+
+The instance slice parallels the source draw list, including `None` for
+ordinary draws. Sorting and multiple passes preserve the association.
+Create one persistent instance per actor/primitive, batch changed
+weights before frame preparation, then use the normal draw calls. Do
+not update a prepared instance between preparing and drawing a frame.
+Drop instances when actors are destroyed. Recreate resources on device
+or renderer replacement; incompatible instances are rejected.
+
+The shader reads only nonzero target weights. Positions and normals
+share a dense 24-byte delta per target vertex; UVs are copied. The
+immutable delta buffer is shared across instances and repeated source
+target arrays, with one 40-byte-per-vertex output per instance (plus an
+outline output only when smoothed source normals require it). Unchanged
+weights skip upload and compute dispatch. A single compute submission
+batches all changed instances. Tangent deltas remain metadata; the
+existing material shader derives its tangent frame.
+
+Unskinned draws use conservative bounds from all signed position
+weights. For skinned morph draws, culling is disabled until reliable
+posed bounds are available. Blend sorting uses the conservative
+bind-space center, as for the existing skin path; very large skinned
+displacements may need improved sorting. Outline and secondary-view
+draws consume the same deformed geometry. The outline stream applies
+normal deltas to the smoothed bind normals where present.
+
+The compute tests compare position/normal readbacks, independent
+instances, both skin paths, mixed ordinary/morph drawing and rendered
+output against the CPU reference. Shader and storage limits are
+validated; this is not yet a full production character benchmark.
+
+### Compute-only benchmark
+
+```text
+cargo run -p shagger --example morph_bench
+```
+
+Synthetic workload: 30,000 vertices, 52 targets, eight nonzero weights
+per instance, 30 updates per measurement. One run on RTX 4070 SUPER
+(DX12, debug build) measured submit plus GPU wait:
+
+| Instances | Mean milliseconds/update |
+|---:|---:|
+| 1 | 0.348 |
+| 4 | 0.547 |
+| 8 | 0.788 |
+| 16 | 1.280 |
+
+Shared delta storage is 35.7 MiB. The measurement excludes rendering,
+skinning, lighting, textures and other gameplay systems; it is not a
+full-frame budget or a GPU timestamp measurement.
