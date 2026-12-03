@@ -69,6 +69,22 @@ pub enum ModelMaterialMode {
     Standard(StandardMaterialParams),
 }
 
+/// Diagnostic output for PBR model materials.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ModelMaterialInspection {
+    #[default]
+    Shaded,
+    BaseColor,
+    GeometricNormal,
+    MappedNormal,
+    Roughness,
+    Irradiance,
+    NeutralNormal,
+    Direct,
+    DirectNeutralNormal,
+}
+
 /// A light as Babylon hands it to the shader.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum ModelLight {
@@ -498,6 +514,7 @@ pub struct ModelRenderer {
     probe_sampler: wgpu::Sampler,
     black_probe: wgpu::TextureView,
     probe_intensity: f32,
+    material_inspection: ModelMaterialInspection,
     probe_max_lod: f32,
     /// The last `prepare`'s globals, and a second set for another view of
     /// the same frame (the water's actor reflection).
@@ -743,6 +760,7 @@ impl ModelRenderer {
             probe_sampler,
             black_probe,
             probe_intensity: 0.0,
+            material_inspection: ModelMaterialInspection::Shaded,
             probe_max_lod: 0.0,
             globals: Globals::zeroed(),
             view_buffer,
@@ -791,6 +809,10 @@ impl ModelRenderer {
     /// Chooses the directional lights' diffuse BRDF: Burley's, or Lambert's.
     pub fn set_burley_diffuse(&mut self, burley: bool) {
         self.burley = burley;
+    }
+
+    pub fn set_material_inspection(&mut self, mode: ModelMaterialInspection) {
+        self.material_inspection = mode;
     }
 
     /// Sets an optional prefiltered specular environment for this renderer.
@@ -1564,7 +1586,7 @@ impl ModelRenderer {
                 self.probe_intensity,
                 self.probe_max_lod,
                 if self.burley { 1.0 } else { 0.0 },
-                0.0,
+                self.material_inspection as u8 as f32,
             ],
             lights,
             fog: self.fog,

@@ -46,7 +46,7 @@ struct DynamicLights {
 struct Globals {
     view_proj: mat4x4f,
     eye: vec4f,
-    // x: specular probe intensity, y: max roughness mip, z: diffuse model (0 Lambert, 1 Burley)
+    // x: specular probe intensity, y: max roughness mip, z: diffuse model, w: material inspection
     image: vec4f,
     lights: array<Light, 4>,
     fog: Fog,
@@ -312,24 +312,38 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // A draw's alpha override (a fade) is stored plus one in uv_origin.w;
     // the material must already blend.
     let alpha = select(material.base_color.a * material.params.w, draw.uv_origin.w - 1.0, draw.uv_origin.w > 0.5);
+    // ModelMaterialInspection discriminants.
+    let inspection = u32(globals.image.w);
+    let face_sign = select(1.0, -1.0, !front && material.maps.y > 0.5);
+    let geometric_normal = normalize(in.normal) * face_sign;
+    var n = geometric_normal;
+    if material.maps.x > 0.5 && inspection != 6u && inspection != 8u {
+        n = normalize(frame * bump) * face_sign;
+    }
+    // glTF's metallicRoughnessTexture stores roughness in green.
+    let roughness = material.params.y * metal_rough.g;
+    let has_irradiance = material.maps.z > 0.0 && all(in.lightmap_uv >= vec2f(0.0));
+    var irradiance = vec3f(0.0);
+    if has_irradiance && inspection < 7u {
+        let encoded = textureSampleGrad(lightmap_texture, base_sampler, in.lightmap_uv, lm_dx, lm_dy).rgb;
+        irradiance = pow(encoded, vec3f(2.2)) * material.maps.z;
+    }
+    switch inspection {
+        case 1u: { return vec4f(albedo, alpha); }
+        case 2u: { return vec4f(geometric_normal * 0.5 + 0.5, alpha); }
+        case 3u: { return vec4f(n * 0.5 + 0.5, alpha); }
+        case 4u: { return vec4f(vec3f(roughness), alpha); }
+        case 5u: { return vec4f(irradiance, alpha); }
+        default: {}
+    }
     var color: vec3f;
     if material.params.z > 0.5 {
         color = albedo;
     } else {
-        var n = normalize(in.normal);
-        if material.maps.x > 0.5 {
-            n = normalize(frame * bump);
-        }
-        // TWOSIDEDLIGHTING: a back face turns its normal round.
-        if !front && material.maps.y > 0.5 {
-            n = -n;
-        }
         let v = normalize(globals.eye.xyz - in.world_position);
         let n_dot_v = clamp(abs(dot(n, v)), 1e-6, 1.0);
         var diffuse = vec3f(0.0);
         var specular = vec3f(0.0);
-        // glTF's metallicRoughnessTexture: roughness in G, metallic in B.
-        let roughness = material.params.y * metal_rough.g;
         let metallic = material.params.x * metal_rough.b;
         let f0 = mix(vec3f(0.04), albedo, metallic);
         for (var i = 0; i < 4; i++) {
@@ -380,9 +394,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let energy = vec3f(1.0) + f0 * (1.0 / max(lookup.x + lookup.y, 1e-3) - 1.0);
         // A static bake replaces diffuse only; never apply the same direct
         // lighting twice. Unmapped primitives follow the original path.
-        if material.maps.z > 0.0 && all(in.lightmap_uv >= vec2f(0.0)) {
-            let encoded = textureSampleGrad(lightmap_texture, base_sampler, in.lightmap_uv, lm_dx, lm_dy).rgb;
-            diffuse = pow(encoded, vec3f(2.2)) * material.maps.z;
+        if has_irradiance && inspection < 7u {
+            diffuse = irradiance;
         }
         color = diffuse * albedo * (1.0 - metallic) + specular * energy;
         // A reflection texture with no irradiance (its spherical polynomial
