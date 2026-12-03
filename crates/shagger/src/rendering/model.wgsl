@@ -51,6 +51,9 @@ struct Globals {
     lights: array<Light, 4>,
     fog: Fog,
     dynamic: DynamicLights,
+    probe_position: vec4f,
+    probe_min: vec4f,
+    probe_max: vec4f,
 };
 
 struct Draw {
@@ -62,7 +65,7 @@ struct Draw {
     // x: the draw's first joint in the palette.
     skin: vec4u,
     // Emissive: a StandardMaterial's override, added to a lit material's
-    // light. Texture matrix and level: StandardMaterial only.
+    // light. Texture matrix applies to material UV0, with level used by StandardMaterial.
     emissive: vec4f,
     uv_rows: vec4f,
     uv_origin: vec4f,
@@ -298,15 +301,16 @@ fn pole_ripple(in: VertexOut) -> vec3f {
 
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    let texel = textureSample(base_texture, base_sampler, in.uv);
+    let uv = in.uv.x * draw.uv_rows.xy + in.uv.y * draw.uv_rows.zw + draw.uv_origin.xy;
+    let texel = textureSample(base_texture, base_sampler, uv);
     // Sampled before any branch: derivatives need uniform control flow.
-    let bump = textureSample(normal_texture, base_sampler, in.uv).xyz * 2.0 - 1.0;
-    let metal_rough = textureSample(metallic_roughness_texture, base_sampler, in.uv);
-    let emissive_texel = textureSample(emissive_texture, base_sampler, in.uv).rgb;
+    let bump = textureSample(normal_texture, base_sampler, uv).xyz * 2.0 - 1.0;
+    let metal_rough = textureSample(metallic_roughness_texture, base_sampler, uv);
+    let emissive_texel = textureSample(emissive_texture, base_sampler, uv).rgb;
     let lm_dx = dpdx(in.lightmap_uv);
     let lm_dy = dpdy(in.lightmap_uv);
     let ripple = pole_ripple(in);
-    let frame = cotangent_frame(normalize(in.normal), in.world_position, in.uv, NORMAL_MAP_SIGNS);
+    let frame = cotangent_frame(normalize(in.normal), in.world_position, uv, NORMAL_MAP_SIGNS);
     let albedo_color = select(material.base_color.rgb, draw.tint.rgb, draw.tint.w > 0.5);
     let albedo = pow(texel.rgb, vec3f(2.2)) * albedo_color;
     // A draw's alpha override (a fade) is stored plus one in uv_origin.w;
@@ -321,18 +325,19 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         n = normalize(frame * bump) * face_sign;
     }
     // glTF's metallicRoughnessTexture stores roughness in green.
-    let roughness = material.params.y * metal_rough.g;
+    let material_roughness = material.params.y * metal_rough.g;
     let has_irradiance = material.maps.z > 0.0 && all(in.lightmap_uv >= vec2f(0.0));
     var irradiance = vec3f(0.0);
     if has_irradiance && inspection < 7u {
-        let encoded = textureSampleGrad(lightmap_texture, base_sampler, in.lightmap_uv, lm_dx, lm_dy).rgb;
+        // The probe sampler stays linear at 1x, regardless of material filtering.
+        let encoded = textureSampleGrad(lightmap_texture, probe_sampler, in.lightmap_uv, lm_dx, lm_dy).rgb;
         irradiance = pow(encoded, vec3f(2.2)) * material.maps.z;
     }
     switch inspection {
         case 1u: { return vec4f(albedo, alpha); }
         case 2u: { return vec4f(geometric_normal * 0.5 + 0.5, alpha); }
         case 3u: { return vec4f(n * 0.5 + 0.5, alpha); }
-        case 4u: { return vec4f(vec3f(roughness), alpha); }
+        case 4u: { return vec4f(vec3f(material_roughness), alpha); }
         case 5u: { return vec4f(irradiance, alpha); }
         default: {}
     }
@@ -340,6 +345,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     if material.params.z > 0.5 {
         color = albedo;
     } else {
+        var roughness = material_roughness;
+        if globals.eye.w > 0.5 && material.maps.x > 0.5 && inspection != 6u && inspection != 8u {
+            // Linear normal mips retain unresolved variation as vector shortening.
+            let variance = max(0.0, 1.0 - length(bump));
+            roughness = sqrt(min(1.0, roughness * roughness + variance));
+        }
         let v = normalize(globals.eye.xyz - in.world_position);
         let n_dot_v = clamp(abs(dot(n, v)), 1e-6, 1.0);
         var diffuse = vec3f(0.0);
@@ -409,7 +420,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         } else if globals.image.x > 0.0 {
             // The supplied mip chain is prefiltered in linear light with
             // perceptual roughness spaced uniformly from zero to one.
-            let r = reflect(-v, n);
+            var r = reflect(-v, n);
+            if globals.probe_position.w > 0.0 && all(in.world_position > globals.probe_min.xyz) &&
+                all(in.world_position < globals.probe_max.xyz) {
+                let wall = select(globals.probe_min.xyz, globals.probe_max.xyz, r >= vec3f(0.0));
+                let distances = abs(wall - in.world_position) / max(abs(r), vec3f(1e-5));
+                let distance = min(distances.x, min(distances.y, distances.z));
+                r = in.world_position + r * distance - globals.probe_position.xyz;
+            }
             let radiance = textureSampleLevel(specular_probe, probe_sampler, r, clamp(roughness, 0.0, 1.0) * globals.image.y).rgb;
             let reflectance = f0 * lookup.x + vec3f(lookup.y);
             color += radiance * reflectance * globals.image.x * energy;

@@ -133,8 +133,8 @@ pub struct ModelDraw {
     /// Replaces the material's alpha (a fade); the material must already
     /// blend (a lit model uploaded as glass).
     pub alpha: Option<f32>,
-    /// A standard material's texture matrix (its texture's offsets, scales
-    /// and rotation, as `getTextureMatrix` makes them).
+    /// The material UV transform (its offsets, scales and rotation, as
+    /// `getTextureMatrix` makes them).
     pub texture_matrix: Option<TextureMatrix>,
     /// A standard material's texture `level`.
     pub texture_level: Option<f32>,
@@ -281,6 +281,9 @@ struct Globals {
     lights: [LightUniform; MAX_LIGHTS],
     fog: FogUniforms,
     dynamic: DynamicLightBlock,
+    probe_position: [f32; 4],
+    probe_min: [f32; 4],
+    probe_max: [f32; 4],
 }
 
 #[repr(C)]
@@ -514,6 +517,8 @@ pub struct ModelRenderer {
     probe_sampler: wgpu::Sampler,
     black_probe: wgpu::TextureView,
     probe_intensity: f32,
+    probe_box: Option<[Vec3; 3]>,
+    material_filtering: bool,
     material_inspection: ModelMaterialInspection,
     probe_max_lod: f32,
     /// The last `prepare`'s globals, and a second set for another view of
@@ -639,6 +644,12 @@ fn model_globals_bind_group(
 impl ModelRenderer {
     #[must_use]
     pub fn new(gpu: &Gpu, color_format: wgpu::TextureFormat) -> Self {
+        Self::with_material_filtering(gpu, color_format, 1)
+    }
+
+    /// Opt in to anisotropy and normal-variance filtering for PBR materials.
+    pub fn with_material_filtering(gpu: &Gpu, color_format: wgpu::TextureFormat, anisotropy: u16) -> Self {
+        let anisotropy = super::world_renderer::sampler_anisotropy(f64::from(anisotropy));
         let device = &gpu.device;
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("model globals"),
@@ -739,6 +750,7 @@ impl ModelRenderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: anisotropy,
             ..Default::default()
         });
         let white = upload_texture(gpu, "model white", &Rgba8Image::white())
@@ -760,6 +772,8 @@ impl ModelRenderer {
             probe_sampler,
             black_probe,
             probe_intensity: 0.0,
+            probe_box: None,
+            material_filtering: anisotropy > 1,
             material_inspection: ModelMaterialInspection::Shaded,
             probe_max_lod: 0.0,
             globals: Globals::zeroed(),
@@ -833,6 +847,29 @@ impl ModelRenderer {
             model_globals_bind_group(gpu, &self.globals_layout, &self.view_buffer, view, &self.probe_sampler);
         self.probe_intensity = probe.map_or(0.0, |p| p.intensity);
         self.probe_max_lod = probe.map_or(0.0, |p| (p.levels.len() - 1) as f32);
+        self.probe_box = None;
+        Ok(())
+    }
+
+    /// Bind one box-projected cubemap. Points outside the box use its original direction.
+    pub fn set_box_specular_probe(
+        &mut self,
+        gpu: &Gpu,
+        probe: &SpecularProbe,
+        position: Vec3,
+        min: Vec3,
+        max: Vec3,
+    ) -> Result<(), &'static str> {
+        if !position.is_finite()
+            || !min.is_finite()
+            || !max.is_finite()
+            || !position.cmpgt(min).all()
+            || !position.cmplt(max).all()
+        {
+            return Err("invalid specular probe box");
+        }
+        self.set_specular_probe(gpu, Some(probe))?;
+        self.probe_box = Some([position, min, max]);
         Ok(())
     }
 
@@ -1581,7 +1618,7 @@ impl ModelRenderer {
         }
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
-            eye: [eye.x, eye.y, eye.z, 0.0],
+            eye: [eye.x, eye.y, eye.z, if self.material_filtering { 1.0 } else { 0.0 }],
             image: [
                 self.probe_intensity,
                 self.probe_max_lod,
@@ -1591,6 +1628,11 @@ impl ModelRenderer {
             lights,
             fog: self.fog,
             dynamic: self.dynamic,
+            probe_position: self
+                .probe_box
+                .map_or([0.0; 4], |[position, _, _]| position.extend(1.0).into()),
+            probe_min: self.probe_box.map_or([0.0; 4], |[_, min, _]| min.extend(0.0).into()),
+            probe_max: self.probe_box.map_or([0.0; 4], |[_, _, max]| max.extend(0.0).into()),
         };
         gpu.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
@@ -1779,7 +1821,7 @@ impl ModelRenderer {
         }
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
-            eye: [eye.x, eye.y, eye.z, 0.0],
+            eye: [eye.x, eye.y, eye.z, self.globals.eye[3]],
             ..self.globals
         };
         gpu.queue
