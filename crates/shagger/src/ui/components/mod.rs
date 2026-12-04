@@ -3,6 +3,7 @@
 
 pub mod connecting_overlay;
 pub mod lobby_twin;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod match_lobby_view;
 pub mod outline_text;
 pub mod raised_key;

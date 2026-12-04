@@ -33,3 +33,18 @@ Like Node's `NODE_EXTRA_CA_CERTS`, the PEM certificates in the file named by `SS
 HTTP(S) downloads (`network::client::http_fetch`) follow at most ten redirects, and never from `https://` to plain `http://`, so packages and updates arrive over TLS or not at all. `HttpFetch::start_at_most` refuses a body past a size as soon as it passes it, so a wrong or hostile server cannot fill the memory.
 
 Both client WebSockets, the lobby's and the game server's, accept messages and frames up to `network::client::tls::MAX_MESSAGE_BYTES` (4 MiB) instead of tungstenite's 64 MiB. A larger message ends the connection as an error (code 1006). The largest real messages, board pages and snapshots, are tens of kilobytes.
+
+## WebAssembly
+
+`shagger` builds for `wasm32-unknown-unknown` with no feature to choose: what a browser build cannot have is left out by target (`cfg(not(target_arch = "wasm32"))`), and native builds keep all of it. CI checks the wasm32 build with clippy.
+
+| Left out for wasm32 | Why |
+| --- | --- |
+| `network::client::{http_fetch, network_session, tls}` | tokio, rustls and reqwest |
+| `lobby::lobby_client`, `SettingsSync`, `ui::components::match_lobby_view` | the lobby connection |
+| `loader::pk3::package_store` | downloads packages over HTTP |
+| `audio::music`, `audio_cvars::apply_audio_cvars` | minimp3, built from C |
+
+For wasm32, egui-winit's clipboard is off too (arboard does not build for the browser), and wgpu's `fragile-send-sync-non-atomic-wasm` feature lets egui-wgpu's paint callbacks hold wgpu resources. `Instant` comes from `web-time` in code that runs in the browser, since `std::time::Instant::now` panics there; on native it is std's.
+
+Building is not running: in the browser, audio still opens its device and probes it on threads, and `core::atomic_file`, `console_log` and `crash_report` write to a disk the page does not have. The browser host (canvas, focus and the event loop) is the next step.

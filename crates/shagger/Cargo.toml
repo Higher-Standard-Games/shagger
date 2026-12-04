@@ -11,20 +11,9 @@ repository.workspace = true
 
 [dependencies]
 shagger_shared.workspace = true
-# The game server and lobby connections (RUST.md 4.1): WebSocket over rustls,
-# trusting the Mozilla roots bundled by webpki-roots, on a tokio runtime that
-# runs on the network thread.
 # Lobby messages are JSON text frames (RUST.md 4.10).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
-# tokio-tungstenite leaves the choice of rustls crypto provider to us; without
-# one, the first wss:// connection panics. ring builds without a C toolchain
-# beyond cc and is the provider RUST.md 4.1 names.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-webpki-roots = "1"
 # Packages (RUST.md 20.8): zip with deflate only, in pure Rust.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Texture decoding (RUST.md 20.6): WebP, TGA, PNG and JPEG.
@@ -48,7 +37,6 @@ draco-core = { version = "2.3", default-features = false, features = ["decoder",
 lewton = "0.10"
 rtrb = "0.4"
 cpal = "0.18"
-rmp3 = { version = "0.3", features = ["std"] }
 swash = "0.2"
 # Menus, lobby, settings and the console (RUST.md 11): egui on the game's own
 # wgpu device, fed winit's events. With the clipboard (arboard, and
@@ -59,16 +47,46 @@ egui = "0.37"
 # already builds on it.
 skrifa = "0.44"
 egui-wgpu = { version = "0.37", default-features = false }
-egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "x11", "wayland"] }
+egui-winit = { version = "0.37", default-features = false }
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
-# Demo and package downloads over HTTP(S) (RUST.md 7), on rustls with ring
-# like the websocket, which the downloader installs as the provider.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
 # Each downloaded package is checked against its SHA-256 in the index (RUST.md 20.2).
 sha2 = "0.10"
 # Controllers (input/gamepad_backend): the native stand-in for the browser's
 # Gamepad API. On Linux it reads evdev and needs libudev's development files.
 gilrs = "0.11"
+# `Instant` for code that also runs in the browser, where std's panics. On
+# native it is std's own.
+web-time = "1"
+
+# What a browser build cannot have (manual: native runtime, "WebAssembly").
+# Native builds get all of it, as before; for wasm32 it and the modules that
+# use it are left out.
+[target.'cfg(not(target_arch = "wasm32"))'.dependencies]
+# The game server and lobby connections (RUST.md 4.1): WebSocket over rustls,
+# trusting the Mozilla roots bundled by webpki-roots, on a tokio runtime that
+# runs on the network thread.
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# tokio-tungstenite leaves the choice of rustls crypto provider to us; without
+# one, the first wss:// connection panics. ring builds without a C toolchain
+# beyond cc and is the provider RUST.md 4.1 names.
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
+webpki-roots = "1"
+# Demo and package downloads over HTTP(S) (RUST.md 7), on rustls with ring
+# like the websocket, which the downloader installs as the provider.
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+# Streamed music (audio/music). rmp3 builds minimp3 from C.
+rmp3 = { version = "0.3", features = ["std"] }
+# The clipboard and the Linux display servers for egui-winit. arboard, the
+# clipboard, does not build for WebAssembly.
+egui-winit = { version = "0.37", default-features = false, features = ["clipboard", "x11", "wayland"] }
+
+# In the browser wgpu's resources are not Send. egui-wgpu's paint callbacks
+# (rendering/model_stage) must be, so without threads wgpu marks them Send
+# and Sync, which is sound on a single thread.
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", features = ["fragile-send-sync-non-atomic-wasm"] }
 
 # Standard output and error into a file (core/console_log).
 [target.'cfg(unix)'.dependencies]

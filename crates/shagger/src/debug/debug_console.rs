@@ -7,7 +7,10 @@
 
 use std::collections::VecDeque;
 use std::path::PathBuf;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// `std::time::Instant` panics in the browser; web-time is std's on native.
+use web_time::Instant;
 
 use crate::console::command::CommandOutput;
 use crate::console::command_registry::CommandRegistry;
