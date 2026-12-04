@@ -71,9 +71,9 @@ Native only. Map and model textures are compressed to BC7 on the GPU as they upl
 | --- | --- |
 | 0 | off: every texture uploads as RGBA8 |
 | 1 (default) | on a hardware GPU |
-| 2 | on a software renderer too |
+| 2 | on a software renderer and on Direct3D 12 too |
 
-A software renderer decodes BC7 on every sample and has no video memory to save, so it keeps RGBA8 unless the value is 2. Textures whose size is not a multiple of the 4×4 block, and devices without BC support, upload uncompressed. BC7 is lossy: the picture differs from the browser's by the compression error, which `r_texture_compression 0` removes.
+A software renderer decodes BC7 on every sample and has no video memory to save, so it keeps RGBA8 unless the value is 2. So does Direct3D 12 on Windows: wgpu compiles the compressor's shaders there with FXC, which takes minutes on the BC7 kernels and would hang the window as the first map loads. Textures whose size is not a multiple of the 4×4 block, and devices without BC support, upload uncompressed. BC7 is lossy: the picture differs from the browser's by the compression error, which `r_texture_compression 0` removes.
 
 ## The Babylon folder
 

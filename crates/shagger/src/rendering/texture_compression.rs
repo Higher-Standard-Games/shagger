@@ -10,7 +10,11 @@
 //! upload uncompressed as before. A software renderer (llvmpipe, WARP)
 //! decodes BC7 on every sample and has no video memory to save: drawing
 //! washoi_dm5 on llvmpipe went from 5.4 to 0.4 frames a second. So a CPU
-//! device keeps RGBA8 unless `r_texture_compression` is 2. BC7 is lossy:
+//! device keeps RGBA8 unless `r_texture_compression` is 2. So does
+//! Direct3D 12: wgpu compiles the compressor's HLSL there with FXC
+//! (`d3dcompiler_47.dll`), which spends minutes and gigabytes on the
+//! unrolled BC7 kernels, on the main thread, so the window hangs as the
+//! first map loads. BC7 is lossy:
 //! the picture differs from the browser's by the compression error, which
 //! `r_texture_compression 0` takes away.
 
@@ -36,8 +40,20 @@ pub struct Compressor(Mutex<Option<GpuBlockCompressor>>);
 /// unregistered.
 fn wanted(gpu: &Gpu) -> bool {
     let level = crate::core::cvar::with_cvars(|c| if c.exists(CVAR) { c.get_number(CVAR) } else { 1.0 });
-    let software = gpu.adapter.get_info().device_type == wgpu::DeviceType::Cpu;
-    gpu.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC) && level >= if software { 2.0 } else { 1.0 }
+    let info = gpu.adapter.get_info();
+    gpu.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+        && level >= level_needed(info.device_type, info.backend)
+}
+
+/// The `r_texture_compression` level that turns compression on for an
+/// adapter: 2 for a software renderer and for Direct3D 12 (see the module
+/// comment), 1 for the rest.
+fn level_needed(device_type: wgpu::DeviceType, backend: wgpu::Backend) -> f64 {
+    if device_type == wgpu::DeviceType::Cpu || backend == wgpu::Backend::Dx12 {
+        2.0
+    } else {
+        1.0
+    }
 }
 
 /// How many of `levels`, from the first, can be BC7: those whose sides are
@@ -239,6 +255,14 @@ mod tests {
     /// Compresses a gradient on whatever adapter there is and reads it back
     /// through a shader-free copy: the texture exists with its levels, and
     /// the compressor wrote blocks (not zeros).
+    #[test]
+    fn direct3d_12_and_software_renderers_compress_only_at_level_2() {
+        assert_eq!(level_needed(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Vulkan), 1.0);
+        assert_eq!(level_needed(wgpu::DeviceType::IntegratedGpu, wgpu::Backend::Metal), 1.0);
+        assert_eq!(level_needed(wgpu::DeviceType::DiscreteGpu, wgpu::Backend::Dx12), 2.0);
+        assert_eq!(level_needed(wgpu::DeviceType::Cpu, wgpu::Backend::Vulkan), 2.0);
+    }
+
     #[test]
     fn compresses_a_mip_chain_where_the_device_has_bc() {
         let Ok(gpu) = Gpu::headless() else { return };
