@@ -563,7 +563,7 @@ pub fn register_render_vars(cvars: &mut Cvars) {
         crate::rendering::texture_compression::CVAR,
         1,
         CvarOptions::describe(
-            "Compress map and model textures to BC7 (next map): 0 off, as the browser draws them; 1 on a GPU; 2 on a software renderer too",
+            "Compress map and model textures to BC7 (next map): 0 off, as the browser draws them; 1 on a GPU; 2 on a software renderer and Direct3D 12 too",
         )
         .range(0.0, 2.0)
         .kind(CvarType::Int),
