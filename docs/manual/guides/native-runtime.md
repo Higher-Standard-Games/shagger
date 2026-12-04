@@ -47,4 +47,4 @@ Both client WebSockets, the lobby's and the game server's, accept messages and f
 
 For wasm32, egui-winit's clipboard is off too (arboard does not build for the browser), and wgpu's `fragile-send-sync-non-atomic-wasm` feature lets egui-wgpu's paint callbacks hold wgpu resources. `Instant` comes from `web-time` in code that runs in the browser, since `std::time::Instant::now` panics there; on native it is std's.
 
-Building is not running: in the browser, audio still opens its device and probes it on threads, and `core::atomic_file`, `console_log` and `crash_report` write to a disk the page does not have. The browser host (canvas, focus and the event loop) is the next step.
+Building is not running everywhere: in the browser, audio still opens its device and probes it on threads, and `core::atomic_file`, `console_log` and `crash_report` write to a disk the page does not have. [Host](./host.md) starts a game in a browser: the canvas, focus, the event loop and the device, requested with `Gpu::new_async` because a page cannot block on it.

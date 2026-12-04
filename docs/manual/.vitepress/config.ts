@@ -53,6 +53,7 @@ export default defineConfig({
                 { text: 'Cvars and Console', link: '/guides/cvars-and-console' },
                 { text: 'Input', link: '/guides/input' },
                 { text: 'Native Runtime', link: '/guides/native-runtime' },
+                { text: 'Host', link: '/guides/host' },
                 { text: 'JavaScript Parity', link: '/guides/js-parity' }
               ]
             },
