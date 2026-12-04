@@ -299,6 +299,10 @@ pub struct PrimitiveSkin {
     pub skin: usize,
     pub joints: Vec<[u32; 4]>,
     pub weights: Vec<[f32; 4]>,
+    /// The second influence set (`JOINTS_1`/`WEIGHTS_1`), empty when the
+    /// primitive has only four influences per vertex.
+    pub joints_1: Vec<[u32; 4]>,
+    pub weights_1: Vec<[f32; 4]>,
 }
 
 fn vec3s(values: &[f32]) -> Vec<[f32; 3]> {
@@ -443,18 +447,29 @@ impl GltfModel {
                     && let Some(joints) = skins.get(skin_index)
                 {
                     node_matrix = Mat4::IDENTITY;
+                    // glTF allows a second set of four influences
+                    // (JOINTS_1/WEIGHTS_1); a vertex then has eight.
+                    let second = match (read("JOINTS_1")?, read("WEIGHTS_1")?) {
+                        (Some((4, j)), Some((4, w))) => Some((j, w)),
+                        _ => None,
+                    };
+                    let sets: Vec<(&[f32], &[f32])> = std::iter::once((joint_ids.as_slice(), weights.as_slice()))
+                        .chain(second.as_ref().map(|(j, w)| (j.as_slice(), w.as_slice())))
+                        .collect();
                     if pose {
                         for (v, (pos, nor)) in positions.iter_mut().zip(normals.iter_mut()).enumerate() {
                             let mut skin = Mat4::ZERO;
                             let mut total = 0.0;
-                            for k in 0..4 {
-                                let w = weights.get(v * 4 + k).copied().unwrap_or(0.0);
-                                if w == 0.0 {
-                                    continue;
+                            for (set_joints, set_weights) in &sets {
+                                for k in 0..4 {
+                                    let w = set_weights.get(v * 4 + k).copied().unwrap_or(0.0);
+                                    if w == 0.0 {
+                                        continue;
+                                    }
+                                    let j = set_joints.get(v * 4 + k).copied().unwrap_or(0.0) as usize;
+                                    skin += joints.get(j).copied().unwrap_or(Mat4::IDENTITY) * w;
+                                    total += w;
                                 }
-                                let j = joint_ids.get(v * 4 + k).copied().unwrap_or(0.0) as usize;
-                                skin += joints.get(j).copied().unwrap_or(Mat4::IDENTITY) * w;
-                                total += w;
                             }
                             // Babylon skins on the GPU and keeps the weighted
                             // matrix's w, which the perspective divide then
@@ -470,21 +485,23 @@ impl GltfModel {
                             *nor = n.into();
                         }
                     } else {
-                        kept_skin = Some(PrimitiveSkin {
-                            skin: skin_index,
-                            // A joint past the skin's reads as its root.
-                            joints: joint_ids
-                                .as_chunks::<4>()
+                        // A joint past the skin's reads as its root.
+                        let ids = |ids: &[f32]| -> Vec<[u32; 4]> {
+                            ids.as_chunks::<4>()
                                 .0
                                 .iter()
                                 .map(|c| c.map(|j| if (j as usize) < joints.len() { j as u32 } else { 0 }))
-                                .collect(),
-                            weights: weights
-                                .as_chunks::<4>()
-                                .0
-                                .iter()
-                                .map(|c| [c[0], c[1], c[2], c[3]])
-                                .collect(),
+                                .collect()
+                        };
+                        let four = |w: &[f32]| -> Vec<[f32; 4]> {
+                            w.as_chunks::<4>().0.iter().map(|c| [c[0], c[1], c[2], c[3]]).collect()
+                        };
+                        kept_skin = Some(PrimitiveSkin {
+                            skin: skin_index,
+                            joints: ids(&joint_ids),
+                            weights: four(&weights),
+                            joints_1: second.as_ref().map_or_else(Vec::new, |(j, _)| ids(j)),
+                            weights_1: second.as_ref().map_or_else(Vec::new, |(_, w)| four(w)),
                         });
                     }
                 }
@@ -776,6 +793,123 @@ mod tests {
         let globals = skeleton.global_matrices(&skeleton.rest());
         assert_eq!(skeleton.joint_matrices(0, &globals), vec![Mat4::IDENTITY]);
         assert_eq!(globals[1].transform_point3(Vec3::ZERO), Vec3::new(1.0, 2.0, 0.0));
+    }
+
+    /// [`glb`]'s triangle with eight influences: half its weight on the
+    /// animated joint in `WEIGHTS_0`, half on a still second joint in
+    /// `WEIGHTS_1`.
+    fn glb_eight() -> Vec<u8> {
+        let mut bin: Vec<u8> = Vec::new();
+        let f = |bin: &mut Vec<u8>, values: &[f32]| {
+            for v in values {
+                bin.extend_from_slice(&v.to_le_bytes());
+            }
+        };
+        let half = [0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0, 0.5, 0.0, 0.0, 0.0];
+        // 0: positions at 0, 1: normals at 36, 2: WEIGHTS_0 at 72
+        f(&mut bin, &[0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 1.0, 0.0]);
+        f(&mut bin, &[0.0, 0.0, 1.0, 0.0, 0.0, 1.0, 0.0, 0.0, 1.0]);
+        f(&mut bin, &half);
+        // 3: inverse binds at 120: joint 0 undoes its +1, joint 1 identity
+        f(
+            &mut bin,
+            &[
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, -1.0, 0.0, 0.0, 1.0, //
+                1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 1.0,
+            ],
+        );
+        // 4: key time at 248, 5: key translation at 252
+        f(&mut bin, &[0.0]);
+        f(&mut bin, &[3.0, 0.0, 0.0]);
+        // 6: JOINTS_0 at 264, 7: indices at 276 (padded to 284)
+        bin.extend_from_slice(&[0u8; 12]);
+        for i in [0u16, 1, 2, 0] {
+            bin.extend_from_slice(&i.to_le_bytes());
+        }
+        // 8: WEIGHTS_1 at 284, 9: JOINTS_1 at 332
+        f(&mut bin, &half);
+        bin.extend_from_slice(&[1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 0]);
+        let json = r#"{
+            "asset": {"version": "2.0"},
+            "scene": 0,
+            "scenes": [{"nodes": [0, 1, 2]}],
+            "nodes": [
+                {"name": "moving", "translation": [1, 0, 0]},
+                {"name": "still"},
+                {"mesh": 0, "skin": 0}
+            ],
+            "meshes": [{"primitives": [{"attributes": {"POSITION": 0, "NORMAL": 1,
+                "WEIGHTS_0": 2, "JOINTS_0": 6, "WEIGHTS_1": 8, "JOINTS_1": 9}, "indices": 7}]}],
+            "skins": [{"joints": [0, 1], "inverseBindMatrices": 3}],
+            "animations": [{"channels": [{"sampler": 0, "target": {"node": 0, "path": "translation"}}],
+                            "samplers": [{"input": 4, "output": 5}]}],
+            "accessors": [
+                {"bufferView": 0, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 1, "componentType": 5126, "count": 3, "type": "VEC3"},
+                {"bufferView": 2, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": 3, "componentType": 5126, "count": 2, "type": "MAT4"},
+                {"bufferView": 4, "componentType": 5126, "count": 1, "type": "SCALAR"},
+                {"bufferView": 5, "componentType": 5126, "count": 1, "type": "VEC3"},
+                {"bufferView": 6, "componentType": 5121, "count": 3, "type": "VEC4"},
+                {"bufferView": 7, "componentType": 5123, "count": 3, "type": "SCALAR"},
+                {"bufferView": 8, "componentType": 5126, "count": 3, "type": "VEC4"},
+                {"bufferView": 9, "componentType": 5121, "count": 3, "type": "VEC4"}
+            ],
+            "bufferViews": [
+                {"buffer": 0, "byteOffset": 0, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 36, "byteLength": 36},
+                {"buffer": 0, "byteOffset": 72, "byteLength": 48},
+                {"buffer": 0, "byteOffset": 120, "byteLength": 128},
+                {"buffer": 0, "byteOffset": 248, "byteLength": 4},
+                {"buffer": 0, "byteOffset": 252, "byteLength": 12},
+                {"buffer": 0, "byteOffset": 264, "byteLength": 12},
+                {"buffer": 0, "byteOffset": 276, "byteLength": 6},
+                {"buffer": 0, "byteOffset": 284, "byteLength": 48},
+                {"buffer": 0, "byteOffset": 332, "byteLength": 12}
+            ],
+            "buffers": [{"byteLength": 344}]
+        }"#;
+        let mut json = json.as_bytes().to_vec();
+        while !json.len().is_multiple_of(4) {
+            json.push(b' ');
+        }
+        let mut out = Vec::new();
+        out.extend_from_slice(b"glTF");
+        out.extend_from_slice(&2u32.to_le_bytes());
+        out.extend_from_slice(&((12 + 8 + json.len() + 8 + bin.len()) as u32).to_le_bytes());
+        out.extend_from_slice(&(json.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"JSON");
+        out.extend_from_slice(&json);
+        out.extend_from_slice(&(bin.len() as u32).to_le_bytes());
+        out.extend_from_slice(b"BIN\0");
+        out.extend_from_slice(&bin);
+        out
+    }
+
+    #[test]
+    fn skins_with_the_second_influence_set() {
+        // Joint 0 moves +2 and carries half of every vertex; the still joint
+        // in JOINTS_1 carries the other half, so the vertex moves +1. Reading
+        // only JOINTS_0 would renormalize and move it +2.
+        let model = GltfModel::from_glb(&glb_eight()).unwrap();
+        assert_eq!(
+            model.primitives[0].positions,
+            vec![[1.0, 0.0, 0.0], [2.0, 0.0, 0.0], [1.0, 1.0, 0.0]]
+        );
+    }
+
+    #[test]
+    fn rigged_keeps_the_second_influence_set() {
+        let model = GltfModel::from_glb_rigged(&glb_eight()).unwrap();
+        let skin = model.primitives[0].skin.as_ref().unwrap();
+        assert_eq!(skin.joints[0], [0, 0, 0, 0]);
+        assert_eq!(skin.weights[0], [0.5, 0.0, 0.0, 0.0]);
+        assert_eq!(skin.joints_1[0], [1, 0, 0, 0]);
+        assert_eq!(skin.weights_1[0], [0.5, 0.0, 0.0, 0.0]);
+        // A four-influence primitive keeps the second set empty.
+        let four = GltfModel::from_glb_rigged(&glb()).unwrap();
+        let four = four.primitives[0].skin.as_ref().unwrap();
+        assert!(four.joints_1.is_empty() && four.weights_1.is_empty());
     }
 
     #[test]

@@ -215,6 +215,9 @@ struct ModelVertex {
 struct SkinVertex {
     joints: [u32; 4],
     weights: [f32; 4],
+    // The second influence set; zero weights when the primitive has four.
+    joints_1: [u32; 4],
+    weights_1: [f32; 4],
 }
 
 #[repr(C)]
@@ -1086,7 +1089,7 @@ impl ModelRenderer {
         let skin_layout = wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<SkinVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
-            attributes: &wgpu::vertex_attr_array![3 => Uint32x4, 4 => Float32x4],
+            attributes: &wgpu::vertex_attr_array![3 => Uint32x4, 4 => Float32x4, 5 => Uint32x4, 6 => Float32x4],
         };
         let buffers = [Some(mesh_layout), Some(skin_layout)];
         let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
@@ -1486,6 +1489,8 @@ fn skin_vertices(p: &ModelPrimitive) -> Option<Vec<SkinVertex>> {
             .map(|i| SkinVertex {
                 joints: skin.joints.get(i).copied().unwrap_or([0; 4]),
                 weights: skin.weights.get(i).copied().unwrap_or([0.0; 4]),
+                joints_1: skin.joints_1.get(i).copied().unwrap_or([0; 4]),
+                weights_1: skin.weights_1.get(i).copied().unwrap_or([0.0; 4]),
             })
             .collect(),
     )

@@ -12,7 +12,7 @@
 // falloff. The sum times the albedo stays linear, clamped to 30, for the HDR
 // target and its image processing. Unlit materials skip the lights.
 //
-// A skinned draw (a player) moves each vertex by its four weighted joints
+// A skinned draw (a player) moves each vertex by its four (or eight) weighted joints
 // from the frame's joint palette, as Babylon's bonesVertex include does. A
 // draw's tint replaces the material's albedo colour (SHAG's
 // `applyVisualStyle`). Outlines are Babylon's OutlineRenderer: the mesh
@@ -136,6 +136,8 @@ struct VertexOut {
 struct SkinIn {
     @location(3) joints: vec4u,
     @location(4) weights: vec4f,
+    @location(5) joints_1: vec4u,
+    @location(6) weights_1: vec4f,
 };
 
 fn skin_matrix(skin: SkinIn) -> mat4x4f {
@@ -143,7 +145,11 @@ fn skin_matrix(skin: SkinIn) -> mat4x4f {
     return joints[base + skin.joints.x] * skin.weights.x
         + joints[base + skin.joints.y] * skin.weights.y
         + joints[base + skin.joints.z] * skin.weights.z
-        + joints[base + skin.joints.w] * skin.weights.w;
+        + joints[base + skin.joints.w] * skin.weights.w
+        + joints[base + skin.joints_1.x] * skin.weights_1.x
+        + joints[base + skin.joints_1.y] * skin.weights_1.y
+        + joints[base + skin.joints_1.z] * skin.weights_1.z
+        + joints[base + skin.joints_1.w] * skin.weights_1.w;
 }
 
 fn shade_vertex(in: VertexIn, model: mat4x4f) -> VertexOut {
