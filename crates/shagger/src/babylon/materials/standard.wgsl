@@ -105,6 +105,8 @@ struct VertexOut {
 struct SkinIn {
     @location(3) joints: vec4u,
     @location(4) weights: vec4f,
+    @location(5) joints_1: vec4u,
+    @location(6) weights_1: vec4f,
 };
 
 fn skin_matrix(skin: SkinIn) -> mat4x4f {
@@ -112,7 +114,11 @@ fn skin_matrix(skin: SkinIn) -> mat4x4f {
     return joints[base + skin.joints.x] * skin.weights.x
         + joints[base + skin.joints.y] * skin.weights.y
         + joints[base + skin.joints.z] * skin.weights.z
-        + joints[base + skin.joints.w] * skin.weights.w;
+        + joints[base + skin.joints.w] * skin.weights.w
+        + joints[base + skin.joints_1.x] * skin.weights_1.x
+        + joints[base + skin.joints_1.y] * skin.weights_1.y
+        + joints[base + skin.joints_1.z] * skin.weights_1.z
+        + joints[base + skin.joints_1.w] * skin.weights_1.w;
 }
 
 fn standard_vertex(in: VertexIn, model: mat4x4f) -> VertexOut {
