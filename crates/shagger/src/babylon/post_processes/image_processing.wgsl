@@ -7,8 +7,9 @@
 //
 // Changes: FROMLINEARSPACE with IMAGEPROCESSING, as DefaultRenderingPipeline
 // runs it on an HDR target: exposure, the vignette (multiply or opaque), to
-// gamma, saturate, contrast. No white balance, tone mapping, colour grading,
-// colour curves or dithering. The target is read texel for texel.
+// tone mapping (TONEMAPPING standard, ACES or KHR_PBR_NEUTRAL), to gamma,
+// saturate, contrast. No white balance, colour grading, colour curves or
+// dithering. The target is read texel for texel.
 
 struct Settings {
     // x: exposureLinear, y: contrast, z: 1 vignette, w: 1 vignette opaque
@@ -21,7 +22,51 @@ struct Settings {
     // SHAG's colour correction (ColorCorrectionPostProcess): the matrix's
     // rows; color_rows[0].w is 1 when set.
     color_rows: array<vec4f, 3>,
+    // x: tone mapping (0 off, 1 standard, 2 ACES, 3 Khronos PBR Neutral).
+    tone: vec4f,
 };
+
+// https://github.com/TheRealMJP/BakingLab/blob/master/BakingLab/ACES.hlsl,
+// as imageProcessingFunctions.fx has it (GLSL's column-major mat3).
+const ACES_INPUT: mat3x3f = mat3x3f(
+    vec3f(0.59719, 0.07600, 0.02840),
+    vec3f(0.35458, 0.90834, 0.13383),
+    vec3f(0.04823, 0.01566, 0.83777),
+);
+const ACES_OUTPUT: mat3x3f = mat3x3f(
+    vec3f(1.60475, -0.10208, -0.00327),
+    vec3f(-0.53108, 1.10813, -0.07276),
+    vec3f(-0.07367, -0.00605, 1.07602),
+);
+
+fn rrt_and_odt_fit(v: vec3f) -> vec3f {
+    let a = v * (v + 0.0245786) - 0.000090537;
+    let b = v * (0.983729 * v + 0.4329510) + 0.238081;
+    return a / b;
+}
+
+fn aces_fitted(color: vec3f) -> vec3f {
+    return clamp(ACES_OUTPUT * rrt_and_odt_fit(ACES_INPUT * color), vec3f(0.0), vec3f(1.0));
+}
+
+// KHRToneMapping: Khronos PBR Neutral.
+fn khr_tone_mapping(input: vec3f) -> vec3f {
+    var color = input;
+    let start_compression = 0.8 - 0.04;
+    let desaturation = 0.15;
+    let x = min(color.r, min(color.g, color.b));
+    let offset = select(0.04, x - 6.25 * x * x, x < 0.08);
+    color -= offset;
+    let peak = max(color.r, max(color.g, color.b));
+    if peak < start_compression {
+        return color;
+    }
+    let d = 1.0 - start_compression;
+    let new_peak = 1.0 - d * d / (peak + d - start_compression);
+    color *= new_peak / peak;
+    let g = 1.0 - 1.0 / (desaturation * (peak - new_peak) + 1.0);
+    return mix(color, vec3f(new_peak), g);
+}
 
 @group(0) @binding(0) var source: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> settings: Settings;
@@ -55,6 +100,15 @@ fn fs_main(@builtin(position) frag: vec4f) -> @location(0) vec4f {
             let multiplier = mix(vignette_color, vec3f(1.0), vignette);
             result = vec4f(result.rgb * multiplier, result.a);
         }
+    }
+    let tone = settings.tone.x;
+    if tone > 2.5 {
+        result = vec4f(khr_tone_mapping(result.rgb), result.a);
+    } else if tone > 1.5 {
+        result = vec4f(aces_fitted(result.rgb), result.a);
+    } else if tone > 0.5 {
+        let tonemapping_calibration = 1.590579;
+        result = vec4f(vec3f(1.0) - exp2(-tonemapping_calibration * result.rgb), result.a);
     }
     var rgb = pow(result.rgb, vec3f(GAMMA_ENCODE_POWER_APPROX));
     rgb = clamp(rgb, vec3f(0.0), vec3f(1.0));

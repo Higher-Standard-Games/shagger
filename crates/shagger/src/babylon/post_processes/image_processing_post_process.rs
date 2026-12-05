@@ -5,7 +5,8 @@
 // packages/dev/core/src/Materials/imageProcessingConfiguration.ts (the
 // settings and `bind`) and PostProcesses/imageProcessingPostProcess.ts.
 //
-// Changes: only exposure, contrast and the vignette; one full-screen pass
+// Changes: only exposure, contrast, the vignette and tone mapping (standard,
+// ACES and Khronos PBR Neutral, from imageProcessingFunctions.fx); one full-screen pass
 // from an HDR target (`fromLinearSpace`, as DefaultRenderingPipeline sets
 // it) into the output. A last colour matrix on the encoded output stands in
 // for SHAG's colour-correction pass (`color_matrix`).
@@ -53,11 +54,25 @@ impl Default for Vignette {
     }
 }
 
+/// `toneMappingType`, when `toneMappingEnabled`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToneMapping {
+    /// `TONEMAPPING_STANDARD`: `1 - exp2(-1.590579 x)`.
+    Standard,
+    /// `TONEMAPPING_ACES`: Stephen Hill's fit of the ACES RRT and ODT.
+    Aces,
+    /// `TONEMAPPING_KHR_PBR_NEUTRAL`: Khronos PBR Neutral, which keeps
+    /// hues and base colours below its knee.
+    KhrPbrNeutral,
+}
+
 /// `ImageProcessingConfiguration`, the settings the post-process takes.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct ImageProcessingConfiguration {
     pub exposure: f64,
     pub contrast: f64,
+    /// `toneMappingEnabled` with its `toneMappingType`; `None` is off.
+    pub tone_mapping: Option<ToneMapping>,
     /// `vignetteEnabled`, with its settings.
     pub vignette: Option<Vignette>,
     /// Not Babylon's: SHAG's `ColorCorrectionPostProcess` matrix (row-major,
@@ -70,6 +85,7 @@ impl Default for ImageProcessingConfiguration {
         Self {
             exposure: 1.0,
             contrast: 1.0,
+            tone_mapping: None,
             vignette: None,
             color_matrix: None,
         }
@@ -85,6 +101,8 @@ struct Settings {
     inverse_screen: [f32; 4],
     /// The colour matrix's rows (w of the first: 1 when set).
     color_rows: [[f32; 4]; 3],
+    /// x: tone mapping (0 off, 1 standard, 2 ACES, 3 Khronos PBR Neutral).
+    tone: [f32; 4],
 }
 
 /// `Scalar.Lerp` (`Mix` in the configuration's bind).
@@ -103,6 +121,17 @@ impl ImageProcessingConfiguration {
             vignette_settings2: [0.0; 4],
             inverse_screen: [inverse_width as f32, inverse_height as f32, 0.0, 0.0],
             color_rows: [[0.0; 4]; 3],
+            tone: [
+                match self.tone_mapping {
+                    None => 0.0,
+                    Some(ToneMapping::Standard) => 1.0,
+                    Some(ToneMapping::Aces) => 2.0,
+                    Some(ToneMapping::KhrPbrNeutral) => 3.0,
+                },
+                0.0,
+                0.0,
+                0.0,
+            ],
         };
         if let Some(m) = self.color_matrix {
             for (row, out) in settings.color_rows.iter_mut().enumerate() {
@@ -278,6 +307,7 @@ mod tests {
         let config = ImageProcessingConfiguration {
             exposure: 1.0,
             contrast: 1.05,
+            tone_mapping: None,
             vignette: Some(Vignette {
                 weight: 0.3,
                 stretch: 0.5,
@@ -302,5 +332,11 @@ mod tests {
         .settings(4, 4)
         .color_rows;
         assert_eq!(rows, [[1.0, 2.0, 3.0, 1.0], [4.0, 5.0, 6.0, 0.0], [7.0, 8.0, 9.0, 0.0]]);
+        assert_eq!(config.settings(4, 4).tone[0], 0.0);
+        let aces = ImageProcessingConfiguration {
+            tone_mapping: Some(ToneMapping::Aces),
+            ..config
+        };
+        assert_eq!(aces.settings(4, 4).tone[0], 2.0);
     }
 }

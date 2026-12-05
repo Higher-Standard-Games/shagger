@@ -98,6 +98,16 @@ pub struct TextureInfo {
     pub tex_coord: u32,
 }
 
+/// A material's `occlusionTexture`: a texture and how strongly it occludes.
+#[derive(Debug, Clone, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OcclusionTextureInfo {
+    pub index: usize,
+    #[serde(default)]
+    pub tex_coord: u32,
+    pub strength: Option<f32>,
+}
+
 #[derive(Debug, Clone, Deserialize, Default)]
 #[serde(rename_all = "camelCase")]
 pub struct PbrMetallicRoughness {
@@ -116,6 +126,7 @@ pub struct Material {
     #[serde(default)]
     pub pbr_metallic_roughness: Option<PbrMetallicRoughness>,
     pub normal_texture: Option<TextureInfo>,
+    pub occlusion_texture: Option<OcclusionTextureInfo>,
     pub emissive_texture: Option<TextureInfo>,
     pub emissive_factor: Option<[f32; 3]>,
     pub alpha_mode: Option<String>,

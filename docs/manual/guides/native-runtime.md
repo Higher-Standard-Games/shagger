@@ -36,7 +36,7 @@ Both client WebSockets, the lobby's and the game server's, accept messages and f
 
 ## WebAssembly
 
-`shagger` builds for `wasm32-unknown-unknown` with no feature to choose: what a browser build cannot have is left out by target (`cfg(not(target_arch = "wasm32"))`), and native builds keep all of it. CI checks the wasm32 build with clippy.
+`shagger` builds for `wasm32-unknown-unknown` with no feature to choose: what a browser build cannot have is left out by target (`cfg(not(target_arch = "wasm32"))`), and native builds keep all of it. The networking modules need both the default `network` feature and a native target, so on wasm32 they are left out whether or not the feature is on. CI checks the wasm32 build with clippy.
 
 | Left out for wasm32 | Why |
 | --- | --- |
