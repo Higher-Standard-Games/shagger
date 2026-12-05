@@ -62,20 +62,20 @@ web-time = "1"
 # Native builds get all of it, as before; for wasm32 it and the modules that
 # use it are left out.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-# The game server and lobby connections (RUST.md 4.1): WebSocket over rustls,
-# trusting the Mozilla roots bundled by webpki-roots, on a tokio runtime that
-# runs on the network thread.
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+# The game server and lobby connections (RUST.md 4.1), with the `network`
+# feature: WebSocket over rustls, trusting the Mozilla roots bundled by
+# webpki-roots, on a tokio runtime that runs on the network thread.
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"], optional = true }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"], optional = true }
 # tokio-tungstenite leaves the choice of rustls crypto provider to us; without
 # one, the first wss:// connection panics. ring builds without a C toolchain
 # beyond cc and is the provider RUST.md 4.1 names.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-webpki-roots = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+webpki-roots = { version = "1", optional = true }
 # Demo and package downloads over HTTP(S) (RUST.md 7), on rustls with ring
 # like the websocket, which the downloader installs as the provider.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
 # Streamed music (audio/music). rmp3 builds minimp3 from C.
 rmp3 = { version = "0.3", features = ["std"] }
 # The clipboard and the Linux display servers for egui-winit. arboard, the
@@ -89,6 +89,14 @@ egui-winit = { version = "0.37", default-features = false, features = ["clipboar
 wgpu = { version = "30", features = ["fragile-send-sync-non-atomic-wasm"] }
 
 # Standard output and error into a file (core/console_log).
+[features]
+default = ["network"]
+# The game server, lobby and package/demo downloads. Off, the engine has no
+# networking crates at all (tools that must stay offline, such as asset
+# viewers); the lobby client, network session, HTTP fetch, settings sync
+# and package sync are then left out.
+network = ["dep:futures-util", "dep:tokio", "dep:tokio-tungstenite", "dep:rustls", "dep:webpki-roots", "dep:reqwest"]
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
