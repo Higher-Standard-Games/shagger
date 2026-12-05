@@ -13,3 +13,4 @@ pub mod physics_system;
 pub mod player_physics_constants;
 pub mod sweep_backend_adapter;
 pub mod sweep_collision_backend;
+pub mod tiled_collision;

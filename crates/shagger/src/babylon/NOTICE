@@ -13,6 +13,14 @@ Ported files, with the Babylon.js source each came from and its version:
     Babylon.js 9.31.2: carrying a clip's keys from one rig's rest onto
     another's, as SHAG retargets the shared player clips to each body.
 
+  cameras/arc_rotate_camera.rs
+    from packages/dev/core/src/Cameras/arcRotateCamera.ts (alpha, beta,
+    radius, target, the limits, _checkLimits, rebuildAnglesAndRadius,
+    setTarget, _getViewMatrix, ComputeAlpha, ComputeBeta), camera.ts (fov,
+    minZ, maxZ), Maths/math.vector.ts (Matrix.LookAtLHToRef) and
+    Culling/ray.core.ts (Ray.intersectsPlane), Babylon.js 9.38.1: the orbit
+    camera SHAG's isometric and side-view camera rigs drive.
+
   maths/math_glam.rs
     from packages/dev/core/src/Maths/math.vector.ts (Matrix.decompose,
     Quaternion.FromRotationMatrixToRef, FromUnitVectorsToRef,

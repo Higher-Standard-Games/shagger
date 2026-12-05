@@ -6,12 +6,14 @@
 
 pub mod bsp;
 pub mod collision;
+pub mod core;
 pub mod demo;
 pub mod entities;
 pub mod fdlibm;
 pub mod js;
 pub mod json;
 pub mod math_random;
+pub mod movement;
 pub mod net;
 pub mod network;
 pub mod physics;
