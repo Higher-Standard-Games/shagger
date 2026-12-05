@@ -101,7 +101,8 @@ struct Settings {
     inverse_screen: [f32; 4],
     /// The colour matrix's rows (w of the first: 1 when set).
     color_rows: [[f32; 4]; 3],
-    /// x: tone mapping (0 off, 1 standard, 2 ACES, 3 Khronos PBR Neutral).
+    /// x: tone mapping (0 off, 1 standard, 2 ACES, 3 Khronos PBR Neutral);
+    /// y: 1 when the input is not in linear space (`fromLinearSpace` false).
     tone: [f32; 4],
 }
 
@@ -175,6 +176,7 @@ pub struct ImageProcessingPostProcess {
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     settings: wgpu::Buffer,
+    from_linear_space: bool,
 }
 
 impl ImageProcessingPostProcess {
@@ -246,7 +248,21 @@ impl ImageProcessingPostProcess {
             pipeline,
             layout,
             settings,
+            from_linear_space: true,
         }
+    }
+
+    /// `fromLinearSpace`: whether the input is linear light, encoded to gamma
+    /// on output (the default). With `false` the processed values are written
+    /// as they are, for input already in display space.
+    pub fn set_from_linear_space(&mut self, from_linear_space: bool) {
+        self.from_linear_space = from_linear_space;
+    }
+
+    /// See [`Self::set_from_linear_space`].
+    #[must_use]
+    pub fn from_linear_space(&self) -> bool {
+        self.from_linear_space
     }
 
     /// Runs the pass: `source` (the HDR target, `width` × `height`) into
@@ -260,8 +276,9 @@ impl ImageProcessingPostProcess {
         output: &wgpu::TextureView,
         size: (u32, u32),
     ) {
-        gpu.queue
-            .write_buffer(&self.settings, 0, bytemuck::bytes_of(&config.settings(size.0, size.1)));
+        let mut settings = config.settings(size.0, size.1);
+        settings.tone[1] = if self.from_linear_space { 0.0 } else { 1.0 };
+        gpu.queue.write_buffer(&self.settings, 0, bytemuck::bytes_of(&settings));
         let bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("image processing"),
             layout: &self.layout,
@@ -338,5 +355,30 @@ mod tests {
             ..config
         };
         assert_eq!(aces.settings(4, 4).tone[0], 2.0);
+    }
+
+    #[test]
+    fn input_already_in_display_space_is_not_encoded_again() {
+        use crate::rendering::gpu::Gpu;
+        use crate::rendering::offscreen::render_hdr_to_rgba;
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("no GPU adapter; skipping");
+            return;
+        };
+        let clear = wgpu::Color {
+            r: 0.25,
+            g: 0.25,
+            b: 0.25,
+            a: 1.0,
+        };
+        let config = ImageProcessingConfiguration::default();
+        let mut post = ImageProcessingPostProcess::new(&gpu, wgpu::TextureFormat::Rgba8Unorm);
+        assert!(post.from_linear_space());
+        let encoded = render_hdr_to_rgba(&gpu, 4, 4, clear, &post, &config, |_| {})[0];
+        post.set_from_linear_space(false);
+        let raw = render_hdr_to_rgba(&gpu, 4, 4, clear, &post, &config, |_| {})[0];
+        // 0.25^(1/2.2) is 0.533; unencoded it stays 0.25.
+        assert!((i32::from(encoded) - 136).abs() <= 2, "{encoded}");
+        assert!((i32::from(raw) - 64).abs() <= 2, "{raw}");
     }
 }
