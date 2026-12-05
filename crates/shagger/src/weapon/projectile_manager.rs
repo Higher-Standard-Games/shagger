@@ -12,7 +12,7 @@ use glam::{DVec3, Mat4, Quat, Vec3};
 use crate::babylon::materials::standard_material::{StandardAlphaMode, StandardMaterialParams, TextureUse};
 use crate::babylon::meshes::ribbon_builder::create_ribbon_double_side;
 use crate::babylon::meshes::vertex_data::VertexData;
-use crate::loader::model::gltf_model::{AlphaMode, GltfModel, ModelImage, ModelMaterial, ModelPrimitive, Skeleton};
+use crate::loader::model::gltf_model::{GltfModel, ModelImage, ModelMaterial, ModelPrimitive, Skeleton};
 use crate::loader::model::md3_loader::{
     Md3StageAnimation, create_material_from_shader, create_surface_mesh, is_effect_surface, parse_md3,
 };
@@ -135,19 +135,9 @@ pub fn load_projectile_model(
         let index = materials.len();
         materials.push(ModelMaterial {
             name: format!("{index}"),
-            base_color: [1.0; 4],
             base_color_image: image,
             metallic: 0.0,
-            roughness: 1.0,
-            metallic_roughness_image: None,
-            normal_image: None,
-            occlusion_image: None,
-            occlusion_strength: 1.0,
-            emissive: [0.0; 3],
-            emissive_image: None,
-            alpha_mode: AlphaMode::Opaque,
-            alpha_cutoff: 0.5,
-            double_sided: false,
+            ..Default::default()
         });
         modes.push(md3.params);
         animations.push(md3.animation);
@@ -526,16 +516,7 @@ pub fn upload_textured_standard_mesh(
             base_color: [1.0; 4],
             base_color_image: image.as_ref().map(|_| 0),
             metallic: 0.0,
-            roughness: 1.0,
-            metallic_roughness_image: None,
-            normal_image: None,
-            occlusion_image: None,
-            occlusion_strength: 1.0,
-            emissive: [0.0; 3],
-            emissive_image: None,
-            alpha_mode: AlphaMode::Opaque,
-            alpha_cutoff: 0.5,
-            double_sided: false,
+            ..Default::default()
         }],
         images: image.into_iter().collect(),
         attachment_points: Default::default(),

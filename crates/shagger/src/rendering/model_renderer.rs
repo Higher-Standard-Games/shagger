@@ -1566,22 +1566,7 @@ impl ModelRenderer {
         let device = &gpu.device;
         let mut views: HashMap<usize, wgpu::TextureView> = HashMap::new();
         let mut materials = Vec::new();
-        let fallback = ModelMaterial {
-            name: String::new(),
-            base_color: [1.0; 4],
-            base_color_image: None,
-            metallic: 1.0,
-            roughness: 1.0,
-            metallic_roughness_image: None,
-            normal_image: None,
-            occlusion_image: None,
-            occlusion_strength: 1.0,
-            emissive: [0.0; 3],
-            emissive_image: None,
-            alpha_mode: AlphaMode::Opaque,
-            alpha_cutoff: 0.5,
-            double_sided: false,
-        };
+        let fallback = ModelMaterial::default();
         let count = model.materials.len().max(1);
         for i in 0..count {
             let m = model.materials.get(i).unwrap_or(&fallback);
@@ -2597,20 +2582,9 @@ mod tests {
             bytes,
         };
         let material = |base: Option<usize>, normal: Option<usize>| ModelMaterial {
-            name: String::new(),
-            base_color: [1.0; 4],
             base_color_image: base,
-            metallic: 1.0,
-            roughness: 1.0,
-            metallic_roughness_image: None,
             normal_image: normal,
-            emissive: [0.0; 3],
-            emissive_image: None,
-            alpha_mode: AlphaMode::Opaque,
-            alpha_cutoff: 0.5,
-            double_sided: false,
-            occlusion_image: None,
-            occlusion_strength: 1.0,
+            ..Default::default()
         };
         GltfModel {
             primitives: Vec::new(),
