@@ -55,9 +55,7 @@ use super::reflection_probe::SpecularProbe;
 use crate::babylon::materials::standard_material::StandardAlphaMode;
 use crate::babylon::materials::standard_material::StandardMaterialParams;
 use crate::babylon::materials::texture::TextureMatrix;
-use crate::loader::model::gltf_model::{
-    AlphaMode, ExtendedSkinStreams, GltfModel, ModelImage, ModelMaterial, ModelPrimitive,
-};
+use crate::loader::model::gltf_model::{AlphaMode, ExtendedSkinStreams, GltfModel, ModelMaterial, ModelPrimitive};
 
 type LightmapUpload<'a> = (&'a [Option<Vec<[f32; 2]>>], &'a wgpu::TextureView, f32);
 use crate::loader::texture::decode_image;
@@ -293,6 +291,23 @@ impl MeshData {
     }
 }
 
+/// A texture made for built meshes ([`ModelRenderer::add_texture`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModelTexture(usize);
+
+/// The textures a built mesh's material reads ([`ModelRenderer::upload_mesh`]);
+/// each replaces the material's image of that kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeshTextures {
+    /// Base colour, in display gamma as glTF stores it.
+    pub base: Option<ModelTexture>,
+    /// A tangent-space normal map.
+    pub normal: Option<ModelTexture>,
+    /// glTF's metallic (blue) and roughness (green) map, with occlusion in
+    /// red when the renderer reads packed occlusion.
+    pub metallic_roughness: Option<ModelTexture>,
+}
+
 /// A buffer of at least `bytes`, kept when big enough: a mesh rewritten each
 /// frame grows to its largest frame and then reuses its buffers.
 fn fit_buffer(gpu: &Gpu, buffer: &mut wgpu::Buffer, label: &str, usage: wgpu::BufferUsages, bytes: &[u8]) {
@@ -350,6 +365,14 @@ pub struct ModelDraw {
     pub key_light: Option<KeyLight>,
     /// Rippling light on the model's two pole discs (lit materials only).
     pub pole_ripple: Option<PoleRipple>,
+    /// How strongly a lit surface shows the planar mirror's view
+    /// ([`ModelRenderer::set_mirror_texture`]), 0 to 1; 0 (none) by
+    /// default. Not SHAG's: an opt-in for an ice sheet.
+    pub mirror: f32,
+    /// The outline's width is in target pixels
+    /// ([`ModelRenderer::set_target_size`]) rather than bind-space units,
+    /// so it stays one weight at any distance. Not SHAG's; off by default.
+    pub outline_in_pixels: bool,
 }
 
 /// wash-fps `client/bomb/EmpCorePlugin.ts`: a disc of light on each pole of
@@ -416,6 +439,8 @@ impl ModelDraw {
             cull: true,
             key_light: None,
             pole_ripple: None,
+            mirror: 0.0,
+            outline_in_pixels: false,
         }
     }
 }
@@ -456,6 +481,8 @@ struct DrawUniform {
     ripple_tint: [f32; 4],
     /// x: ring frequency, y: ring speed.
     ripple_rings: [f32; 4],
+    /// x: the planar mirror's strength, y: 1 for an outline in pixels.
+    mirror: [f32; 4],
 }
 
 #[repr(C)]
@@ -488,6 +515,11 @@ struct Globals {
     /// map coordinates, z: the receiver's normal offset in world units,
     /// w: the filter's reach in texels.
     shadow: [f32; 4],
+    /// x, y: one target pixel's share of the target (0 unset); z: 1 when a
+    /// mirror view is bound.
+    screen: [f32; 4],
+    /// x: 1 to drop what lies below the plane at height y.
+    clip: [f32; 4],
 }
 
 #[repr(C)]
@@ -688,7 +720,9 @@ fn draw_visible(frustum: &Frustum, draw: &ModelDraw, (min, max): (Vec3, Vec3), s
     if skinned {
         half = Vec3::splat(half.max_element() * SKINNED_BOUNDS_GROWTH);
     }
-    half += Vec3::splat(draw.outline.map_or(0.0, |o| o.width.max(0.0)));
+    if !draw.outline_in_pixels {
+        half += Vec3::splat(draw.outline.map_or(0.0, |o| o.width.max(0.0)));
+    }
     // The world box of a transformed box: the centre moved, each axis'
     // half the sum of the absolute matrix entries' reach.
     let world_center = draw.world.transform_point3(center);
@@ -809,6 +843,15 @@ pub struct ModelRenderer {
     shadow: Option<ModelShadow>,
     shadow_map: wgpu::TextureView,
     shadow_sampler: wgpu::Sampler,
+    /// The opt-in mirror view ([`Self::set_mirror_texture`]) and the 1x1
+    /// stand-in bound without one (and always for the second view, which
+    /// may be drawing the mirror).
+    mirror_view: Option<wgpu::TextureView>,
+    mirror_stand_in: wgpu::TextureView,
+    /// One target pixel's share of the target ([`Self::set_target_size`]).
+    target_share: [f32; 2],
+    /// Front faces wind counter-clockwise on screen ([`Self::set_right_handed`]).
+    right_handed: bool,
     shadow_layout: wgpu::PipelineLayout,
     shadow_globals: wgpu::Buffer,
     shadow_bind_group: wgpu::BindGroup,
@@ -842,6 +885,8 @@ pub struct ModelRenderer {
     /// hand weapon), and its images are decoded and stored once. Models are
     /// never removed, so this holds nothing the models do not.
     images: HashMap<Vec<u8>, Option<wgpu::TextureView>>,
+    /// Textures made for built meshes ([`Self::add_texture`]).
+    textures: Vec<wgpu::TextureView>,
     lights: Vec<ModelLight>,
     dynamic: DynamicLightBlock,
     /// World fog, from the next `prepare`.
@@ -923,6 +968,7 @@ struct GlobalsViews<'a> {
     sampler: &'a wgpu::Sampler,
     shadow: &'a wgpu::TextureView,
     shadow_sampler: &'a wgpu::Sampler,
+    mirror: &'a wgpu::TextureView,
 }
 
 fn model_globals_bind_group(
@@ -936,6 +982,7 @@ fn model_globals_bind_group(
         sampler,
         shadow,
         shadow_sampler,
+        mirror,
     } = *views;
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("model globals"),
@@ -961,8 +1008,46 @@ fn model_globals_bind_group(
                 binding: 4,
                 resource: wgpu::BindingResource::Sampler(shadow_sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(mirror),
+            },
         ],
     })
+}
+
+/// The 1x1 black stand-in for the mirror view, in the renderer's format.
+fn mirror_stand_in(gpu: &Gpu, format: wgpu::TextureFormat) -> wgpu::TextureView {
+    gpu.device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some("model mirror stand-in"),
+            size: wgpu::Extent3d {
+                width: 1,
+                height: 1,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// The view and projection a planar mirror's view is drawn with
+/// ([`ModelRenderer::set_mirror_view`]): the world reflected in the
+/// horizontal plane at `height`, then flipped left to right in clip space so
+/// faces keep their winding and the models' own pipelines draw it (as the
+/// water's actor reflection does). The model shader undoes the flip when it
+/// reads the view back.
+#[must_use]
+pub fn mirror_view_projection(view_proj: Mat4, height: f32) -> Mat4 {
+    let reflect = Mat4::from_translation(Vec3::new(0.0, height, 0.0))
+        * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0))
+        * Mat4::from_translation(Vec3::new(0.0, -height, 0.0));
+    Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) * view_proj * reflect
 }
 
 /// A depth texture for the shadow map (or the 1x1 stand-in).
@@ -1019,6 +1104,17 @@ impl ModelRenderer {
                     binding: 4,
                     visibility: wgpu::ShaderStages::FRAGMENT,
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
+                // The opt-in mirror view, read texel by texel.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 5,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
                     count: None,
                 },
             ],
@@ -1099,11 +1195,13 @@ impl ModelRenderer {
         let shadow_map = shadow_texture(gpu, "model shadow off", 1);
         // The shadow pass's own globals, which cannot sample the map it draws.
         let shadow_stand_in = shadow_texture(gpu, "model shadow stand-in", 1);
+        let mirror_stand_in = mirror_stand_in(gpu, color_format);
         let globals_views = GlobalsViews {
             probe: &black_probe,
             sampler: &probe_sampler,
             shadow: &shadow_map,
             shadow_sampler: &shadow_sampler,
+            mirror: &mirror_stand_in,
         };
         let globals_bind_group = model_globals_bind_group(gpu, &globals_layout, &globals_buffer, &globals_views);
         let view_buffer = device.create_buffer(&wgpu::BufferDescriptor {
@@ -1159,6 +1257,10 @@ impl ModelRenderer {
         let flat_normal = upload_texture(gpu, "model flat normal", &Rgba8Image::solid([128, 128, 255, 255]))
             .create_view(&wgpu::TextureViewDescriptor::default());
         Self {
+            mirror_view: None,
+            mirror_stand_in,
+            target_share: [0.0; 2],
+            right_handed: false,
             identity: NEXT_RENDERER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             gpu_serial: gpu.serial(),
             color_format,
@@ -1200,6 +1302,7 @@ impl ModelRenderer {
             skin_detail: None,
             models: Vec::new(),
             images: HashMap::new(),
+            textures: Vec::new(),
             lights: Vec::new(),
             dynamic: DynamicLightBlock::default(),
             fog: FogUniforms::default(),
@@ -1309,8 +1412,13 @@ impl ModelRenderer {
             sampler: &self.probe_sampler,
             shadow: &self.shadow_map,
             shadow_sampler: &self.shadow_sampler,
+            mirror: self.mirror_view.as_ref().unwrap_or(&self.mirror_stand_in),
         };
         self.globals_bind_group = model_globals_bind_group(gpu, &self.globals_layout, &self.globals_buffer, &views);
+        let views = GlobalsViews {
+            mirror: &self.mirror_stand_in,
+            ..views
+        };
         self.view_bind_group = model_globals_bind_group(gpu, &self.globals_layout, &self.view_buffer, &views);
     }
 
@@ -1518,7 +1626,7 @@ impl ModelRenderer {
         model: &GltfModel,
         mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
     ) -> ModelHandle {
-        self.upload_inner(gpu, model, mode, None, None)
+        self.upload_inner(gpu, model, mode, None, None, HashMap::new())
     }
 
     /// Upload an opt-in rigged model with a second skin stream. Models
@@ -1569,7 +1677,7 @@ impl ModelRenderer {
         {
             return Err("invalid extended skin stream");
         }
-        Ok(self.upload_inner(gpu, model, mode, None, Some(streams)))
+        Ok(self.upload_inner(gpu, model, mode, None, Some(streams), HashMap::new()))
     }
 
     /// Opt-in static diffuse irradiance. UV1 streams correspond to the model's
@@ -1630,7 +1738,7 @@ impl ModelRenderer {
             &atlas.pixels,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(self.upload_inner(gpu, model, mode, Some((uvs, &view, range)), None))
+        Ok(self.upload_inner(gpu, model, mode, Some((uvs, &view, range)), None, HashMap::new()))
     }
 
     fn upload_inner(
@@ -1640,9 +1748,11 @@ impl ModelRenderer {
         mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
         lightmap: Option<LightmapUpload<'_>>,
         extended: Option<&ExtendedSkinStreams>,
+        // Views for image indices that are already textures (built meshes').
+        preset: HashMap<usize, wgpu::TextureView>,
     ) -> ModelHandle {
         let device = &gpu.device;
-        let mut views: HashMap<usize, wgpu::TextureView> = HashMap::new();
+        let mut views = preset;
         let mut materials = Vec::new();
         let fallback = ModelMaterial::default();
         let count = model.materials.len().max(1);
@@ -1927,8 +2037,59 @@ impl ModelRenderer {
         ModelHandle(self.models.len() - 1)
     }
 
+    /// Uploads an RGBA8 image (display gamma, as glTF stores base colour)
+    /// with its mip chain, for built meshes ([`MeshTextures`]). Not SHAG's.
+    pub fn add_texture(&mut self, gpu: &Gpu, image: &Rgba8Image) -> Result<ModelTexture, &'static str> {
+        let limit = gpu.device.limits().max_texture_dimension_2d;
+        if image.width == 0
+            || image.height == 0
+            || (image.width as usize) * (image.height as usize) * 4 != image.pixels.len()
+        {
+            return Err("texture is not width by height RGBA8");
+        }
+        let levels = super::world_renderer::texture_levels(image, limit);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("model built texture"),
+            size: wgpu::Extent3d {
+                width: levels[0].width,
+                height: levels[0].height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (mip_level, level) in levels.iter().enumerate() {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mip_level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &level.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(level.width * 4),
+                    rows_per_image: Some(level.height),
+                },
+                wgpu::Extent3d {
+                    width: level.width,
+                    height: level.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.textures
+            .push(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        Ok(ModelTexture(self.textures.len() - 1))
+    }
+
     /// Uploads a mesh the program built ([`MeshData`]) with one material
-    /// (its images, if any, in `images`), drawn as `mode` says. The mesh is
+    /// reading `textures` ([`Self::add_texture`]), drawn as `mode` says. The mesh is
     /// primitive 0 of the returned model; [`Self::rewrite_mesh`] replaces
     /// its geometry, of any size, every frame if need be. Vertex colours
     /// take effect on lit unskinned materials; a standard material ignores
@@ -1938,10 +2099,26 @@ impl ModelRenderer {
         gpu: &Gpu,
         mesh: &MeshData,
         material: &ModelMaterial,
-        images: &[ModelImage],
+        textures: MeshTextures,
         mode: ModelMaterialMode,
     ) -> Result<ModelHandle, &'static str> {
         mesh.check()?;
+        let mut preset = HashMap::new();
+        let mut slot = |texture: Option<ModelTexture>| {
+            let view = self.textures.get(texture?.0)?.clone();
+            let index = preset.len();
+            preset.insert(index, view);
+            Some(index)
+        };
+        let material = ModelMaterial {
+            base_color_image: slot(textures.base),
+            normal_image: slot(textures.normal),
+            metallic_roughness_image: slot(textures.metallic_roughness),
+            emissive_image: None,
+            occlusion_image: None,
+            ..material.clone()
+        };
+        let material = &material;
         let (min, max) = position_bounds(&mesh.positions);
         let vertices = mesh.vertices();
         let model = GltfModel {
@@ -1960,11 +2137,11 @@ impl ModelRenderer {
                 skin: None,
             }],
             materials: vec![material.clone()],
-            images: images.to_vec(),
+            images: Vec::new(),
             attachment_points: Default::default(),
             skeleton: Default::default(),
         };
-        let handle = self.upload_inner(gpu, &model, |_| mode, None, None);
+        let handle = self.upload_inner(gpu, &model, |_| mode, None, None, preset);
         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         let colors = mesh.colors();
         let p = &mut self.models[handle.0].primitives[0];
@@ -2417,6 +2594,13 @@ impl ModelRenderer {
             probe_max: self.probe_box.map_or([0.0; 4], |[_, _, max]| max.extend(0.0).into()),
             shadow_view_proj: [[0.0; 4]; 4],
             shadow: [0.0; 4],
+            screen: [
+                self.target_share[0],
+                self.target_share[1],
+                f32::from(u8::from(self.mirror_view.is_some())),
+                0.0,
+            ],
+            clip: [0.0; 4],
         };
         // The shadow, when its light is a directional one.
         let shadow = self.shadow.and_then(|shadow| match self.lights.get(shadow.light) {
@@ -2471,7 +2655,8 @@ impl ModelRenderer {
                 continue;
             }
             let material = &model.materials[primitive.material];
-            let mirrored = draw.world.determinant() < 0.0;
+            // A right-handed view turns every front face the other way.
+            let mirrored = (draw.world.determinant() < 0.0) != self.right_handed;
             let outlined = draw.outline.is_some_and(|o| o.width > 0.0);
             let keys = pipeline_keys(
                 material,
@@ -2596,6 +2781,12 @@ impl ModelRenderer {
                 ripple_rings: draw
                     .pole_ripple
                     .map_or([0.0; 4], |r| [r.ring_frequency, r.ring_speed, 0.0, 0.0]),
+                mirror: [
+                    draw.mirror.max(0.0),
+                    f32::from(u8::from(draw.outline_in_pixels)),
+                    0.0,
+                    0.0,
+                ],
             };
             bytes[at..at + size].copy_from_slice(bytemuck::bytes_of(&uniform));
         }
@@ -2642,6 +2833,50 @@ impl ModelRenderer {
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             eye: [eye.x, eye.y, eye.z, self.globals.eye[3]],
+            ..self.globals
+        };
+        gpu.queue
+            .write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&globals));
+    }
+
+    /// Draws for a right-handed view (glTF's and glam's own convention,
+    /// where a front face winds counter-clockwise on screen) instead of
+    /// Babylon's left-handed one; from the next [`Self::prepare`]. Not
+    /// SHAG's; off by default.
+    pub fn set_right_handed(&mut self, on: bool) {
+        self.right_handed = on;
+    }
+
+    /// The size of the target the frame draws into, for outlines in pixels
+    /// ([`ModelDraw::outline_in_pixels`]) and the mirror view. Not SHAG's;
+    /// until set, neither applies.
+    pub fn set_target_size(&mut self, size: [u32; 2]) {
+        self.target_share = size.map(|n| if n == 0 { 0.0 } else { 1.0 / n as f32 });
+    }
+
+    /// Binds a planar mirror's view (drawn with [`Self::set_mirror_view`]
+    /// and [`Self::draw_opaque_view`] into a texture of this renderer's
+    /// format) for draws with a [`ModelDraw::mirror`] strength to show; `None`
+    /// unbinds it. Takes effect from the next [`Self::prepare`], with
+    /// [`Self::set_target_size`] set. Not SHAG's: an opt-in for an ice sheet.
+    pub fn set_mirror_texture(&mut self, gpu: &Gpu, view: Option<&wgpu::TextureView>) {
+        self.mirror_view = view.cloned();
+        self.rebind_globals(gpu);
+    }
+
+    /// Sets the second view to a planar mirror's: this frame's camera
+    /// `view_proj` reflected in the horizontal plane at `height`
+    /// ([`mirror_view_projection`]), from the reflected `eye`, dropping what
+    /// lies below the plane. Call after [`Self::prepare`], then record with
+    /// [`Self::draw_opaque_view`].
+    pub fn set_mirror_view(&mut self, gpu: &Gpu, view_proj: Mat4, eye: Vec3, height: f32) {
+        let reflected_eye = Vec3::new(eye.x, 2.0 * height - eye.y, eye.z);
+        self.set_second_view(gpu, mirror_view_projection(view_proj, height), reflected_eye);
+        let globals = Globals {
+            view_proj: mirror_view_projection(view_proj, height).to_cols_array_2d(),
+            eye: [reflected_eye.x, reflected_eye.y, reflected_eye.z, self.globals.eye[3]],
+            screen: [self.globals.screen[0], self.globals.screen[1], 0.0, 0.0],
+            clip: [1.0, height, 0.0, 0.0],
             ..self.globals
         };
         gpu.queue
@@ -2895,7 +3130,13 @@ mod tests {
         };
         // Unlit and added over black: the albedo as it is.
         let handle = renderer
-            .upload_mesh(&gpu, &mesh, &material, &[], ModelMaterialMode::AddedLight)
+            .upload_mesh(
+                &gpu,
+                &mesh,
+                &material,
+                MeshTextures::default(),
+                ModelMaterialMode::AddedLight,
+            )
             .unwrap();
         let draws = [ModelDraw {
             cull: false,
@@ -2930,6 +3171,215 @@ mod tests {
         assert!(renderer.rewrite_mesh(&gpu, ModelHandle(7), &bigger).is_err());
         bigger.indices.push(9999);
         assert!(renderer.rewrite_mesh(&gpu, handle, &bigger).is_err());
+    }
+
+    #[test]
+    fn the_mirror_view_reflects_in_its_plane_and_keeps_winding() {
+        let camera = glam::camera::rh::proj::directx::perspective(1.0, 1.5, 0.1, 50.0)
+            * glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 3.0, 6.0), Vec3::ZERO, Vec3::Y);
+        let m = mirror_view_projection(camera, 0.5);
+        // A point above the plane lands where its reflection would, flipped
+        // left to right.
+        let p = Vec3::new(1.0, 2.0, -1.0);
+        let reflected = camera.project_point3(Vec3::new(1.0, -1.0, -1.0));
+        let drawn = m.project_point3(p);
+        assert!((drawn.x + reflected.x).abs() < 1e-5 && (drawn.y - reflected.y).abs() < 1e-5);
+        // Two mirrorings: the determinant keeps its sign.
+        assert!(m.determinant().signum() == camera.determinant().signum());
+    }
+
+    #[test]
+    fn mirrors_show_their_view_flipped_and_pixel_outlines_keep_their_width() {
+        let Ok(gpu) = crate::rendering::gpu::Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let format = crate::rendering::offscreen::OFFSCREEN_FORMAT;
+        let mut renderer = ModelRenderer::new(&gpu, format);
+        // The mirror's view: red on the left, green on the right.
+        let mirror = gpu
+            .device
+            .create_texture_with_data(
+                &gpu.queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("test mirror"),
+                    size: wgpu::Extent3d {
+                        width: 2,
+                        height: 1,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[255, 0, 0, 255, 0, 255, 0, 255],
+            )
+            .create_view(&wgpu::TextureViewDescriptor::default());
+        let mut floor = MeshData::default();
+        quad(&mut floor, -1.0, 1.0, [1.0; 4]);
+        floor.normals = vec![[0.0, 0.0, -1.0]; 4];
+        let black = ModelMaterial {
+            base_color: [0.0, 0.0, 0.0, 1.0],
+            double_sided: true,
+            ..ModelMaterial::default()
+        };
+        let floor = renderer
+            .upload_mesh(&gpu, &floor, &black, MeshTextures::default(), ModelMaterialMode::Lit)
+            .unwrap();
+        // A small quad whose corner normals point out, with an outline.
+        let mut card = MeshData::default();
+        quad(&mut card, -0.125, 0.125, [1.0; 4]);
+        for p in &mut card.positions {
+            p[1] *= 0.125;
+            p[2] = 0.25;
+        }
+        card.normals = card
+            .positions
+            .iter()
+            .map(|p| Vec3::new(p[0], p[1], 0.0).normalize().into())
+            .collect();
+        let card = renderer
+            .upload_mesh(&gpu, &card, &black, MeshTextures::default(), ModelMaterialMode::Lit)
+            .unwrap();
+        renderer.set_target_size([32, 32]);
+        renderer.set_mirror_texture(&gpu, Some(&mirror));
+        let draws = [
+            ModelDraw {
+                mirror: 1.0,
+                cull: false,
+                ..ModelDraw::new(floor, 0, Mat4::IDENTITY)
+            },
+            ModelDraw {
+                outline: Some(Outline {
+                    color: Vec3::new(0.0, 0.0, 1.0),
+                    width: 4.0,
+                }),
+                outline_in_pixels: true,
+                cull: false,
+                ..ModelDraw::new(card, 0, Mat4::IDENTITY)
+            },
+        ];
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[]);
+        let rgba = crate::rendering::offscreen::render_to_rgba(&gpu, 32, 32, wgpu::Color::BLACK, |pass| {
+            renderer.draw_opaque(pass);
+        });
+        let px = |x: usize, y: usize| {
+            let i = (y * 32 + x) * 4;
+            [rgba[i], rgba[i + 1], rgba[i + 2]]
+        };
+        // Flipped: the left half shows the view's right (green).
+        let (left, right) = (px(2, 4), px(29, 4));
+        assert!(left[1] > 40 && left[0] == 0, "{left:?}");
+        assert!(right[0] > 40 && right[1] == 0, "{right:?}");
+        // The card is 4 px wide (14..18) and its outline reaches 4 px out
+        // along the diagonals, about 3 px each way.
+        assert_eq!(px(16, 16), [0, 0, 0]);
+        assert!(px(12, 13)[2] > 200, "{:?}", px(12, 13));
+        assert!(px(9, 16)[2] < 200, "{:?}", px(9, 16));
+        // Unbound, the floor is its own black again.
+        renderer.set_mirror_texture(&gpu, None);
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws[..1], &[]);
+        let rgba = crate::rendering::offscreen::render_to_rgba(&gpu, 32, 32, wgpu::Color::BLACK, |pass| {
+            renderer.draw_opaque(pass);
+        });
+        assert!(rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]));
+    }
+
+    #[test]
+    fn right_handed_views_keep_the_other_winding() {
+        let Ok(gpu) = crate::rendering::gpu::Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 1.0, [1.0; 4]);
+        // One-sided and glowing: drawn only when its winding faces front.
+        let glow = ModelMaterial {
+            emissive: [1.0; 3],
+            ..ModelMaterial::default()
+        };
+        let handle = renderer
+            .upload_mesh(&gpu, &mesh, &glow, MeshTextures::default(), ModelMaterialMode::Lit)
+            .unwrap();
+        let mut drawn = |right_handed: bool| {
+            renderer.set_right_handed(right_handed);
+            let draws = [ModelDraw {
+                cull: false,
+                ..ModelDraw::new(handle, 0, Mat4::IDENTITY)
+            }];
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[]);
+            let rgba = crate::rendering::offscreen::render_to_rgba(&gpu, 2, 2, wgpu::Color::BLACK, |pass| {
+                renderer.draw_opaque(pass);
+                renderer.draw_blended(pass);
+            });
+            rgba[0] > 0
+        };
+        let left = drawn(false);
+        assert_ne!(left, drawn(true));
+        assert_eq!(left, drawn(false));
+    }
+
+    #[test]
+    fn built_meshes_read_textures_made_for_them() {
+        let Ok(gpu) = crate::rendering::gpu::Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        // Four red texels then four green: the sampler repeats and filters,
+        // so read away from the seams.
+        let image = Rgba8Image {
+            width: 8,
+            height: 1,
+            pixels: [[255, 0, 0, 255]; 4]
+                .into_iter()
+                .chain([[0, 255, 0, 255]; 4])
+                .flatten()
+                .collect(),
+        };
+        let texture = renderer.add_texture(&gpu, &image).unwrap();
+        assert!(
+            renderer
+                .add_texture(
+                    &gpu,
+                    &Rgba8Image {
+                        width: 2,
+                        height: 2,
+                        pixels: vec![0; 4]
+                    }
+                )
+                .is_err()
+        );
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 1.0, [1.0, 1.0, 1.0, 1.0]);
+        mesh.uvs = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let material = ModelMaterial {
+            double_sided: true,
+            ..ModelMaterial::default()
+        };
+        let textures = MeshTextures {
+            base: Some(texture),
+            ..MeshTextures::default()
+        };
+        let handle = renderer
+            .upload_mesh(&gpu, &mesh, &material, textures, ModelMaterialMode::AddedLight)
+            .unwrap();
+        let draws = [ModelDraw {
+            cull: false,
+            ..ModelDraw::new(handle, 0, Mat4::IDENTITY)
+        }];
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[]);
+        let rgba = crate::rendering::offscreen::render_to_rgba(&gpu, 8, 1, wgpu::Color::BLACK, |pass| {
+            renderer.draw_opaque(pass);
+            renderer.draw_blended(pass);
+        });
+        assert!(rgba[8] > 250 && rgba[9] < 5, "{:?}", &rgba[8..12]);
+        assert!(rgba[20] < 5 && rgba[21] > 250, "{:?}", &rgba[20..24]);
     }
 
     #[test]
