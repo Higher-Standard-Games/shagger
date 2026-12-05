@@ -97,7 +97,8 @@ struct Material {
     base_color: vec4f,
     // x: metallic, y: roughness, z: 1 unlit, w: alpha
     params: vec4f,
-    // x: 1 with a normal map, y: 1 with two-sided lighting, z: lightmap range (0 off).
+    // x: 1 with a normal map, y: 1 with two-sided lighting, z: lightmap range (0 off),
+    // w: occlusion strength in the metallic-roughness map's red (0 none).
     maps: vec4f,
     // rgb: emissiveColor, w: 1 with an emissive texture.
     emissive: vec4f,
@@ -462,17 +463,22 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if skin {
             f0 = vec3f(material.skin_transmission.w);
         }
+        // Ambient occlusion (glTF's occlusionTexture packed in the
+        // metallic-roughness map's red): it darkens the sky's light and
+        // the reflections, which reach into creases only in part.
+        let occlusion = 1.0 - material.maps.w * (1.0 - metal_rough.r);
         for (var i = 0; i < 4; i++) {
             let light = globals.lights[i];
             if light.kind.x == 1.0 {
                 let ndl = clamp(dot(n, light.direction.xyz) * 0.5 + 0.5, 1e-6, 1.0);
                 let l = normalize(light.direction.xyz);
                 if skin {
-                    diffuse += mix(light.ground.rgb, light.diffuse.rgb, skin_half_cosines(light.direction.xyz));
-                    specular += skin_specular(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb;
+                    diffuse += mix(light.ground.rgb, light.diffuse.rgb, skin_half_cosines(light.direction.xyz))
+                        * occlusion;
+                    specular += skin_specular(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb * occlusion;
                 } else {
-                    diffuse += mix(light.ground.rgb, light.diffuse.rgb, ndl);
-                    specular += specular_brdf(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb;
+                    diffuse += mix(light.ground.rgb, light.diffuse.rgb, ndl) * occlusion;
+                    specular += specular_brdf(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb * occlusion;
                 }
             } else if light.kind.x == 2.0 {
                 let l = normalize(-light.direction.xyz);
@@ -501,11 +507,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let ndl = clamp(dot(n, draw.key_light.xyz) * 0.5 + 0.5, 1e-6, 1.0);
             let light = vec3f(draw.key_light.w);
             if skin {
-                diffuse += light * skin_half_cosines(draw.key_light.xyz);
-                specular += skin_specular(n, v, draw.key_light.xyz, ndl, n_dot_v, roughness, f0) * light;
+                diffuse += light * skin_half_cosines(draw.key_light.xyz) * occlusion;
+                specular += skin_specular(n, v, draw.key_light.xyz, ndl, n_dot_v, roughness, f0) * light * occlusion;
             } else {
-                diffuse += light * ndl;
-                specular += specular_brdf(n, v, draw.key_light.xyz, ndl, n_dot_v, roughness, f0) * light;
+                diffuse += light * ndl * occlusion;
+                specular += specular_brdf(n, v, draw.key_light.xyz, ndl, n_dot_v, roughness, f0) * light * occlusion;
             }
         }
         // The cluster's point lights: physical (inverse square) falloff,
@@ -551,7 +557,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let r = reflect(-v, n);
             let brdf = environment_brdf(n_dot_v, roughness);
             let reflectance = f0 * brdf.x + vec3f(brdf.y);
-            color += reflection_fill(r, roughness) * draw.reflection.rgb * reflectance * draw.reflection.w * energy;
+            color += reflection_fill(r, roughness) * draw.reflection.rgb * reflectance * draw.reflection.w * energy * occlusion;
         } else if globals.image.x > 0.0 {
             // The supplied mip chain is prefiltered in linear light with
             // perceptual roughness spaced uniformly from zero to one.
@@ -565,7 +571,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
             let radiance = textureSampleLevel(specular_probe, probe_sampler, r, clamp(roughness, 0.0, 1.0) * globals.image.y).rgb;
             let reflectance = f0 * lookup.x + vec3f(lookup.y);
-            color += radiance * reflectance * globals.image.x * energy;
+            color += radiance * reflectance * globals.image.x * energy * occlusion;
         }
     }
     // The material's emissive: emissiveColor times its texture, which

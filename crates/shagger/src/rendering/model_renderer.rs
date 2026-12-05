@@ -425,7 +425,9 @@ struct Globals {
 struct MaterialUniform {
     base_color: [f32; 4],
     params: [f32; 4],
-    /// x: 1 with a normal map, y: 1 with two-sided lighting, z: lightmap range (0 off).
+    /// x: 1 with a normal map, y: 1 with two-sided lighting, z: lightmap
+    /// range (0 off), w: the occlusion strength in the metallic-roughness
+    /// map's red channel (0 none).
     maps: [f32; 4],
     /// rgb: `emissiveColor` (glTF's factor times its strength), w: 1 with
     /// an emissive texture.
@@ -714,6 +716,8 @@ pub struct ModelRenderer {
     vertex_scratch: Vec<ModelVertex>,
     /// Diffuse BRDF: false Lambert, true Burley.
     burley: bool,
+    /// Whether materials uploaded from now on draw a packed occlusion map.
+    packed_occlusion: bool,
 }
 
 fn create_buffer(gpu: &Gpu, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -1060,6 +1064,7 @@ impl ModelRenderer {
             upload_scratch: Vec::new(),
             vertex_scratch: Vec::new(),
             burley: false,
+            packed_occlusion: false,
         }
     }
 
@@ -1079,6 +1084,13 @@ impl ModelRenderer {
     }
 
     /// Chooses the directional lights' diffuse BRDF: Burley's, or Lambert's.
+    /// Opt in (for models uploaded after this call) to glTF's
+    /// `occlusionTexture` where it is packed in the metallic-roughness
+    /// map's red channel: it darkens hemispheric light and reflections.
+    pub fn set_packed_occlusion(&mut self, on: bool) {
+        self.packed_occlusion = on;
+    }
+
     /// The tiled tangent-space micro-normal (pores and fine lines) that
     /// skin materials ([`ModelMaterialMode::Skin`]) uploaded after this
     /// call sample; a flat one before it.
@@ -1425,6 +1437,8 @@ impl ModelRenderer {
             roughness: 1.0,
             metallic_roughness_image: None,
             normal_image: None,
+            occlusion_image: None,
+            occlusion_strength: 1.0,
             emissive: [0.0; 3],
             emissive_image: None,
             alpha_mode: AlphaMode::Opaque,
@@ -1561,7 +1575,16 @@ impl ModelRenderer {
                     lightmap
                         .filter(|_| blend == BlendKind::Opaque && unlit == 0.0)
                         .map_or(0.0, |(_, _, range)| range),
-                    0.0,
+                    // Packed occlusion: the same image as metallic-roughness.
+                    if self.packed_occlusion
+                        && m.occlusion_image.is_some()
+                        && m.occlusion_image == m.metallic_roughness_image
+                        && views.contains_key(&m.occlusion_image.unwrap_or(usize::MAX))
+                    {
+                        m.occlusion_strength.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
                 ],
                 emissive: [
                     m.emissive[0],
