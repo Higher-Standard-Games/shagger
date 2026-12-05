@@ -2609,6 +2609,8 @@ mod tests {
             alpha_mode: AlphaMode::Opaque,
             alpha_cutoff: 0.5,
             double_sided: false,
+            occlusion_image: None,
+            occlusion_strength: 1.0,
         };
         GltfModel {
             primitives: Vec::new(),
