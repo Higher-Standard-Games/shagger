@@ -22,7 +22,8 @@ struct Settings {
     // SHAG's colour correction (ColorCorrectionPostProcess): the matrix's
     // rows; color_rows[0].w is 1 when set.
     color_rows: array<vec4f, 3>,
-    // x: tone mapping (0 off, 1 standard, 2 ACES, 3 Khronos PBR Neutral).
+    // x: tone mapping (0 off, 1 standard, 2 ACES, 3 Khronos PBR Neutral);
+    // y: 1 when the input is not in linear space (no gamma encode).
     tone: vec4f,
 };
 
@@ -110,7 +111,10 @@ fn fs_main(@builtin(position) frag: vec4f) -> @location(0) vec4f {
         let tonemapping_calibration = 1.590579;
         result = vec4f(vec3f(1.0) - exp2(-tonemapping_calibration * result.rgb), result.a);
     }
-    var rgb = pow(result.rgb, vec3f(GAMMA_ENCODE_POWER_APPROX));
+    var rgb = result.rgb;
+    if settings.tone.y < 0.5 {
+        rgb = pow(rgb, vec3f(GAMMA_ENCODE_POWER_APPROX));
+    }
     rgb = clamp(rgb, vec3f(0.0), vec3f(1.0));
     let contrast = settings.params.y;
     let high = rgb * rgb * (3.0 - 2.0 * rgb);
