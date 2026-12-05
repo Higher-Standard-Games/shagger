@@ -18,6 +18,7 @@ Each guide covers one subsystem's Rust API and where it differs from SHAG. The b
 | [JavaScript parity](./js-parity.md) | `shagger_shared::{js, fdlibm, json, math_random}` | none: this is the port's own |
 | [Native runtime](./native-runtime.md) | `core::{crash_report, console_log, atomic_file, join}`, TLS | none: this is the port's own |
 | [Host](./host.md) | `host`: window or canvas, device and frame loop | none: SHAG's page hosts the browser game |
+| [Immediate drawing](./immediate.md) | `immediate`: a 3D scene and 2D overlay described every frame | none: moved from SHAGR |
 
 ## Conventions across the API
 

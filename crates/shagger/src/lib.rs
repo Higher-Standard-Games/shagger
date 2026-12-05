@@ -16,6 +16,7 @@ pub mod core;
 pub mod debug;
 pub mod effects;
 pub mod host;
+pub mod immediate;
 pub mod input;
 pub mod lighting;
 pub mod loader;
