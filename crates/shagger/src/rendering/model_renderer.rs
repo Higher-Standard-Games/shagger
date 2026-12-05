@@ -43,7 +43,9 @@ use super::frustum::Frustum;
 use super::gpu::Gpu;
 use super::morph_compute::MorphInstance;
 use super::player_outline_smoothing::smooth_player_outline_normals;
-use super::world_renderer::{DEPTH_FORMAT, Rgba8Image, sampler_entry, texture_entry, upload_texture};
+use super::world_renderer::{
+    DEPTH_FORMAT, Rgba8Image, sampler_entry, texture_entry, texture_levels, upload_levels, upload_texture,
+};
 use crate::babylon::materials::STANDARD_WGSL;
 use crate::rendering::world_fog_controller::FogUniforms;
 
@@ -645,6 +647,65 @@ struct FrameMorph {
     vertex: wgpu::Buffer,
     outline: Option<wgpu::Buffer>,
     bounds: (Vec3, Vec3),
+}
+
+/// A model's images decoded and cut into device-sized mip chains: the CPU
+/// half of uploading it, which for large textures takes seconds. Build it on
+/// a loader thread and hand it to [`ModelRenderer::add_images`] before the
+/// upload, which then only copies the chains to the GPU.
+pub struct ModelImages {
+    max_dimension: u32,
+    /// Encoded bytes (the renderer's image key), name, and the chain; `None`
+    /// when the bytes do not decode, as `upload` would find.
+    chains: Vec<(Vec<u8>, String, Option<Vec<Rgba8Image>>)>,
+}
+
+impl ModelImages {
+    /// Decodes every image a material of `model` names, once per distinct
+    /// encoding, for a device whose largest 2D texture is `max_dimension`.
+    #[must_use]
+    pub fn decode(model: &GltfModel, max_dimension: u32) -> Self {
+        let mut seen = std::collections::HashSet::new();
+        let mut unique = Vec::new();
+        for m in &model.materials {
+            let maps = [
+                m.base_color_image,
+                m.normal_image,
+                m.metallic_roughness_image,
+                m.emissive_image,
+            ];
+            for img in maps.into_iter().flatten().filter_map(|i| model.images.get(i)) {
+                if seen.insert(img.bytes.as_slice()) {
+                    unique.push(img);
+                }
+            }
+        }
+        // One thread per image: decoding and mip chains dominate, and a
+        // model has a handful of large textures at most.
+        let chains = std::thread::scope(|scope| {
+            let jobs: Vec<_> = unique
+                .iter()
+                .map(|img| {
+                    scope.spawn(move || {
+                        decode_image(&img.name, &img.bytes).map(|decoded| {
+                            let image = Rgba8Image {
+                                width: decoded.width,
+                                height: decoded.height,
+                                pixels: decoded.pixels,
+                            };
+                            texture_levels(&image, max_dimension)
+                        })
+                    })
+                })
+                .collect();
+            unique
+                .iter()
+                .zip(jobs)
+                .map(|(img, job)| (img.bytes.clone(), img.name.clone(), job.join().unwrap_or(None)))
+                .collect()
+        });
+        Self { max_dimension, chains }
+    }
 }
 
 static NEXT_RENDERER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -1351,6 +1412,25 @@ impl ModelRenderer {
         self.set_specular_probe(gpu, Some(probe))?;
         self.probe_box = Some([position, min, max]);
         Ok(())
+    }
+
+    /// Uploads chains from [`ModelImages::decode`]; a later upload of a model
+    /// with the same image bytes reuses them instead of decoding. Chains cut
+    /// for a larger texture limit than this device's are left out (decoded
+    /// again at upload), as are images this renderer already holds.
+    pub fn add_images(&mut self, gpu: &Gpu, images: ModelImages) {
+        let max = gpu.device.limits().max_texture_dimension_2d;
+        if images.max_dimension > max {
+            return;
+        }
+        for (bytes, name, chain) in images.chains {
+            if self.images.contains_key(&bytes) {
+                continue;
+            }
+            let view = chain
+                .map(|levels| upload_levels(gpu, &name, &levels).create_view(&wgpu::TextureViewDescriptor::default()));
+            self.images.insert(bytes, view);
+        }
     }
 
     /// Uploads a model; `mode` says how each of its materials draws.
@@ -2505,6 +2585,67 @@ fn skin_vertices(p: &ModelPrimitive) -> Option<Vec<SkinVertex>> {
 mod tests {
     use super::*;
     use crate::rendering::camera::Camera;
+
+    fn image_model() -> GltfModel {
+        let mut png = Vec::new();
+        image::RgbaImage::from_pixel(16, 16, image::Rgba([200, 100, 50, 255]))
+            .write_to(&mut std::io::Cursor::new(&mut png), image::ImageFormat::Png)
+            .unwrap();
+        let image = |bytes: Vec<u8>| crate::loader::model::gltf_model::ModelImage {
+            name: "image".to_owned(),
+            mime_type: None,
+            bytes,
+        };
+        let material = |base: Option<usize>, normal: Option<usize>| ModelMaterial {
+            name: String::new(),
+            base_color: [1.0; 4],
+            base_color_image: base,
+            metallic: 1.0,
+            roughness: 1.0,
+            metallic_roughness_image: None,
+            normal_image: normal,
+            emissive: [0.0; 3],
+            emissive_image: None,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+        };
+        GltfModel {
+            primitives: Vec::new(),
+            // The same PNG under two indices, and bytes that do not decode.
+            materials: vec![material(Some(0), Some(2)), material(Some(1), None)],
+            images: vec![image(png.clone()), image(png), image(b"not an image".to_vec())],
+            attachment_points: Default::default(),
+            skeleton: Default::default(),
+        }
+    }
+
+    #[test]
+    fn model_images_decode_each_encoding_once_and_fit_the_limit() {
+        let images = ModelImages::decode(&image_model(), 8);
+        assert_eq!(images.chains.len(), 2);
+        let sizes: Vec<_> = images.chains[0].2.as_ref().unwrap().iter().map(|l| l.width).collect();
+        assert_eq!(sizes, [8, 4, 2, 1]);
+        assert!(images.chains[1].2.is_none());
+    }
+
+    #[test]
+    fn added_images_are_reused_by_upload() {
+        let Ok(gpu) = crate::rendering::gpu::Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let model = image_model();
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        let max = gpu.device.limits().max_texture_dimension_2d;
+        // Cut for a larger device than this one: left for upload to decode.
+        renderer.add_images(&gpu, ModelImages::decode(&model, max + 1));
+        assert!(renderer.images.is_empty());
+        renderer.add_images(&gpu, ModelImages::decode(&model, max));
+        assert_eq!(renderer.images.len(), 2);
+        renderer.upload(&gpu, &model, |_| ModelMaterialMode::Lit);
+        assert_eq!(renderer.images.len(), 2);
+    }
 
     #[test]
     fn shadow_box_holds_its_region_and_faces_the_light() {
