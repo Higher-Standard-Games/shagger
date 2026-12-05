@@ -46,6 +46,11 @@ pub struct ModelMaterial {
     pub roughness: f32,
     pub metallic_roughness_image: Option<usize>,
     pub normal_image: Option<usize>,
+    /// The image of `occlusionTexture` (its red channel) and its
+    /// `strength`. Drawn only when it is the metallic-roughness image too
+    /// (glTF's packed occlusion-roughness-metallic map).
+    pub occlusion_image: Option<usize>,
+    pub occlusion_strength: f32,
     pub emissive: [f32; 3],
     pub emissive_image: Option<usize>,
     pub alpha_mode: AlphaMode,
@@ -666,6 +671,12 @@ impl GltfModel {
                     roughness: pbr.roughness_factor.unwrap_or(1.0),
                     metallic_roughness_image: image_of(&pbr.metallic_roughness_texture),
                     normal_image: image_of(&m.normal_texture),
+                    occlusion_image: m
+                        .occlusion_texture
+                        .as_ref()
+                        .and_then(|t| doc.textures.get(t.index))
+                        .and_then(super::glb::Texture::image),
+                    occlusion_strength: m.occlusion_texture.as_ref().and_then(|t| t.strength).unwrap_or(1.0),
                     // KHR_materials_emissive_strength scales the factor,
                     // as Babylon's extension scales `emissiveColor`.
                     emissive: {
