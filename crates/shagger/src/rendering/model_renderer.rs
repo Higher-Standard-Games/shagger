@@ -835,6 +835,8 @@ pub struct ModelRenderer {
     mirror_stand_in: wgpu::TextureView,
     /// One target pixel's share of the target ([`Self::set_target_size`]).
     target_share: [f32; 2],
+    /// Front faces wind counter-clockwise on screen ([`Self::set_right_handed`]).
+    right_handed: bool,
     shadow_layout: wgpu::PipelineLayout,
     shadow_globals: wgpu::Buffer,
     shadow_bind_group: wgpu::BindGroup,
@@ -1241,6 +1243,7 @@ impl ModelRenderer {
             mirror_view: None,
             mirror_stand_in,
             target_share: [0.0; 2],
+            right_handed: false,
             identity: NEXT_RENDERER.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
             gpu_serial: gpu.serial(),
             color_format,
@@ -2565,7 +2568,8 @@ impl ModelRenderer {
                 continue;
             }
             let material = &model.materials[primitive.material];
-            let mirrored = draw.world.determinant() < 0.0;
+            // A right-handed view turns every front face the other way.
+            let mirrored = (draw.world.determinant() < 0.0) != self.right_handed;
             let outlined = draw.outline.is_some_and(|o| o.width > 0.0);
             let keys = pipeline_keys(
                 material,
@@ -2746,6 +2750,14 @@ impl ModelRenderer {
         };
         gpu.queue
             .write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&globals));
+    }
+
+    /// Draws for a right-handed view (glTF's and glam's own convention,
+    /// where a front face winds counter-clockwise on screen) instead of
+    /// Babylon's left-handed one; from the next [`Self::prepare`]. Not
+    /// SHAG's; off by default.
+    pub fn set_right_handed(&mut self, on: bool) {
+        self.right_handed = on;
     }
 
     /// The size of the target the frame draws into, for outlines in pixels
@@ -3182,6 +3194,41 @@ mod tests {
             renderer.draw_opaque(pass);
         });
         assert!(rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]));
+    }
+
+    #[test]
+    fn right_handed_views_keep_the_other_winding() {
+        let Ok(gpu) = crate::rendering::gpu::Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 1.0, [1.0; 4]);
+        // One-sided and glowing: drawn only when its winding faces front.
+        let glow = ModelMaterial {
+            emissive: [1.0; 3],
+            ..ModelMaterial::default()
+        };
+        let handle = renderer
+            .upload_mesh(&gpu, &mesh, &glow, &[], ModelMaterialMode::Lit)
+            .unwrap();
+        let mut drawn = |right_handed: bool| {
+            renderer.set_right_handed(right_handed);
+            let draws = [ModelDraw {
+                cull: false,
+                ..ModelDraw::new(handle, 0, Mat4::IDENTITY)
+            }];
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[]);
+            let rgba = crate::rendering::offscreen::render_to_rgba(&gpu, 2, 2, wgpu::Color::BLACK, |pass| {
+                renderer.draw_opaque(pass);
+                renderer.draw_blended(pass);
+            });
+            rgba[0] > 0
+        };
+        let left = drawn(false);
+        assert_ne!(left, drawn(true));
+        assert_eq!(left, drawn(false));
     }
 
     #[test]
