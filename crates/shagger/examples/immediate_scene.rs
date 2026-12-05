@@ -240,6 +240,9 @@ fn main() {
     let config = HostConfig {
         title: "immediate_scene".into(),
         canvas_parent: Some("game".into()),
+        // Immediate drawing writes linear colours, as SHAGR did, for an sRGB
+        // surface to encode (a browser canvas has none and shows them as is).
+        srgb: true,
         ..HostConfig::default()
     };
     if let Err(e) = host::run(config, app) {

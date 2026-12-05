@@ -19,7 +19,7 @@ A `Frame` holds the overlay and a `Scene3d`. Each frame, call `reset`, set the v
 
 ## The renderer
 
-`ImmediateRenderer::new(gpu, format, logical_size, layout)` draws for one surface format. `CanvasLayout` (from `host::canvas`) says how the logical canvas meets a window of another shape: `Letterbox` keeps bands around it, and `Extend` keeps drawing past it. `render(gpu, view, size, &frame, &mut resources)` draws and submits; `record` does the same into an encoder of yours. On `shagger::host`, make the renderer in `HostApp::ready` and render in `HostApp::frame`:
+`ImmediateRenderer::new(gpu, format, logical_size, layout)` draws for one surface format. `CanvasLayout` (from `host::canvas`) says how the logical canvas meets a window of another shape: `Letterbox` keeps bands around it, and `Extend` keeps drawing past it. It writes linear colour for an sRGB surface to encode, as SHAGR did, so ask the host for one (`HostConfig::srgb`); a browser canvas has no sRGB format, and colours show unencoded there as they did on SHAGR. `render(gpu, view, size, &frame, &mut resources)` draws and submits; `record` does the same into an encoder of yours. On `shagger::host`, make the renderer in `HostApp::ready` and render in `HostApp::frame`:
 
 ```rust
 fn frame(&mut self, frame: host::Frame<'_>) {
