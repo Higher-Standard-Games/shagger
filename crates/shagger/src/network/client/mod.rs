@@ -5,11 +5,11 @@
 pub mod clock_sync;
 pub mod connection_watchdog;
 pub mod hosts;
-#[cfg(feature = "network")]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 pub mod http_fetch;
-#[cfg(feature = "network")]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 pub mod network_session;
 pub mod snapshot_buffer;
 pub mod snapshot_receiver;
-#[cfg(feature = "network")]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 pub mod tls;

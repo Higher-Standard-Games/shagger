@@ -52,11 +52,29 @@ cargo test
 Each golden file names the SHAG commit it was made from. Regenerate them when
 the TypeScript changes, and commit them with the Rust change they test.
 
+## WebAssembly
+
+`shagger` also builds for the browser:
+
+```sh
+cargo clippy -p shagger --target wasm32-unknown-unknown
+```
+
+There is no feature to turn on or off. For wasm32, what a page cannot have is
+left out by target: the lobby and game server connections (tokio, rustls),
+HTTP downloads, the package store and streamed music (minimp3 is C). Native
+builds are unchanged. Not everything that builds for wasm32 runs there yet:
+audio still opens its device and probes on threads, and the files under
+`core/` write to a disk the browser does not have. The manual's
+[native runtime](docs/manual/guides/native-runtime.md#webassembly) guide lists
+what is left out.
+
 ## Checks
 
 ```sh
 cargo fmt --all --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace
+cargo clippy -p shagger --target wasm32-unknown-unknown -- -D warnings
 cargo deny check
 ```

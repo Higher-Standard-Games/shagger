@@ -4,8 +4,10 @@
 //! (`cg_volume_*`). The browser applies each in its `onChange`; here
 //! [`apply_audio_cvars`] applies them all when the registry changed.
 
+#[cfg(not(target_arch = "wasm32"))]
 use crate::audio::audio_v2_sfx::AudioV2Sfx;
 use crate::audio::mixer::SfxChannel;
+#[cfg(not(target_arch = "wasm32"))]
 use crate::audio::music::MusicPlayer;
 use crate::core::cvar::{CvarOptions, CvarType, Cvars};
 
@@ -46,6 +48,7 @@ pub fn register_audio_cvars(cvars: &mut Cvars) {
 }
 
 /// Every audio cvar onto the mix and the music.
+#[cfg(not(target_arch = "wasm32"))]
 pub fn apply_audio_cvars(
     cvars: &Cvars,
     sfx: &mut AudioV2Sfx,

@@ -8,5 +8,6 @@ pub mod decode;
 pub mod device;
 pub mod loop_overlap;
 pub mod mixer;
+#[cfg(not(target_arch = "wasm32"))]
 pub mod music;
 pub mod spatial;

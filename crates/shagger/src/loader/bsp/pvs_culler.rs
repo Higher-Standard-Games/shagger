@@ -211,7 +211,7 @@ impl PvsCuller {
         if !self.force_update && camera_position.is_some_and(|p| p.to_array() == self.last_camera_pos) {
             return self.cached_stats();
         }
-        let start = std::time::Instant::now();
+        let start = web_time::Instant::now();
         let new_cluster = camera_position.map_or(-1, |p| self.find_cluster_at_position(p));
         self.last_camera_pos = camera_position.map_or([f32::NAN; 3], |p| p.to_array());
         if !self.force_update && new_cluster == self.current_cluster {

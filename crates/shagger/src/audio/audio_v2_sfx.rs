@@ -12,7 +12,10 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::{HashMap, VecDeque};
 use std::hash::{Hash, Hasher};
 use std::sync::Arc;
-use std::time::{Duration, Instant};
+use std::time::Duration;
+
+// `std::time::Instant` panics in the browser; web-time is std's on native.
+use web_time::Instant;
 
 use glam::DVec3;
 

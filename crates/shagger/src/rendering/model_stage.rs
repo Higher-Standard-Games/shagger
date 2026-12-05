@@ -79,7 +79,7 @@ struct Shared<S> {
     target: Option<Target>,
     /// The image is drawn: the panel may show it.
     shown: Option<egui::TextureId>,
-    start: std::time::Instant,
+    start: web_time::Instant,
 }
 
 /// A stage and its scene. Dropping it lets go of the image.
@@ -181,7 +181,7 @@ impl<S: StageScene + 'static> ModelStage<S> {
                 scene,
                 target: None,
                 shown: None,
-                start: std::time::Instant::now(),
+                start: web_time::Instant::now(),
             })),
             ctx: None,
         }

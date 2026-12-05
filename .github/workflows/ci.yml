@@ -26,6 +26,19 @@ jobs:
       - run: cargo clippy -p shagger --no-default-features --all-targets
       - run: cargo test --workspace
 
+  # The browser build (README, "WebAssembly"). A dependency or module that
+  # does not build for wasm32 fails here first.
+  wasm:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: wasm32-unknown-unknown
+          components: clippy
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo clippy -p shagger_shared -p shagger --target wasm32-unknown-unknown
+
   msrv:
     runs-on: ubuntu-latest
     steps:
