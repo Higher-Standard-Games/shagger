@@ -24,7 +24,7 @@
 //! again after it into depth only, as `OutlineRenderer` does.
 //!
 //! Two opt-in additions are not SHAG's: skin shading for materials uploaded
-//! as [`ModelMaterialMode::Skin`] (scatter, transmission, two specular lobes
+//! as [`ModelMaterialMode::Skin`] (or eyes as [`ModelMaterialMode::Eye`]) (scatter, transmission, two specular lobes
 //! and a tiled micro-normal) and a soft shadow map for one directional
 //! light ([`ModelRenderer::set_shadow`]). Without them every draw is as
 //! before.
@@ -80,6 +80,9 @@ pub enum ModelMaterialMode {
     /// Lit as human skin ([`SkinShading`]): opaque unless its glTF alpha
     /// mode blends.
     Skin(SkinShading),
+    /// Lit as an eye ([`EyeShading`]): opaque, with texels below half
+    /// alpha (a cornea shell) cut away.
+    Eye(EyeShading),
 }
 
 /// An opt-in shadow map for one directional light ([`ModelRenderer::set_shadow`]):
@@ -182,6 +185,71 @@ impl Default for SkinShading {
             detail_tiling: 48.0,
             detail_strength: 0.5,
         }
+    }
+}
+
+/// Opt-in eye shading for a lit eyeball whose base colour image holds
+/// round irises at known places: the iris sits behind a clear, refracting
+/// cornea (it shifts against the eyeball as the view turns), the cornea is
+/// glassy and the sclera wet, a dark limbal ring closes the iris, and the
+/// eyeball darkens away from the iris where the lids and socket shade it.
+/// Texels below half alpha are cut away, so an MPFB cornea shell mapped to
+/// a transparent corner draws nothing and the eyeball stays opaque (and
+/// hidden behind the hair and lashes that blend over it).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct EyeShading {
+    /// Each iris in the base colour image: its centre's UV and its radius
+    /// in UV.
+    pub irises: [[f32; 3]; 2],
+    /// How far the iris sits behind the cornea, in model units.
+    pub iris_depth: f32,
+    /// The cornea's index of refraction (1.376).
+    pub cornea_ior: f32,
+    /// Roughness over the iris (the cornea).
+    pub cornea_roughness: f32,
+    /// Roughness over the sclera.
+    pub sclera_roughness: f32,
+    /// 0 to 1: how dark the eyeball turns away from the iris.
+    pub socket_shadow: f32,
+    /// 0 to 1: how dark the ring round the iris is.
+    pub limbal_ring: f32,
+    /// 0 to 1: how dark the upper lid leaves the top of the eyeball.
+    pub lid_shadow: f32,
+    /// The eye light's strength: a soft source just above the viewer that
+    /// puts a catchlight in the cornea (0 none).
+    pub catchlight: f32,
+    /// How much faster the cornea's normal turns than the eyeball's, per
+    /// model unit away from the iris centre: one over the cornea's radius
+    /// less one over the eyeball's (about 45 per metre).
+    pub cornea_bulge: f32,
+}
+
+impl Default for EyeShading {
+    fn default() -> Self {
+        Self {
+            irises: [[0.5, 0.5, 0.1]; 2],
+            iris_depth: 0.0018,
+            cornea_ior: 1.376,
+            cornea_roughness: 0.04,
+            sclera_roughness: 0.16,
+            socket_shadow: 0.45,
+            limbal_ring: 0.35,
+            lid_shadow: 0.5,
+            catchlight: 0.9,
+            cornea_bulge: 45.0,
+        }
+    }
+}
+
+impl EyeShading {
+    fn uniform(&self) -> [[f32; 4]; 4] {
+        let [a, b] = self.irises;
+        [
+            [2.0, self.iris_depth, self.cornea_ior, self.catchlight],
+            [a[0], a[1], a[2], self.cornea_roughness],
+            [b[0], b[1], b[2], self.sclera_roughness],
+            [self.socket_shadow, self.limbal_ring, self.lid_shadow, self.cornea_bulge],
+        ]
     }
 }
 
@@ -766,6 +834,9 @@ struct GpuMaterial {
     depth_always: bool,
     /// Back faces, then front faces (`separateCullingPass`).
     separate_culling: bool,
+    /// Drawn into the shadow map when opaque: an eye's cut-away cornea
+    /// shell would shade its own iris.
+    casts_shadow: bool,
 }
 
 struct GpuModel {
@@ -1558,7 +1629,18 @@ impl ModelRenderer {
             .frame
             .iter()
             .enumerate()
-            .filter(|(_, (_, key))| key.blend == BlendKind::Opaque && key.pass == PassKind::Color && !key.standard)
+            .filter(|(_, (draw, key))| {
+                key.blend == BlendKind::Opaque
+                    && key.pass == PassKind::Color
+                    && !key.standard
+                    && self.models[draw.model.0]
+                        .materials
+                        .get(
+                            self.models[draw.model.0]
+                                .material_index(draw, &self.models[draw.model.0].primitives[draw.primitive]),
+                        )
+                        .is_some_and(|m| m.casts_shadow)
+            })
             .map(|(i, _)| i)
             .collect();
         for &i in &casters {
@@ -1863,6 +1945,7 @@ impl ModelRenderer {
                     depth_write: !params.disable_depth_write && !params.blends(),
                     depth_always: params.depth_always,
                     separate_culling: params.separate_culling_pass && !params.back_face_culling,
+                    casts_shadow: false,
                 });
                 continue;
             }
@@ -1889,6 +1972,7 @@ impl ModelRenderer {
                 ),
                 ModelMaterialMode::AddedLight => (BlendKind::Add, true, 1.0, 1.0),
                 ModelMaterialMode::Glass(alpha) => (BlendKind::Alpha, true, alpha, 0.0),
+                ModelMaterialMode::Eye(_) => (BlendKind::Opaque, m.double_sided, 1.0, 0.0),
                 ModelMaterialMode::Skin(_) => (
                     if m.alpha_mode == AlphaMode::Blend {
                         BlendKind::Alpha
@@ -1903,6 +1987,11 @@ impl ModelRenderer {
             };
             let skin = match mode {
                 ModelMaterialMode::Skin(shading) => Some(shading),
+                _ => None,
+            };
+            let shading = match mode {
+                ModelMaterialMode::Skin(shading) => Some(shading.uniform()),
+                ModelMaterialMode::Eye(eye) => Some(eye.uniform()),
                 _ => None,
             };
             let uniform = MaterialUniform {
@@ -1933,7 +2022,7 @@ impl ModelRenderer {
                     m.emissive[2],
                     f32::from(u8::from(emissive_view.is_some())),
                 ],
-                skin: skin.map_or([[0.0; 4]; 4], |shading| shading.uniform()),
+                skin: shading.unwrap_or([[0.0; 4]; 4]),
             };
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("model material"),
@@ -1959,6 +2048,7 @@ impl ModelRenderer {
                 depth_write: blend == BlendKind::Opaque,
                 depth_always: false,
                 separate_culling: false,
+                casts_shadow: !matches!(mode, ModelMaterialMode::Eye(_)),
             });
         }
         let primitives = model
@@ -3170,6 +3260,20 @@ mod tests {
         assert_eq!(skin[3][3], 0.028);
         assert_eq!(skin[1][3], 0.75);
         assert_eq!(skin[2][3], 1.3);
+    }
+
+    #[test]
+    fn eye_uniform_marks_an_eye_apart_from_skin() {
+        let eye = EyeShading {
+            irises: [[0.7, 0.3, 0.11], [0.3, 0.7, 0.11]],
+            ..EyeShading::default()
+        }
+        .uniform();
+        // model.wgsl takes skin.x 1 as skin and 2 as an eye.
+        assert_eq!(eye[0][0], 2.0);
+        assert_eq!(eye[1][..3], [0.7, 0.3, 0.11]);
+        assert_eq!(eye[2][..3], [0.3, 0.7, 0.11]);
+        assert_eq!(eye[3][3], 45.0);
     }
 
     #[test]
