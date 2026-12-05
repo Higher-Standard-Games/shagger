@@ -55,7 +55,9 @@ use super::reflection_probe::SpecularProbe;
 use crate::babylon::materials::standard_material::StandardAlphaMode;
 use crate::babylon::materials::standard_material::StandardMaterialParams;
 use crate::babylon::materials::texture::TextureMatrix;
-use crate::loader::model::gltf_model::{AlphaMode, ExtendedSkinStreams, GltfModel, ModelMaterial, ModelPrimitive};
+use crate::loader::model::gltf_model::{
+    AlphaMode, ExtendedSkinStreams, GltfModel, ModelMaterial, ModelPrimitive, PrimitiveSkin,
+};
 
 type LightmapUpload<'a> = (&'a [Option<Vec<[f32; 2]>>], &'a wgpu::TextureView, f32);
 use crate::loader::texture::decode_image;
@@ -252,6 +254,12 @@ pub struct MeshData {
     pub uvs: Vec<[f32; 2]>,
     pub colors: Vec<[f32; 4]>,
     pub indices: Vec<u32>,
+    /// Four joints and weights per vertex, or empty for a static mesh. A
+    /// skinned mesh is posed by its draw's palette ([`ModelDraw::skin`]:
+    /// joint global times inverse bind, as for loaded models) and takes no
+    /// vertex colours.
+    pub joints: Vec<[u32; 4]>,
+    pub weights: Vec<[f32; 4]>,
 }
 
 impl MeshData {
@@ -260,8 +268,13 @@ impl MeshData {
         if [self.normals.len(), self.uvs.len(), self.colors.len()]
             .iter()
             .any(|&len| len != 0 && len != n)
+            || self.joints.len() != self.weights.len()
+            || (!self.joints.is_empty() && self.joints.len() != n)
         {
             return Err("mesh streams differ in length");
+        }
+        if self.weights.iter().flatten().any(|w| !w.is_finite() || *w < 0.0) {
+            return Err("mesh skin weights must be finite and not negative");
         }
         if !self.indices.len().is_multiple_of(3) || self.indices.iter().any(|&i| i as usize >= n) {
             return Err("mesh indices are not triangles of its vertices");
@@ -373,6 +386,11 @@ pub struct ModelDraw {
     /// ([`ModelRenderer::set_target_size`]) rather than bind-space units,
     /// so it stays one weight at any distance. Not SHAG's; off by default.
     pub outline_in_pixels: bool,
+    /// Draws with this material of the model instead of the primitive's
+    /// own (one added with [`ModelRenderer::add_material`], such as a
+    /// player's kit on a shared body); an index out of range keeps the
+    /// primitive's. Not SHAG's; `None` by default.
+    pub material: Option<usize>,
 }
 
 /// wash-fps `client/bomb/EmpCorePlugin.ts`: a disc of light on each pole of
@@ -441,6 +459,7 @@ impl ModelDraw {
             pole_ripple: None,
             mirror: 0.0,
             outline_in_pixels: false,
+            material: None,
         }
     }
 }
@@ -752,6 +771,18 @@ struct GpuMaterial {
 struct GpuModel {
     primitives: Vec<GpuPrimitive>,
     materials: Vec<GpuMaterial>,
+    /// How many of `materials` came with the model; the rest were added
+    /// ([`ModelRenderer::add_material`]) for draws to choose.
+    own_materials: usize,
+}
+
+impl GpuModel {
+    /// The material `draw` takes: its own override when there is one.
+    fn material_index(&self, draw: &ModelDraw, primitive: &GpuPrimitive) -> usize {
+        draw.material
+            .filter(|&m| m < self.materials.len())
+            .unwrap_or(primitive.material)
+    }
 }
 
 #[derive(Clone)]
@@ -2033,7 +2064,12 @@ impl ModelRenderer {
                 }
             })
             .collect();
-        self.models.push(GpuModel { primitives, materials });
+        let own_materials = materials.len();
+        self.models.push(GpuModel {
+            primitives,
+            materials,
+            own_materials,
+        });
         ModelHandle(self.models.len() - 1)
     }
 
@@ -2103,21 +2139,7 @@ impl ModelRenderer {
         mode: ModelMaterialMode,
     ) -> Result<ModelHandle, &'static str> {
         mesh.check()?;
-        let mut preset = HashMap::new();
-        let mut slot = |texture: Option<ModelTexture>| {
-            let view = self.textures.get(texture?.0)?.clone();
-            let index = preset.len();
-            preset.insert(index, view);
-            Some(index)
-        };
-        let material = ModelMaterial {
-            base_color_image: slot(textures.base),
-            normal_image: slot(textures.normal),
-            metallic_roughness_image: slot(textures.metallic_roughness),
-            emissive_image: None,
-            occlusion_image: None,
-            ..material.clone()
-        };
+        let (material, preset) = self.textured_material(material, textures);
         let material = &material;
         let (min, max) = position_bounds(&mesh.positions);
         let vertices = mesh.vertices();
@@ -2134,7 +2156,11 @@ impl ModelRenderer {
                 material: Some(0),
                 bounds_center: (min + max) * 0.5,
                 creation_order: 0,
-                skin: None,
+                skin: (!mesh.joints.is_empty()).then(|| PrimitiveSkin {
+                    skin: 0,
+                    joints: mesh.joints.clone(),
+                    weights: mesh.weights.clone(),
+                }),
             }],
             materials: vec![material.clone()],
             images: Vec::new(),
@@ -2145,9 +2171,11 @@ impl ModelRenderer {
         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         let colors = mesh.colors();
         let p = &mut self.models[handle.0].primitives[0];
-        let mut buffer = create_buffer(gpu, "mesh colours", 256, usage);
-        fit_buffer(gpu, &mut buffer, "mesh colours", usage, bytemuck::cast_slice(&colors));
-        p.colors = Some(buffer);
+        if p.skin.is_none() {
+            let mut buffer = create_buffer(gpu, "mesh colours", 256, usage);
+            fit_buffer(gpu, &mut buffer, "mesh colours", usage, bytemuck::cast_slice(&colors));
+            p.colors = Some(buffer);
+        }
         let index_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
         let mut index = create_buffer(gpu, "mesh indices", 256, index_usage);
         fit_buffer(
@@ -2161,8 +2189,63 @@ impl ModelRenderer {
         Ok(handle)
     }
 
+    /// `material` reading `textures` as image slots, and those slots' views.
+    fn textured_material(
+        &self,
+        material: &ModelMaterial,
+        textures: MeshTextures,
+    ) -> (ModelMaterial, HashMap<usize, wgpu::TextureView>) {
+        let mut preset = HashMap::new();
+        let mut slot = |texture: Option<ModelTexture>| {
+            let view = self.textures.get(texture?.0)?.clone();
+            let index = preset.len();
+            preset.insert(index, view);
+            Some(index)
+        };
+        let material = ModelMaterial {
+            base_color_image: slot(textures.base),
+            normal_image: slot(textures.normal),
+            metallic_roughness_image: slot(textures.metallic_roughness),
+            emissive_image: None,
+            occlusion_image: None,
+            ..material.clone()
+        };
+        (material, preset)
+    }
+
+    /// Adds a material to `model` reading `textures`, drawn as `mode` says,
+    /// and returns its index for [`ModelDraw::material`]: many draws of one
+    /// mesh can each wear their own (a team's kits on one body). Not SHAG's.
+    pub fn add_material(
+        &mut self,
+        gpu: &Gpu,
+        model: ModelHandle,
+        material: &ModelMaterial,
+        textures: MeshTextures,
+        mode: ModelMaterialMode,
+    ) -> Result<usize, &'static str> {
+        if model.0 >= self.models.len() {
+            return Err("no such model");
+        }
+        let (material, preset) = self.textured_material(material, textures);
+        let carrier = GltfModel {
+            primitives: Vec::new(),
+            materials: vec![material],
+            images: Vec::new(),
+            attachment_points: Default::default(),
+            skeleton: Default::default(),
+        };
+        let handle = self.upload_inner(gpu, &carrier, |_| mode, None, None, preset);
+        let mut carrier = self.models.pop().expect("the carrier just uploaded");
+        debug_assert_eq!(handle.0, self.models.len());
+        let materials = &mut self.models[model.0].materials;
+        materials.push(carrier.materials.swap_remove(0));
+        Ok(materials.len() - 1)
+    }
+
     /// Replaces the geometry of a mesh from [`Self::upload_mesh`]: any
-    /// vertex and index count, its buffers growing as needed and kept.
+    /// vertex and index count, its buffers growing as needed and kept. A
+    /// skinned mesh's geometry is fixed: upload another instead.
     pub fn rewrite_mesh(&mut self, gpu: &Gpu, model: ModelHandle, mesh: &MeshData) -> Result<(), &'static str> {
         mesh.check()?;
         let p = self
@@ -2170,7 +2253,10 @@ impl ModelRenderer {
             .get_mut(model.0)
             .and_then(|m| m.primitives.get_mut(0))
             .filter(|p| p.colors.is_some())
-            .ok_or("not a mesh from upload_mesh")?;
+            .ok_or("not an unskinned mesh from upload_mesh")?;
+        if !mesh.joints.is_empty() {
+            return Err("a rewritten mesh takes no skin");
+        }
         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         fit_buffer(
             gpu,
@@ -2465,22 +2551,26 @@ impl ModelRenderer {
         let mut keys = Vec::new();
         for model in &self.models {
             for primitive in &model.primitives {
-                let material = &model.materials[primitive.material];
-                let skinned = primitive.skin.is_some();
-                // StandardMaterial meshes (the procedural pickups) take no
-                // outline, and their shader has no outline entry points.
-                let outlines: &[bool] = if material.standard { &[false] } else { &[false, true] };
-                for mirrored in [false, true] {
-                    for &outlined in outlines {
-                        keys.extend(pipeline_keys(
-                            material,
-                            mirrored,
-                            skinned,
-                            primitive.secondary_skin.is_some(),
-                            outlined,
-                            primitive.rotation_centers.is_some(),
-                            primitive.colors.is_some(),
-                        ));
+                // Its own material, and any a draw may choose instead.
+                let added = model.own_materials..model.materials.len();
+                for material in std::iter::once(primitive.material).chain(added) {
+                    let material = &model.materials[material];
+                    let skinned = primitive.skin.is_some();
+                    // StandardMaterial meshes (the procedural pickups) take no
+                    // outline, and their shader has no outline entry points.
+                    let outlines: &[bool] = if material.standard { &[false] } else { &[false, true] };
+                    for mirrored in [false, true] {
+                        for &outlined in outlines {
+                            keys.extend(pipeline_keys(
+                                material,
+                                mirrored,
+                                skinned,
+                                primitive.secondary_skin.is_some(),
+                                outlined,
+                                primitive.rotation_centers.is_some(),
+                                primitive.colors.is_some(),
+                            ));
+                        }
                     }
                 }
             }
@@ -2654,7 +2744,7 @@ impl ModelRenderer {
             if skinned && draw.skin.is_none() {
                 continue;
             }
-            let material = &model.materials[primitive.material];
+            let material = &model.materials[model.material_index(draw, primitive)];
             // A right-handed view turns every front face the other way.
             let mirrored = (draw.world.determinant() < 0.0) != self.right_handed;
             let outlined = draw.outline.is_some_and(|o| o.width > 0.0);
@@ -2918,9 +3008,10 @@ impl ModelRenderer {
             bound.pipeline = Some(*key);
         }
         pass.set_bind_group(1, &self.draw_bind_group, &[(i as u64 * DRAW_STRIDE) as u32]);
-        let material = (draw.model.0, primitive.material);
+        let index = model.material_index(draw, primitive);
+        let material = (draw.model.0, index);
         if bound.material != Some(material) {
-            pass.set_bind_group(2, &model.materials[primitive.material].bind_group, &[]);
+            pass.set_bind_group(2, &model.materials[index].bind_group, &[]);
             bound.material = Some(material);
         }
         let outline = key.pass != PassKind::Color && primitive.outline_vertex.is_some();
@@ -3380,6 +3471,121 @@ mod tests {
         });
         assert!(rgba[8] > 250 && rgba[9] < 5, "{:?}", &rgba[8..12]);
         assert!(rgba[20] < 5 && rgba[21] > 250, "{:?}", &rgba[20..24]);
+    }
+
+    fn solid(rgba: [u8; 4]) -> Rgba8Image {
+        Rgba8Image {
+            width: 2,
+            height: 2,
+            pixels: [rgba; 4].into_iter().flatten().collect(),
+        }
+    }
+
+    #[test]
+    fn draws_can_wear_a_material_added_to_their_model() {
+        let Ok(gpu) = crate::rendering::gpu::Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        let red = renderer.add_texture(&gpu, &solid([255, 0, 0, 255])).unwrap();
+        let green = renderer.add_texture(&gpu, &solid([0, 255, 0, 255])).unwrap();
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 1.0, [1.0; 4]);
+        let material = ModelMaterial {
+            double_sided: true,
+            ..ModelMaterial::default()
+        };
+        let with = |base| MeshTextures {
+            base: Some(base),
+            ..MeshTextures::default()
+        };
+        let mode = ModelMaterialMode::AddedLight;
+        let handle = renderer.upload_mesh(&gpu, &mesh, &material, with(red), mode).unwrap();
+        let kit = renderer
+            .add_material(&gpu, handle, &material, with(green), mode)
+            .unwrap();
+        assert_eq!(kit, 1);
+        assert!(
+            renderer
+                .add_material(&gpu, ModelHandle(99), &material, with(green), mode)
+                .is_err()
+        );
+        // Both are built ahead, so the override never stalls a frame.
+        let before = renderer.precompile(&gpu);
+        let mut pixel = |material: Option<usize>| {
+            let draws = [ModelDraw {
+                cull: false,
+                material,
+                ..ModelDraw::new(handle, 0, Mat4::IDENTITY)
+            }];
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[]);
+            let rgba = crate::rendering::offscreen::render_to_rgba(&gpu, 2, 1, wgpu::Color::BLACK, |pass| {
+                renderer.draw_opaque(pass);
+                renderer.draw_blended(pass);
+            });
+            [rgba[0], rgba[1]]
+        };
+        assert!(matches!(pixel(None), [r, g] if r > 250 && g < 5));
+        assert!(matches!(pixel(Some(kit)), [r, g] if r < 5 && g > 250));
+        // An index the model lacks keeps the primitive's own.
+        assert!(matches!(pixel(Some(7)), [r, g] if r > 250 && g < 5));
+        assert_eq!(renderer.precompile(&gpu), before);
+    }
+
+    #[test]
+    fn built_meshes_can_be_skinned_by_the_draw_palette() {
+        let Ok(gpu) = crate::rendering::gpu::Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        let white = renderer.add_texture(&gpu, &solid([255; 4])).unwrap();
+        // The left half, bound wholly to joint 0.
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 0.0, [1.0; 4]);
+        mesh.colors.clear();
+        mesh.joints = vec![[0; 4]; 4];
+        mesh.weights = vec![[1.0, 0.0, 0.0, 0.0]; 4];
+        let material = ModelMaterial {
+            double_sided: true,
+            ..ModelMaterial::default()
+        };
+        let textures = MeshTextures {
+            base: Some(white),
+            ..MeshTextures::default()
+        };
+        let handle = renderer
+            .upload_mesh(&gpu, &mesh, &material, textures, ModelMaterialMode::AddedLight)
+            .unwrap();
+        assert!(renderer.rewrite_mesh(&gpu, handle, &mesh).is_err());
+        let mut uneven = mesh.clone();
+        uneven.weights.pop();
+        assert!(
+            renderer
+                .upload_mesh(&gpu, &uneven, &material, textures, ModelMaterialMode::AddedLight)
+                .is_err()
+        );
+        let mut pixels = |skin: Option<u32>, joint: Mat4| {
+            let draws = [ModelDraw {
+                cull: false,
+                skin,
+                ..ModelDraw::new(handle, 0, Mat4::IDENTITY)
+            }];
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[joint]);
+            let rgba = crate::rendering::offscreen::render_to_rgba(&gpu, 4, 1, wgpu::Color::BLACK, |pass| {
+                renderer.draw_opaque(pass);
+                renderer.draw_blended(pass);
+            });
+            [rgba[0], rgba[12]]
+        };
+        // The palette carries it to the right half.
+        let [left, right] = pixels(Some(0), Mat4::from_translation(Vec3::X));
+        assert!(left < 5 && right > 250, "{left} {right}");
+        let [left, right] = pixels(Some(0), Mat4::IDENTITY);
+        assert!(left > 250 && right < 5, "{left} {right}");
+        // A skinned draw needs its palette, as a loaded rig does.
+        assert_eq!(pixels(None, Mat4::IDENTITY), [0, 0]);
     }
 
     #[test]
