@@ -65,7 +65,8 @@ left out by target: the lobby and game server connections (tokio, rustls),
 HTTP downloads, the package store and streamed music (minimp3 is C). Native
 builds are unchanged. Not everything that builds for wasm32 runs there yet:
 audio still opens its device and probes on threads, and the files under
-`core/` write to a disk the browser does not have. The manual's
+`core/` write to a disk the browser does not have. `host` opens a window or a
+browser canvas with its device and runs the frame loop on both. The manual's
 [native runtime](docs/manual/guides/native-runtime.md#webassembly) guide lists
 what is left out.
 

@@ -28,3 +28,13 @@ RUST.md 20.10 named the `gltf` crate, but Washoi's models use `EXT_texture_webp`
 ## Pickups
 
 `world::pickup` ports `Pickup.ts`'s `loadModel`: the first renderable mesh leads, placed at the pickup's position, turned by its yaw and scaled by the pickup scale (1.5 when none is given), and the other meshes follow it. A `bobbing` model floats, bobs and turns as in SHAG. A tossed pickup's physics is not here: map weapons arrive already landed.
+
+## Models built in code
+
+`loader::model::model_builder::ModelBuilder` builds a `GltfModel` from flat-coloured triangles, quads and boxes, optionally textured, and from other builders moved by a matrix (a mirroring matrix keeps faces outward). `ModelPrimitive` has no vertex colour, so each colour (and image) becomes a matte material with its faces as one primitive, and `ModelRenderer::upload` draws the result unchanged. It has no SHAG source (SHAG builds such meshes with Babylon's `MeshBuilder`) and comes from SHAGR's `Mesh3d`.
+
+## Rigs built in code
+
+`animation::rig` holds skeletons whose joints are named and ordered by the game, poses, masked blending, rotation retargeting between proportions and clips sampled with looping or clamping. `Skeleton::skin_palette` gives the joint matrices, and `SkinPalette::mat4s` hands them to the model renderer's joint buffer. `SkinPalette::belongs_to` checks that a palette was made by the skeleton the mesh was skinned for. `animation::rig_glb` writes such clips to binary glTF and reads them back, matched to joints by name, so clips authored in a DCC tool can replace code-built ones.
+
+Neither has a SHAG source: SHAG animates with Babylon's skeletons, which `player_model_manager` ports for Washoi's player. They come from SHAGR's `animation` and `gltf_clips`.

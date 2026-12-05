@@ -30,3 +30,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
     let coverage = textureSample(atlas, atlas_sampler, in.uv).r;
     return vec4<f32>(in.color.rgb, in.color.a * coverage);
 }
+
+// Not SHAG's: a Hud2d image, its colour (display gamma, straight alpha)
+// times the vertex colour.
+@fragment
+fn fs_image(in: VertexOut) -> @location(0) vec4<f32> {
+    return textureSample(atlas, atlas_sampler, in.uv) * in.color;
+}

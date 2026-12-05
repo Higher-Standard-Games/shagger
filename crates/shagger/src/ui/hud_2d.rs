@@ -103,6 +103,18 @@ pub fn hex(color: &str, alpha: f32) -> [f32; 4] {
     }
 }
 
+/// An image added to the renderer ([`crate::rendering::hud_2d_renderer::Hud2dRenderer::add_image`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct HudImage(pub usize);
+
+/// Where the frame's indices switch texture: from `first_index` on, they
+/// draw from `image`, or the glyph atlas when `None`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HudBatch {
+    pub first_index: u32,
+    pub image: Option<HudImage>,
+}
+
 /// The frame's shapes, the fonts and their atlas.
 pub struct Hud2d {
     fonts: Vec<Font>,
@@ -113,6 +125,8 @@ pub struct Hud2d {
     /// The target's size in its pixels, and CSS pixels to target pixels.
     pub target: [f32; 2],
     pub scale: f32,
+    /// Texture switches, in index order; none means all from the atlas.
+    pub batches: Vec<HudBatch>,
 }
 
 impl Default for Hud2d {
@@ -132,6 +146,7 @@ impl Hud2d {
             indices: Vec::new(),
             target: [1.0, 1.0],
             scale: 1.0,
+            batches: Vec::new(),
         }
     }
 
@@ -144,6 +159,7 @@ impl Hud2d {
     pub fn begin(&mut self, width: f32, height: f32, scale: f32) {
         self.vertices.clear();
         self.indices.clear();
+        self.batches.clear();
         self.target = [width.max(1.0), height.max(1.0)];
         self.scale = scale.max(0.01);
     }
@@ -181,6 +197,168 @@ impl Hud2d {
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+    }
+
+    /// The texture the indices from here on draw from.
+    fn switch_to(&mut self, image: Option<HudImage>) {
+        let first_index = self.indices.len() as u32;
+        if self.batches.last().and_then(|b| b.image) == image {
+            return;
+        }
+        match self.batches.last_mut() {
+            // A switch with nothing drawn since the last: replace it, or
+            // drop it when that returns to what came before.
+            Some(last) if last.first_index == first_index => {
+                let n = self.batches.len();
+                let before = if n >= 2 { self.batches[n - 2].image } else { None };
+                if before == image {
+                    self.batches.pop();
+                } else {
+                    self.batches[n - 1].image = image;
+                }
+            }
+            _ => self.batches.push(HudBatch { first_index, image }),
+        }
+    }
+
+    /// An image (see [`HudImage`]) over the rectangle at `x`, `y`, `w` by
+    /// `h` CSS pixels, its `uv0` to `uv1` corner, its texels times `tint`
+    /// (straight alpha, as CSS colours). Not SHAG's: HUD art a game made.
+    #[allow(clippy::too_many_arguments)]
+    pub fn image(
+        &mut self,
+        image: HudImage,
+        x: f32,
+        y: f32,
+        w: f32,
+        h: f32,
+        uv0: [f32; 2],
+        uv1: [f32; 2],
+        tint: [f32; 4],
+    ) {
+        if w <= 0.0 || h <= 0.0 || tint[3] <= 0.0 {
+            return;
+        }
+        self.switch_to(Some(image));
+        let s = self.scale;
+        self.quad([x * s, y * s], [(x + w) * s, (y + h) * s], uv0, uv1, tint);
+        self.switch_to(None);
+    }
+
+    /// The outline of a rounded rectangle in CSS pixels, grown by `grow`
+    /// (shrunk when negative), each corner `segments` steps.
+    fn rounded_points(x: f32, y: f32, w: f32, h: f32, radius: f32, grow: f32) -> Vec<[f32; 2]> {
+        const SEGMENTS: usize = 8;
+        let r0 = radius.clamp(0.0, w.min(h) / 2.0);
+        let r = (r0 + grow).max(0.0);
+        let (x0, y0, x1, y1) = (x + r0, y + r0, x + w - r0, y + h - r0);
+        let mut points = Vec::with_capacity(4 * (SEGMENTS + 1));
+        for (cx, cy, start) in [(x1, y0, -0.5), (x1, y1, 0.0), (x0, y1, 0.5), (x0, y0, 1.0)] {
+            for i in 0..=SEGMENTS {
+                let a = (start + 0.5 * i as f32 / SEGMENTS as f32) * std::f32::consts::PI;
+                points.push([cx + r * a.cos(), cy + r * a.sin()]);
+            }
+        }
+        points
+    }
+
+    /// A filled rectangle with corners of `radius` CSS pixels, its edges
+    /// anti-aliased (`border-radius`). Not SHAG's.
+    pub fn rounded_rect(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, color: [f32; 4]) {
+        if w <= 0.0 || h <= 0.0 || color[3] <= 0.0 {
+            return;
+        }
+        let points = Self::rounded_points(x, y, w, h, radius, 0.0);
+        let colors = vec![color; points.len()];
+        self.shape(Some(([x + w / 2.0, y + h / 2.0], color)), &points, &colors, &|_| true);
+    }
+
+    /// A rounded rectangle's soft shadow (`box-shadow` without spread):
+    /// solid inside, fading to nothing across `blur` CSS pixels centred on
+    /// its edge. Not SHAG's.
+    #[allow(clippy::too_many_arguments)]
+    pub fn rounded_shadow(&mut self, x: f32, y: f32, w: f32, h: f32, radius: f32, blur: f32, color: [f32; 4]) {
+        if w <= 0.0 || h <= 0.0 || color[3] <= 0.0 {
+            return;
+        }
+        let half = (blur / 2.0).max(0.0);
+        let half = half.min(w.min(h) / 2.0 - 0.01).max(0.0);
+        let inner = Self::rounded_points(x, y, w, h, radius, -half);
+        let outer = Self::rounded_points(x, y, w, h, radius, half);
+        let s = self.scale;
+        let uv = self.atlas.white_uv();
+        let base = self.vertices.len() as u32;
+        let n = inner.len() as u32;
+        let clear = [color[0], color[1], color[2], 0.0];
+        // Inner points are the solid shape, kept inside the box shrunk by
+        // half the blur (a corner with no radius left); the outer ring
+        // fades out.
+        let inner_box = [x + half, y + half, x + w - half, y + h - half];
+        for p in &inner {
+            let p = [
+                p[0].clamp(inner_box[0], inner_box[2]),
+                p[1].clamp(inner_box[1], inner_box[3]),
+            ];
+            self.vertices.push(HudVertex {
+                position: [p[0] * s, p[1] * s],
+                uv,
+                color,
+            });
+        }
+        for p in &outer {
+            self.vertices.push(HudVertex {
+                position: [p[0] * s, p[1] * s],
+                uv,
+                color: clear,
+            });
+        }
+        for i in 1..n - 1 {
+            self.indices.extend_from_slice(&[base, base + i, base + i + 1]);
+        }
+        for i in 0..n {
+            let k = (i + 1) % n;
+            self.indices
+                .extend_from_slice(&[base + i, base + n + i, base + k, base + k, base + n + i, base + n + k]);
+        }
+    }
+
+    /// `text` with an outline `width` CSS pixels wide in `color` behind it
+    /// (`-webkit-text-stroke` painted under the fill), and its style's
+    /// shadow under both; returns its width. Not SHAG's.
+    pub fn text_outlined(&mut self, x: f32, y: f32, text: &str, style: &TextStyle, width: f32, color: [f32; 4]) -> f32 {
+        let measured = self.measure(text, style);
+        let left = match style.align {
+            Align::Left => x,
+            Align::Center => x - measured / 2.0,
+            Align::Right => x - measured,
+        };
+        if let Some((offset, shadow)) = style.shadow {
+            self.ring(left + offset[0], y + offset[1], text, style, width, shadow);
+        }
+        if width > 0.0 {
+            self.ring(left, y, text, style, width, color);
+        }
+        self.run(left, y, text, style, style.color);
+        measured
+    }
+
+    /// `text` stamped round a circle of `width` (and half of it) about its
+    /// place: a solid band that far round each glyph.
+    fn ring(&mut self, x: f32, y: f32, text: &str, style: &TextStyle, width: f32, color: [f32; 4]) {
+        const STEPS: usize = 16;
+        let mut radii = vec![width.max(0.0)];
+        if width > 1.5 {
+            radii.push(width / 2.0);
+        }
+        for r in radii {
+            for i in 0..STEPS {
+                let a = i as f32 / STEPS as f32 * std::f32::consts::TAU;
+                self.run(x + r * a.cos(), y + r * a.sin(), text, style, color);
+            }
+        }
+        if width <= 0.0 {
+            self.run(x, y, text, style, color);
+        }
     }
 
     /// A filled rectangle in CSS pixels.
@@ -577,6 +755,67 @@ mod tests {
     use super::*;
 
     #[test]
+    fn images_switch_texture_and_switch_back() {
+        let mut hud = Hud2d::new();
+        hud.begin(100.0, 100.0, 1.0);
+        hud.rect(0.0, 0.0, 10.0, 10.0, [1.0; 4]);
+        hud.image(HudImage(3), 0.0, 0.0, 10.0, 10.0, [0.0; 2], [1.0; 2], [1.0; 4]);
+        hud.image(HudImage(3), 10.0, 0.0, 10.0, 10.0, [0.0; 2], [1.0; 2], [1.0; 4]);
+        hud.rect(0.0, 0.0, 10.0, 10.0, [1.0; 4]);
+        let batch = |first_index, image| HudBatch { first_index, image };
+        // One run of the image between two of the atlas.
+        assert_eq!(hud.batches, [batch(6, Some(HudImage(3))), batch(18, None)]);
+        // An image drawn first needs no leading atlas run, nor one that
+        // draws nothing.
+        hud.begin(100.0, 100.0, 1.0);
+        hud.image(HudImage(1), 0.0, 0.0, 0.0, 10.0, [0.0; 2], [1.0; 2], [1.0; 4]);
+        assert!(hud.batches.is_empty());
+        hud.image(HudImage(1), 0.0, 0.0, 5.0, 10.0, [0.0; 2], [1.0; 2], [1.0; 4]);
+        assert_eq!(hud.batches, [batch(0, Some(HudImage(1))), batch(6, None)]);
+        hud.image(HudImage(2), 0.0, 0.0, 5.0, 10.0, [0.0; 2], [1.0; 2], [1.0; 4]);
+        assert_eq!(
+            hud.batches,
+            [
+                batch(0, Some(HudImage(1))),
+                batch(6, Some(HudImage(2))),
+                batch(12, None)
+            ]
+        );
+    }
+
+    #[test]
+    fn rounded_rects_and_shadows_keep_inside_their_reach() {
+        let mut hud = Hud2d::new();
+        hud.begin(200.0, 200.0, 2.0);
+        hud.rounded_rect(10.0, 20.0, 40.0, 30.0, 8.0, [1.0; 4]);
+        let inside = |v: &HudVertex, grow: f32, scale: f32| {
+            let [x, y] = v.position;
+            x >= (10.0 - grow) * scale - 1e-3
+                && x <= (50.0 + grow) * scale + 1e-3
+                && y >= (20.0 - grow) * scale - 1e-3
+                && y <= (50.0 + grow) * scale + 1e-3
+        };
+        // Solid points sit on the outline; the fade reaches half a pixel out.
+        assert!(hud.vertices.iter().all(|v| inside(v, 0.5, 2.0)));
+        assert!(hud.vertices.iter().any(|v| v.color[3] == 0.0));
+        let corner = hud.vertices.iter().filter(|v| v.color[3] > 0.0).map(|v| v.position);
+        // No solid point in the rounded-off corner.
+        assert!(corner.clone().all(|[x, y]| !(x < 22.0 && y < 42.0)));
+        hud.begin(200.0, 200.0, 1.0);
+        hud.rounded_shadow(10.0, 20.0, 40.0, 30.0, 8.0, 12.0, [0.0, 0.0, 0.0, 0.5]);
+        assert!(hud.vertices.iter().all(|v| inside(v, 6.0, 1.0)));
+        let solid: Vec<_> = hud.vertices.iter().filter(|v| v.color[3] > 0.0).collect();
+        assert!(solid.iter().all(|v| inside(v, -6.0 + 1e-3, 1.0)));
+        assert_eq!(hud.indices.len() % 3, 0);
+        assert!(hud.indices.iter().all(|&i| (i as usize) < hud.vertices.len()));
+        // Nothing for an empty or clear box.
+        hud.begin(200.0, 200.0, 1.0);
+        hud.rounded_rect(0.0, 0.0, 0.0, 5.0, 2.0, [1.0; 4]);
+        hud.rounded_shadow(0.0, 0.0, 5.0, 5.0, 2.0, 4.0, [0.0; 4]);
+        assert!(hud.vertices.is_empty());
+    }
+
+    #[test]
     fn reads_css_colours() {
         assert_eq!(hex("#ff8000", 1.0), [1.0, 128.0 / 255.0, 0.0, 1.0]);
         assert_eq!(hex("#fff", 0.5), [1.0, 1.0, 1.0, 0.5]);
@@ -682,6 +921,24 @@ mod with_a_font {
         let used = hud.atlas.pixels.iter().filter(|&&p| p > 0).count();
         hud.text(0.0, 50.0, "58:0", &style);
         assert_eq!(hud.atlas.pixels.iter().filter(|&&p| p > 0).count(), used);
+    }
+
+    #[test]
+    fn outlines_text_with_a_band_of_stamps_under_the_fill() {
+        let Ok(path) = std::env::var("SHAGGER_TEST_FONT") else {
+            return;
+        };
+        let mut hud = Hud2d::new();
+        let font = hud.add_font(Font::from_bytes(std::fs::read(path).unwrap()).unwrap());
+        hud.begin(800.0, 600.0, 1.0);
+        let style = TextStyle::new(font, 32.0, [1.0; 4]);
+        let plain = hud.text(100.0, 100.0, "8", &style);
+        let quads = hud.indices.len() / 6;
+        let outlined = hud.text_outlined(100.0, 100.0, "8", &style, 4.0, [0.0, 0.0, 0.0, 1.0]);
+        assert_eq!(plain, outlined);
+        // Two rings of sixteen stamps, then the fill, last.
+        assert_eq!(hud.indices.len() / 6 - quads, 33 * quads);
+        assert_eq!(hud.vertices.last().unwrap().color, [1.0; 4]);
     }
 
     #[test]

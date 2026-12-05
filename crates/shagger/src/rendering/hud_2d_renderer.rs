@@ -4,10 +4,19 @@
 use wgpu::util::DeviceExt;
 
 use super::gpu::Gpu;
-use crate::ui::hud_2d::{Hud2d, HudVertex};
+use crate::ui::hud_2d::{Hud2d, HudBatch, HudImage, HudVertex};
 
 pub struct Hud2dRenderer {
     pipeline: wgpu::RenderPipeline,
+    /// Draws [`Hud2d::image`] batches: the image's colour times the
+    /// vertex colour. Not SHAG's.
+    image_pipeline: wgpu::RenderPipeline,
+    layout: wgpu::BindGroupLayout,
+    sampler: wgpu::Sampler,
+    /// Each [`HudImage`]'s bind group, by its number.
+    images: Vec<wgpu::BindGroup>,
+    /// The frame's texture switches ([`Hud2d::batches`]).
+    batches: Vec<HudBatch>,
     screen: wgpu::Buffer,
     atlas: wgpu::Texture,
     atlas_size: u32,
@@ -129,37 +138,46 @@ impl Hud2dRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &attributes,
         })];
-        let pipeline = device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
-            label: Some("hud 2d"),
-            layout: Some(&pipeline_layout),
-            vertex: wgpu::VertexState {
-                module: &shader,
-                entry_point: Some("vs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &buffers,
-            },
-            primitive: wgpu::PrimitiveState {
-                topology: wgpu::PrimitiveTopology::TriangleList,
-                cull_mode: None,
-                ..Default::default()
-            },
-            depth_stencil: None,
-            multisample: wgpu::MultisampleState::default(),
-            fragment: Some(wgpu::FragmentState {
-                module: &shader,
-                entry_point: Some("fs_main"),
-                compilation_options: wgpu::PipelineCompilationOptions::default(),
-                targets: &[Some(wgpu::ColorTargetState {
-                    format: color_format,
-                    blend: Some(wgpu::BlendState::ALPHA_BLENDING),
-                    write_mask: wgpu::ColorWrites::ALL,
-                })],
-            }),
-            multiview_mask: None,
-            cache: None,
-        });
+        let make_pipeline = |fragment: &str| {
+            device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+                label: Some("hud 2d"),
+                layout: Some(&pipeline_layout),
+                vertex: wgpu::VertexState {
+                    module: &shader,
+                    entry_point: Some("vs_main"),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    buffers: &buffers,
+                },
+                primitive: wgpu::PrimitiveState {
+                    topology: wgpu::PrimitiveTopology::TriangleList,
+                    cull_mode: None,
+                    ..Default::default()
+                },
+                depth_stencil: None,
+                multisample: wgpu::MultisampleState::default(),
+                fragment: Some(wgpu::FragmentState {
+                    module: &shader,
+                    entry_point: Some(fragment),
+                    compilation_options: wgpu::PipelineCompilationOptions::default(),
+                    targets: &[Some(wgpu::ColorTargetState {
+                        format: color_format,
+                        blend: Some(wgpu::BlendState::ALPHA_BLENDING),
+                        write_mask: wgpu::ColorWrites::ALL,
+                    })],
+                }),
+                multiview_mask: None,
+                cache: None,
+            })
+        };
+        let pipeline = make_pipeline("fs_main");
+        let image_pipeline = make_pipeline("fs_image");
         Self {
             pipeline,
+            image_pipeline,
+            layout,
+            sampler,
+            images: Vec::new(),
+            batches: Vec::new(),
             screen,
             atlas,
             atlas_size,
@@ -171,6 +189,59 @@ impl Hud2dRenderer {
             screen_size: [1.0, 1.0],
             bytes: Vec::new(),
         }
+    }
+
+    /// Uploads an RGBA8 image (`width` by `height`, rows top down, straight
+    /// alpha, in the display's gamma as CSS colours are) for
+    /// [`Hud2d::image`]. Not SHAG's.
+    pub fn add_image(&mut self, gpu: &Gpu, width: u32, height: u32, rgba: &[u8]) -> Result<HudImage, &'static str> {
+        let limit = gpu.device.limits().max_texture_dimension_2d;
+        if width == 0 || height == 0 || width > limit || height > limit {
+            return Err("image size out of range");
+        }
+        if (width as usize) * (height as usize) * 4 != rgba.len() {
+            return Err("image bytes are not width by height RGBA8");
+        }
+        let texture = gpu.device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("hud 2d image"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count: 1,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format: wgpu::TextureFormat::Rgba8Unorm,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            rgba,
+        );
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        self.images
+            .push(gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("hud 2d image"),
+                layout: &self.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.screen.as_entire_binding(),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 1,
+                        resource: wgpu::BindingResource::TextureView(&view),
+                    },
+                    wgpu::BindGroupEntry {
+                        binding: 2,
+                        resource: wgpu::BindingResource::Sampler(&self.sampler),
+                    },
+                ],
+            }));
+        Ok(HudImage(self.images.len() - 1))
     }
 
     /// Uploads the frame (and the atlas when it changed).
@@ -222,16 +293,81 @@ impl Hud2dRenderer {
         }
         self.index_offset = index_offset as u64;
         self.index_count = hud.indices.len() as u32;
+        self.batches.clear();
+        self.batches.extend_from_slice(&hud.batches);
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
         if self.index_count == 0 {
             return;
         }
-        pass.set_pipeline(&self.pipeline);
-        pass.set_bind_group(0, &self.bind_group, &[]);
         pass.set_vertex_buffer(0, self.geometry.slice(..self.index_offset));
         pass.set_index_buffer(self.geometry.slice(self.index_offset..), wgpu::IndexFormat::Uint32);
-        pass.draw_indexed(0..self.index_count, 0, 0..1);
+        // Runs between texture switches: the atlas until the first.
+        let mut start = 0;
+        let mut image = None;
+        let mut bound: Option<Option<HudImage>> = None;
+        for batch in self.batches.iter().chain(std::iter::once(&HudBatch {
+            first_index: self.index_count,
+            image: None,
+        })) {
+            let end = batch.first_index.min(self.index_count);
+            if end > start {
+                let group = image.and_then(|HudImage(i)| self.images.get(i));
+                if image.is_none() || group.is_some() {
+                    if bound != Some(image) {
+                        pass.set_pipeline(if image.is_some() {
+                            &self.image_pipeline
+                        } else {
+                            &self.pipeline
+                        });
+                        pass.set_bind_group(0, group.unwrap_or(&self.bind_group), &[]);
+                        bound = Some(image);
+                    }
+                    pass.draw_indexed(start..end, 0, 0..1);
+                }
+            }
+            start = start.max(end);
+            image = batch.image;
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn draws_images_between_atlas_runs() {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let format = crate::rendering::offscreen::OFFSCREEN_FORMAT;
+        let mut renderer = Hud2dRenderer::new(&gpu, format, 1024);
+        // Left half blue, right half half-transparent red.
+        let image = renderer
+            .add_image(&gpu, 2, 1, &[0, 0, 255, 255, 255, 0, 0, 128])
+            .unwrap();
+        assert!(renderer.add_image(&gpu, 2, 2, &[0; 4]).is_err());
+        let mut hud = Hud2d::new();
+        hud.begin(16.0, 4.0, 1.0);
+        hud.rect(0.0, 0.0, 4.0, 4.0, [0.0, 1.0, 0.0, 1.0]);
+        hud.image(image, 4.0, 0.0, 8.0, 4.0, [0.0; 2], [1.0; 2], [1.0; 4]);
+        hud.rect(12.0, 0.0, 4.0, 4.0, [1.0, 1.0, 1.0, 1.0]);
+        renderer.prepare(&gpu, &mut hud);
+        let rgba =
+            crate::rendering::offscreen::render_encoded_to_rgba(&gpu, 16, 4, wgpu::Color::BLACK, |encoder, view| {
+                let mut pass = crate::rendering::offscreen::begin_ui_pass(encoder, view);
+                renderer.draw(&mut pass);
+            });
+        let px = |x: usize| [rgba[(16 + x) * 4], rgba[(16 + x) * 4 + 1], rgba[(16 + x) * 4 + 2]];
+        assert_eq!(px(1), [0, 255, 0]);
+        // Filtered between its two texels: blue at the left end, red at the
+        // right.
+        assert_eq!(px(4), [0, 0, 255]);
+        let red = px(11);
+        assert!(red[0].abs_diff(128) <= 2 && red[1] == 0 && red[2] == 0, "{red:?}");
+        assert_eq!(px(14), [255, 255, 255]);
     }
 }
