@@ -17,14 +17,14 @@ shagger_shared.workspace = true
 # Lobby messages are JSON text frames (RUST.md 4.10).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
-futures-util = { version = "0.3", default-features = false, features = ["sink", "std"] }
-tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"] }
-tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"] }
+futures-util = { version = "0.3", default-features = false, features = ["sink", "std"], optional = true }
+tokio = { version = "1", features = ["rt", "net", "time", "sync", "macros"], optional = true }
+tokio-tungstenite = { version = "0.30", features = ["rustls-tls-webpki-roots"], optional = true }
 # tokio-tungstenite leaves the choice of rustls crypto provider to us; without
 # one, the first wss:// connection panics. ring builds without a C toolchain
 # beyond cc and is the provider RUST.md 4.1 names.
-rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"] }
-webpki-roots = "1"
+rustls = { version = "0.23", default-features = false, features = ["ring", "std", "tls12", "logging"], optional = true }
+webpki-roots = { version = "1", optional = true }
 # Packages (RUST.md 20.8): zip with deflate only, in pure Rust.
 zip = { version = "9", default-features = false, features = ["deflate"] }
 # Texture decoding (RUST.md 20.6): WebP, TGA, PNG and JPEG.
@@ -63,7 +63,7 @@ egui-winit = { version = "0.37", default-features = false, features = ["clipboar
 winit = { version = "0.30", default-features = false, features = ["rwh_06", "x11", "wayland", "wayland-dlopen"] }
 # Demo and package downloads over HTTP(S) (RUST.md 7), on rustls with ring
 # like the websocket, which the downloader installs as the provider.
-reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"] }
+reqwest = { version = "0.13", default-features = false, features = ["rustls-no-provider"], optional = true }
 # Each downloaded package is checked against its SHA-256 in the index (RUST.md 20.2).
 sha2 = "0.10"
 # Controllers (input/gamepad_backend): the native stand-in for the browser's
@@ -71,6 +71,14 @@ sha2 = "0.10"
 gilrs = "0.11"
 
 # Standard output and error into a file (core/console_log).
+[features]
+default = ["network"]
+# The game server, lobby and package/demo downloads. Off, the engine has no
+# networking crates at all (tools that must stay offline, such as asset
+# viewers); the lobby client, network session, HTTP fetch, settings sync
+# and package sync are then left out.
+network = ["dep:futures-util", "dep:tokio", "dep:tokio-tungstenite", "dep:rustls", "dep:webpki-roots", "dep:reqwest"]
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 
