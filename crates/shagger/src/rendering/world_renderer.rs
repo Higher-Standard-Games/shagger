@@ -425,7 +425,7 @@ pub(crate) fn mip_chain(image: &Rgba8Image) -> Vec<Rgba8Image> {
 /// `image` as the device can take it: larger than its biggest texture,
 /// scaled down to fit (Babylon would fail that one texture); empty or cut
 /// short, one white texel.
-fn fit_to_device(gpu: &Gpu, image: &Rgba8Image) -> Option<Rgba8Image> {
+fn fit_to_device(max: u32, image: &Rgba8Image) -> Option<Rgba8Image> {
     let whole =
         image.width > 0 && image.height > 0 && image.pixels.len() == image.width as usize * image.height as usize * 4;
     if !whole {
@@ -435,7 +435,7 @@ fn fit_to_device(gpu: &Gpu, image: &Rgba8Image) -> Option<Rgba8Image> {
             pixels: vec![255; 4],
         });
     }
-    let max = gpu.device.limits().max_texture_dimension_2d.max(1);
+    let max = max.max(1);
     if image.width <= max && image.height <= max {
         return None;
     }
@@ -453,11 +453,24 @@ fn fit_to_device(gpu: &Gpu, image: &Rgba8Image) -> Option<Rgba8Image> {
     })
 }
 
+/// The mip chain [`upload_texture`] builds for `image` on a device whose
+/// largest 2D texture is `max_dimension`. All CPU work, so a loader thread
+/// can do it ahead of the upload.
+#[must_use]
+pub fn texture_levels(image: &Rgba8Image, max_dimension: u32) -> Vec<Rgba8Image> {
+    let fitted = fit_to_device(max_dimension, image);
+    mip_chain(fitted.as_ref().unwrap_or(image))
+}
+
 pub(crate) fn upload_texture(gpu: &Gpu, label: &str, image: &Rgba8Image) -> wgpu::Texture {
-    let fitted = fit_to_device(gpu, image);
-    let image = fitted.as_ref().unwrap_or(image);
-    let levels = mip_chain(image);
-    if let Some(texture) = super::texture_compression::upload_bc7(gpu, label, &levels) {
+    let levels = texture_levels(image, gpu.device.limits().max_texture_dimension_2d);
+    upload_levels(gpu, label, &levels)
+}
+
+/// Uploads a chain from [`texture_levels`] (the GPU half of [`upload_texture`]).
+pub(crate) fn upload_levels(gpu: &Gpu, label: &str, levels: &[Rgba8Image]) -> wgpu::Texture {
+    let image = &levels[0];
+    if let Some(texture) = super::texture_compression::upload_bc7(gpu, label, levels) {
         return texture;
     }
     let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
