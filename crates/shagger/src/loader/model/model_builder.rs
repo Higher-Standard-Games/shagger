@@ -176,6 +176,8 @@ impl ModelBuilder {
                 roughness: 1.0,
                 metallic_roughness_image: None,
                 normal_image: None,
+                occlusion_image: None,
+                occlusion_strength: 1.0,
                 emissive: [0.0; 3],
                 emissive_image: None,
                 alpha_mode: if color[3] < 1.0 {
