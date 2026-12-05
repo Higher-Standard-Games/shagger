@@ -165,7 +165,7 @@ pub fn write_glb(skeleton: &Skeleton, clips: &[(&str, &AnimationClip)]) -> Resul
 }
 
 /// Packs a glTF JSON document and its binary buffer into a GLB container.
-pub(crate) fn pack_glb(document: &Value, mut bin: Vec<u8>) -> Result<Vec<u8>, AnimationError> {
+pub fn pack_glb(document: &Value, mut bin: Vec<u8>) -> Result<Vec<u8>, AnimationError> {
     let mut text = serde_json::to_vec(document).map_err(|e| error(e.to_string()))?;
     while !text.len().is_multiple_of(4) {
         text.push(b' ');
@@ -192,14 +192,15 @@ fn word(bytes: &[u8], at: usize) -> Result<u32, AnimationError> {
         .map(|b| u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
         .ok_or_else(|| error("Truncated GLB"))
 }
-pub(crate) fn index(value: &Value, key: &str) -> Result<usize, AnimationError> {
+/// A glTF index field of `value` (`"mesh"`, `"skin"`), or an error naming it.
+pub fn index(value: &Value, key: &str) -> Result<usize, AnimationError> {
     value[key]
         .as_u64()
         .map(|v| v as usize)
         .ok_or_else(|| error(format!("Missing glTF index {key}")))
 }
 /// The JSON document and binary chunk of a GLB container.
-pub(crate) fn parse_glb(bytes: &[u8]) -> Result<(Value, &[u8]), AnimationError> {
+pub fn parse_glb(bytes: &[u8]) -> Result<(Value, &[u8]), AnimationError> {
     if word(bytes, 0)? != GLB_MAGIC || word(bytes, 4)? != 2 {
         return Err(error("Not a glTF 2.0 binary"));
     }
@@ -225,7 +226,7 @@ pub(crate) fn parse_glb(bytes: &[u8]) -> Result<(Value, &[u8]), AnimationError> 
 /// Reads any dense accessor as rows of floats: integer components are converted, and
 /// normalized ones mapped to 0..1 (or -1..1) as the specification defines. Sparse accessors,
 /// external buffers and unknown element types are rejected.
-pub(crate) fn read_accessor(document: &Value, bin: &[u8], accessor: usize) -> Result<Vec<Vec<f32>>, AnimationError> {
+pub fn read_accessor(document: &Value, bin: &[u8], accessor: usize) -> Result<Vec<Vec<f32>>, AnimationError> {
     let a = &document["accessors"][accessor];
     if a.is_null() {
         return Err(error(format!("Missing glTF accessor {accessor}")));
@@ -343,7 +344,7 @@ pub fn read_glb(bytes: &[u8], skeleton: &Skeleton) -> Result<Vec<(String, Animat
     read_animations(&document, bin, skeleton)
 }
 /// Every animation of an already parsed document as clips for `skeleton` (see `read_glb`).
-pub(crate) fn read_animations(
+pub fn read_animations(
     document: &Value,
     bin: &[u8],
     skeleton: &Skeleton,

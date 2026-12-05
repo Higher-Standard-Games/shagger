@@ -37,6 +37,12 @@ fn error(message: &str) -> AnimationError {
 pub struct TransformMatrix(pub(crate) Mat4);
 impl TransformMatrix {
     pub const IDENTITY: Self = Self(Mat4::IDENTITY);
+    /// A transform from a glam matrix (a game's own geometry, an imported
+    /// inverse bind).
+    #[must_use]
+    pub const fn from_mat4(matrix: Mat4) -> Self {
+        Self(matrix)
+    }
     /// The matrix as glam holds it (SHAGGER's renderers take glam).
     #[must_use]
     pub fn mat4(self) -> Mat4 {
@@ -144,6 +150,11 @@ impl SkinPalette {
     pub fn matrices(&self) -> &[TransformMatrix] {
         &self.matrices
     }
+    /// The [`Skeleton::signature`] of the skeleton that made the palette.
+    #[must_use]
+    pub fn signature(&self) -> u64 {
+        self.signature
+    }
     /// Whether the palette was made by `skeleton`, so a mesh skinned for
     /// one rig is never drawn with another's joints.
     #[must_use]
@@ -158,6 +169,13 @@ impl SkinPalette {
     }
 }
 impl Skeleton {
+    /// A hash of the joints (names, parents, rests): equal for the same
+    /// skeleton definition, so meshes and palettes made for one can be
+    /// matched to it ([`SkinPalette::belongs_to`]).
+    #[must_use]
+    pub fn signature(&self) -> u64 {
+        self.signature
+    }
     pub fn new(joints: Vec<Joint>) -> Result<Self, AnimationError> {
         if joints.is_empty() {
             return Err(error("Skeleton is empty"));
@@ -404,6 +422,20 @@ impl AnimationClip {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn transforms_and_signatures_are_public_to_games() {
+        let m = Mat4::from_translation(Vec3::new(1.0, 2.0, 3.0));
+        assert_eq!(TransformMatrix::from_mat4(m).mat4(), m);
+        let skeleton = Skeleton::new(vec![Joint {
+            name: "root".into(),
+            parent: None,
+            rest: JointTransform::default(),
+        }])
+        .unwrap();
+        let palette = skeleton.skin_palette(&skeleton.rest_pose()).unwrap();
+        assert_eq!(palette.signature(), skeleton.signature());
+    }
     fn chain(length: f32) -> Skeleton {
         Skeleton::new(vec![
             Joint {

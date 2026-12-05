@@ -4,7 +4,7 @@
 
 use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
-use swash::{CacheKey, FontRef};
+use swash::{CacheKey, FontRef, NormalizedCoord};
 
 /// A font's bytes and where its table directory is.
 pub struct Font {
@@ -18,6 +18,9 @@ pub struct Font {
     ascii: [u16; 128],
     advances: Vec<f32>,
     units_per_em: f32,
+    /// A variable font's instance ([`Font::with_variations`]); empty is
+    /// its default.
+    coords: Vec<NormalizedCoord>,
 }
 
 /// One glyph drawn at a size: coverage rows and where they sit against the
@@ -49,7 +52,21 @@ impl Font {
             ascii,
             advances,
             units_per_em,
+            coords: Vec::new(),
         })
+    }
+
+    /// This font at a variable font's axis values, such as
+    /// `[("wght", 600.0)]` (CSS `font-variation-settings`); axes the font
+    /// lacks are ignored, and a static font is unchanged. Not SHAG's.
+    #[must_use]
+    pub fn with_variations(mut self, settings: &[(&str, f32)]) -> Self {
+        let font = self.font();
+        let coords: Vec<NormalizedCoord> = font.variations().normalized_coords(settings.iter().copied()).collect();
+        let metrics = font.glyph_metrics(&coords);
+        self.advances = (0..metrics.glyph_count()).map(|g| metrics.advance_width(g)).collect();
+        self.coords = coords;
+        self
     }
 
     fn font(&self) -> FontRef<'_> {
@@ -75,14 +92,14 @@ impl Font {
         match self.advances.get(usize::from(glyph)) {
             // swash's own sum: the units times `ppem / units_per_em`.
             Some(&units) if self.units_per_em != 0.0 => units * (size / self.units_per_em),
-            _ => self.font().glyph_metrics(&[]).scale(size).advance_width(glyph),
+            _ => self.font().glyph_metrics(&self.coords).scale(size).advance_width(glyph),
         }
     }
 
     /// Ascent and descent (both positive) at `size`.
     #[must_use]
     pub fn vertical(&self, size: f32) -> (f32, f32) {
-        let m = self.font().metrics(&[]).scale(size);
+        let m = self.font().metrics(&self.coords).scale(size);
         (m.ascent, m.descent)
     }
 
@@ -95,7 +112,12 @@ impl Font {
 
     /// Draws a glyph's coverage at `size`, hinted.
     pub fn rasterize(&self, context: &mut ScaleContext, glyph: u16, size: f32) -> Option<GlyphBitmap> {
-        let mut scaler = context.builder(self.font()).size(size).hint(true).build();
+        let mut scaler = context
+            .builder(self.font())
+            .size(size)
+            .hint(true)
+            .normalized_coords(&self.coords)
+            .build();
         let image = Render::new(&[Source::Outline])
             .format(Format::Alpha)
             .render(&mut scaler, glyph)?;
@@ -129,5 +151,36 @@ mod tests {
                 assert_eq!(font.advance(glyph, size).to_bits(), swash.to_bits(), "{ch:?} at {size}");
             }
         }
+    }
+
+    /// A variable font's heavier weight draws more ink and has its own
+    /// advances; no settings leave the default instance
+    /// (`SHAGGER_TEST_VARIABLE_FONT`, a font with a `wght` axis).
+    #[test]
+    fn variations_choose_the_instance() {
+        let Ok(path) = std::env::var("SHAGGER_TEST_VARIABLE_FONT") else {
+            return;
+        };
+        let bytes = std::fs::read(path).unwrap();
+        let default = Font::from_bytes(bytes.clone()).unwrap();
+        let unchanged = Font::from_bytes(bytes.clone()).unwrap().with_variations(&[]);
+        let light = Font::from_bytes(bytes.clone())
+            .unwrap()
+            .with_variations(&[("wght", 300.0)]);
+        let bold = Font::from_bytes(bytes).unwrap().with_variations(&[("wght", 700.0)]);
+        let ink = |font: &Font| -> u32 {
+            "Hamm"
+                .chars()
+                .filter_map(|ch| font.rasterize_char(ch, 48.0))
+                .flat_map(|g| g.coverage)
+                .map(u32::from)
+                .sum()
+        };
+        assert_eq!(ink(&default), ink(&unchanged));
+        assert!(ink(&bold) > ink(&light), "{} {}", ink(&bold), ink(&light));
+        let m = default.glyph('m');
+        assert_eq!(default.advance(m, 32.0), unchanged.advance(m, 32.0));
+        // The instance's own advances (they need not grow with weight).
+        assert_ne!(bold.advance(m, 32.0), light.advance(m, 32.0));
     }
 }
