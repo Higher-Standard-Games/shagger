@@ -15,7 +15,14 @@
 // A skinned draw (a player) moves each vertex by its four weighted joints
 // from the frame's joint palette, as Babylon's bonesVertex include does. A
 // draw's tint replaces the material's albedo colour (SHAG's
-// `applyVisualStyle`). Outlines are Babylon's OutlineRenderer: the mesh
+// `applyVisualStyle`).
+//
+// Not Babylon's, both opt-in: a skin material (SkinShading) takes its
+// diffuse light per colour channel from normals blurred toward the smooth
+// one and wrapped past the terminator, adds light through thin edges and a
+// second specular lobe, over a tiled micro-normal; and one directional
+// light may be shadowed by the renderer's shadow map (ModelShadow), filtered
+// over a Poisson disc of comparison taps. Outlines are Babylon's OutlineRenderer: the mesh
 // pushed out along its normals in bind space by the outline width, in one
 // flat colour.
 
@@ -54,6 +61,11 @@ struct Globals {
     probe_position: vec4f,
     probe_min: vec4f,
     probe_max: vec4f,
+    // The opt-in shadow map (ModelShadow): the light's view and projection;
+    // x: the shadowed light's index plus one (0 none), y: one texel, z: the
+    // receiver's normal offset, w: the filter's reach in texels.
+    shadow_view_proj: mat4x4f,
+    shadow: vec4f,
 };
 
 struct Draw {
@@ -89,11 +101,46 @@ struct Material {
     maps: vec4f,
     // rgb: emissiveColor, w: 1 with an emissive texture.
     emissive: vec4f,
+    // Skin shading (SkinShading), all zero for other materials.
+    // x: 1 skin, y: micro-normal tiling, z: its strength, w: second lobe's share.
+    skin: vec4f,
+    // rgb: how far each channel's diffuse normal blurs, w: first lobe's roughness scale.
+    skin_scatter: vec4f,
+    // rgb: each channel's wrap past the terminator, w: second lobe's roughness scale.
+    skin_wrap: vec4f,
+    // rgb: light through thin edges, w: specular reflectance.
+    skin_transmission: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
 @group(0) @binding(1) var specular_probe: texture_cube<f32>;
 @group(0) @binding(2) var probe_sampler: sampler;
+@group(0) @binding(3) var shadow_map: texture_depth_2d;
+@group(0) @binding(4) var shadow_sampler: sampler_comparison;
+
+// How much of the shadowed light reaches `p` (1 lit, 0 shadowed): the map
+// compared over a disc of taps, each filtered bilinearly. Outside the map,
+// lit.
+fn shadow_visibility(p: vec3f, n: vec3f) -> f32 {
+    let clip = globals.shadow_view_proj * vec4f(p + n * globals.shadow.z, 1.0);
+    let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
+    let depth = clip.z;
+    let texel = globals.shadow.y;
+    let reach = globals.shadow.w;
+    var lit = 0.0;
+    // A 12-tap Poisson disc.
+    var taps = array<vec2f, 12>(
+        vec2f(-0.326, -0.406), vec2f(-0.840, -0.074), vec2f(-0.696, 0.457),
+        vec2f(-0.203, 0.621), vec2f(0.962, -0.195), vec2f(0.473, -0.480),
+        vec2f(0.519, 0.767), vec2f(0.185, -0.893), vec2f(0.507, 0.064),
+        vec2f(0.896, 0.412), vec2f(-0.322, -0.933), vec2f(-0.792, -0.598),
+    );
+    for (var i = 0; i < 12; i++) {
+        lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + taps[i] * texel * reach, depth);
+    }
+    let inside = all(uv > vec2f(0.0)) && all(uv < vec2f(1.0)) && depth < 1.0;
+    return select(1.0, lit / 12.0, inside);
+}
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var<storage, read> joints: array<mat4x4f>;
 @group(2) @binding(0) var base_texture: texture_2d<f32>;
@@ -103,6 +150,43 @@ struct Material {
 @group(2) @binding(4) var metallic_roughness_texture: texture_2d<f32>;
 @group(2) @binding(5) var emissive_texture: texture_2d<f32>;
 @group(2) @binding(6) var lightmap_texture: texture_2d<f32>;
+@group(2) @binding(7) var skin_detail_texture: texture_2d<f32>;
+
+// Skin shading's diffuse normals, one column per colour channel (red,
+// green, blue), and the smooth vertex normal; set by fs_main for a skin
+// material.
+var<private> skin_normals: mat3x3f;
+var<private> skin_smooth: vec3f;
+
+// Each channel's diffuse cosine to `l`, wrapped past the terminator.
+fn skin_cosines(l: vec3f) -> vec3f {
+    let c = vec3f(dot(skin_normals[0], l), dot(skin_normals[1], l), dot(skin_normals[2], l));
+    let w = material.skin_wrap.rgb;
+    return clamp((c + w) / (vec3f(1.0) + w), vec3f(1e-6), vec3f(1.0));
+}
+
+// A hemispheric light's half-Lambert blend, per channel.
+fn skin_half_cosines(up: vec3f) -> vec3f {
+    let c = vec3f(dot(skin_normals[0], up), dot(skin_normals[1], up), dot(skin_normals[2], up));
+    return clamp(c * 0.5 + 0.5, vec3f(1e-6), vec3f(1.0));
+}
+
+// Two GGX lobes at scaled roughness, mixed (skin's oily sheen over its
+// rougher layer).
+fn skin_specular(n: vec3f, v: vec3f, l: vec3f, n_dot_l: f32, n_dot_v: f32, roughness: f32, f0: vec3f) -> vec3f {
+    let first = specular_brdf(n, v, l, n_dot_l, n_dot_v, clamp(roughness * material.skin_scatter.w, 0.02, 1.0), f0);
+    let second = specular_brdf(n, v, l, n_dot_l, n_dot_v, clamp(roughness * material.skin_wrap.w, 0.02, 1.0), f0);
+    return mix(first, second, material.skin.w);
+}
+
+// Light from behind coming through toward the eye, strongest at the
+// silhouette where the flesh is thinnest (ears, fingers, nostrils).
+fn skin_transmission(v: vec3f, l: vec3f) -> vec3f {
+    let n = skin_smooth;
+    let through = pow(clamp(dot(v, -normalize(l + n * 0.35)), 0.0, 1.0), 6.0);
+    let edge = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+    return material.skin_transmission.rgb * through * (0.25 + 0.75 * edge);
+}
 
 // Babylon's cotangent_frame (bumpFragmentFunctions): the tangent frame from
 // the screen-space derivatives of the position and the texture coordinates.
@@ -307,6 +391,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let bump = textureSample(normal_texture, base_sampler, uv).xyz * 2.0 - 1.0;
     let metal_rough = textureSample(metallic_roughness_texture, base_sampler, uv);
     let emissive_texel = textureSample(emissive_texture, base_sampler, uv).rgb;
+    let skin_detail = textureSample(skin_detail_texture, base_sampler, uv * material.skin.y).xyz * 2.0 - 1.0;
     let lm_dx = dpdx(in.lightmap_uv);
     let lm_dy = dpdy(in.lightmap_uv);
     let ripple = pole_ripple(in);
@@ -321,8 +406,25 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let face_sign = select(1.0, -1.0, !front && material.maps.y > 0.5);
     let geometric_normal = normalize(in.normal) * face_sign;
     var n = geometric_normal;
+    let skin = material.skin.x > 0.5 && material.params.z < 0.5;
     if material.maps.x > 0.5 && inspection != 6u && inspection != 8u {
         n = normalize(frame * bump) * face_sign;
+    }
+    if skin && inspection != 6u && inspection != 8u {
+        // The micro-normal over the material's own, by whiteout blending in
+        // tangent space.
+        let base = select(vec3f(0.0, 0.0, 1.0), bump, material.maps.x > 0.5);
+        let tilted = vec3f(base.xy + skin_detail.xy * material.skin.z, base.z * mix(1.0, skin_detail.z, material.skin.z));
+        n = normalize(frame * normalize(tilted)) * face_sign;
+    }
+    if skin {
+        skin_smooth = geometric_normal;
+        let blur = material.skin_scatter.rgb;
+        skin_normals = mat3x3f(
+            normalize(mix(n, geometric_normal, blur.r)),
+            normalize(mix(n, geometric_normal, blur.g)),
+            normalize(mix(n, geometric_normal, blur.b)),
+        );
     }
     // glTF's metallicRoughnessTexture stores roughness in green.
     let material_roughness = material.params.y * metal_rough.g;
@@ -355,29 +457,56 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         let n_dot_v = clamp(abs(dot(n, v)), 1e-6, 1.0);
         var diffuse = vec3f(0.0);
         var specular = vec3f(0.0);
-        let metallic = material.params.x * metal_rough.b;
-        let f0 = mix(vec3f(0.04), albedo, metallic);
+        let metallic = select(material.params.x * metal_rough.b, 0.0, skin);
+        var f0 = mix(vec3f(0.04), albedo, metallic);
+        if skin {
+            f0 = vec3f(material.skin_transmission.w);
+        }
         for (var i = 0; i < 4; i++) {
             let light = globals.lights[i];
             if light.kind.x == 1.0 {
                 let ndl = clamp(dot(n, light.direction.xyz) * 0.5 + 0.5, 1e-6, 1.0);
-                diffuse += mix(light.ground.rgb, light.diffuse.rgb, ndl);
                 let l = normalize(light.direction.xyz);
-                specular += specular_brdf(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb;
+                if skin {
+                    diffuse += mix(light.ground.rgb, light.diffuse.rgb, skin_half_cosines(light.direction.xyz));
+                    specular += skin_specular(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb;
+                } else {
+                    diffuse += mix(light.ground.rgb, light.diffuse.rgb, ndl);
+                    specular += specular_brdf(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb;
+                }
             } else if light.kind.x == 2.0 {
                 let l = normalize(-light.direction.xyz);
                 let h = normalize(v + l);
                 let ndl = clamp(dot(n, l), 1e-6, 1.0);
                 let vdh = clamp(dot(v, h), 0.0, 1.0);
-                diffuse += light.diffuse.rgb * ndl * diffuse_brdf(ndl, n_dot_v, vdh, roughness);
-                specular += specular_brdf(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb;
+                var visible = 1.0;
+                if globals.shadow.x == f32(i + 1) {
+                    visible = shadow_visibility(in.world_position, geometric_normal);
+                }
+                if skin {
+                    // Scattered light reaches a little way into the shadow:
+                    // its penumbra turns red before it falls dark.
+                    let penumbra = visible * (1.0 - visible) * 4.0;
+                    let scattered = vec3f(visible) + penumbra * material.skin_wrap.rgb * vec3f(1.2, 0.5, 0.3);
+                    diffuse += light.diffuse.rgb * (skin_cosines(l) * diffuse_brdf(ndl, n_dot_v, vdh, roughness) * min(scattered, vec3f(1.0))
+                        + skin_transmission(v, l) / PI);
+                    specular += skin_specular(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb * visible;
+                } else {
+                    diffuse += light.diffuse.rgb * ndl * diffuse_brdf(ndl, n_dot_v, vdh, roughness) * visible;
+                    specular += specular_brdf(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb * visible;
+                }
             }
         }
         if draw.key_light.w > 0.0 {
             let ndl = clamp(dot(n, draw.key_light.xyz) * 0.5 + 0.5, 1e-6, 1.0);
             let light = vec3f(draw.key_light.w);
-            diffuse += light * ndl;
-            specular += specular_brdf(n, v, draw.key_light.xyz, ndl, n_dot_v, roughness, f0) * light;
+            if skin {
+                diffuse += light * skin_half_cosines(draw.key_light.xyz);
+                specular += skin_specular(n, v, draw.key_light.xyz, ndl, n_dot_v, roughness, f0) * light;
+            } else {
+                diffuse += light * ndl;
+                specular += specular_brdf(n, v, draw.key_light.xyz, ndl, n_dot_v, roughness, f0) * light;
+            }
         }
         // The cluster's point lights: physical (inverse square) falloff,
         // inside the range the cluster culls them to.
@@ -394,8 +523,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let vdh = clamp(dot(v, h), 0.0, 1.0);
             let attenuation = 1.0 / max(distance_squared, 1e-6);
             let light_color = globals.dynamic.lights[3u * i + 1u].rgb * attenuation;
-            diffuse += light_color * ndl * diffuse_brdf(ndl, n_dot_v, vdh, roughness);
-            specular += specular_brdf(n, v, l, ndl, n_dot_v, roughness, f0) * light_color;
+            if skin {
+                diffuse += light_color * (skin_cosines(l) * diffuse_brdf(ndl, n_dot_v, vdh, roughness)
+                    + skin_transmission(v, l) / PI);
+                specular += skin_specular(n, v, l, ndl, n_dot_v, roughness, f0) * light_color;
+            } else {
+                diffuse += light_color * ndl * diffuse_brdf(ndl, n_dot_v, vdh, roughness);
+                specular += specular_brdf(n, v, l, ndl, n_dot_v, roughness, f0) * light_color;
+            }
         }
         // MS_BRDF_ENERGY_CONSERVATION: the default BRDF lookup is always
         // bound, so direct specular and radiance gain back the energy a
