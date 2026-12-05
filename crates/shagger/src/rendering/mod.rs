@@ -25,6 +25,7 @@ pub mod player_outline_smoothing;
 pub mod reflection_probe;
 pub mod render_toggles;
 pub mod render_vars;
+pub mod skin_rotation_centers;
 pub mod sky_renderer;
 pub mod texture_compression;
 pub mod water;

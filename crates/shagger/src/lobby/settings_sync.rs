@@ -12,13 +12,13 @@
 
 use std::collections::BTreeMap;
 use std::path::Path;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 use std::path::PathBuf;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde_json::Value;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 use shagger_shared::settings::synced_settings::MAX_SETTINGS_BYTES;
 use shagger_shared::settings::synced_settings::{
     SyncedCvarValue, SyncedSettingsBlob, is_synced_cvar, is_synced_storage_key, parse_synced_settings,
@@ -26,14 +26,14 @@ use shagger_shared::settings::synced_settings::{
 };
 
 use crate::core::cvar::{CvarValue, Cvars};
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 use crate::lobby::lobby_client::LobbyClient;
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 use crate::lobby::types::{LobbyIn, Welcome};
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 const CHECK_INTERVAL: Duration = Duration::from_secs(5);
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 const UPLOAD_DELAY: Duration = Duration::from_secs(2);
 
 /// `SyncState`.
@@ -147,7 +147,7 @@ pub fn apply_settings(cvars: &mut Cvars, storage: &mut BTreeMap<String, String>,
     storage.extend(blob.storage.iter().map(|(k, v)| (k.clone(), v.clone())));
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 fn now_ms() -> f64 {
     SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -155,7 +155,7 @@ fn now_ms() -> f64 {
 }
 
 /// The files that stand in for the browser's storage entries.
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 #[derive(Debug, Clone)]
 struct Files {
     /// `shag_settings_sync`.
@@ -197,8 +197,8 @@ pub fn save_synced_storage_entry(dir: &Path, key: &str, value: Option<&str>) {
 }
 
 /// One login's sync (`startSettingsSync` to `stopSettingsSync`).
-#[cfg(not(target_arch = "wasm32"))]
 #[derive(Debug)]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 pub struct SettingsSync {
     account_id: String,
     files: Files,
@@ -215,7 +215,7 @@ pub struct SettingsSync {
     pub storage: BTreeMap<String, String>,
 }
 
-#[cfg(not(target_arch = "wasm32"))]
+#[cfg(all(feature = "network", not(target_arch = "wasm32")))]
 impl SettingsSync {
     /// `startSettingsSync`: `None` for a lobby without synced settings or a
     /// login without an account.

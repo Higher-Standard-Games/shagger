@@ -23,6 +23,12 @@
 //! without depth write and pulled forward by the renderer's z offset, then
 //! again after it into depth only, as `OutlineRenderer` does.
 //!
+//! Two opt-in additions are not SHAG's: skin shading for materials uploaded
+//! as [`ModelMaterialMode::Skin`] (scatter, transmission, two specular lobes
+//! and a tiled micro-normal) and a soft shadow map for one directional
+//! light ([`ModelRenderer::set_shadow`]). Without them every draw is as
+//! before.
+//!
 //! Not yet drawn as SHAG draws them: normal and metallic-roughness maps,
 //! specular light, the clustered dynamic lights.
 
@@ -67,6 +73,144 @@ pub enum ModelMaterialMode {
     /// A Babylon `StandardMaterial` (`standard.wgsl`), with the material's
     /// base colour image as its one texture.
     Standard(StandardMaterialParams),
+    /// Lit as human skin ([`SkinShading`]): opaque unless its glTF alpha
+    /// mode blends.
+    Skin(SkinShading),
+}
+
+/// An opt-in shadow map for one directional light ([`ModelRenderer::set_shadow`]):
+/// the frame's opaque lit draws, seen from the light through an orthographic
+/// box round `center`, darken that light on every lit material inside it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ModelShadow {
+    /// The light, by its index in [`ModelRenderer::set_lights`]; it must
+    /// be directional.
+    pub light: usize,
+    /// The middle of the shadowed region.
+    pub center: Vec3,
+    /// Half the shadowed region's width, and how far casters may stand
+    /// toward the light.
+    pub radius: f32,
+    /// Texels along each side of the map.
+    pub resolution: u32,
+    /// How far the filter reaches, in texels: soft edges grow with it.
+    pub softness: f32,
+}
+
+impl Default for ModelShadow {
+    fn default() -> Self {
+        Self {
+            light: 0,
+            center: Vec3::ZERO,
+            radius: 2.0,
+            resolution: 2048,
+            softness: 1.5,
+        }
+    }
+}
+
+/// The light's view and projection for `shadow` travelling along
+/// `direction`, its centre snapped to whole texels so the map holds still
+/// as the region moves.
+fn shadow_view_projection(shadow: &ModelShadow, direction: Vec3) -> Mat4 {
+    let d = direction.normalize_or_zero();
+    let d = if d == Vec3::ZERO { Vec3::NEG_Y } else { d };
+    let up = if d.y.abs() > 0.99 { Vec3::Z } else { Vec3::Y };
+    let radius = shadow.radius.max(1e-3);
+    let view = glam::camera::lh::view::look_to_mat4(Vec3::ZERO, d, up);
+    let texel = 2.0 * radius / shadow.resolution.max(1) as f32;
+    let mut center = view.transform_point3(shadow.center);
+    center.x = (center.x / texel).round() * texel;
+    center.y = (center.y / texel).round() * texel;
+    let projection = glam::camera::lh::proj::directx::orthographic(
+        center.x - radius,
+        center.x + radius,
+        center.y - radius,
+        center.y + radius,
+        center.z - 2.0 * radius,
+        center.z + 2.0 * radius,
+    );
+    projection * view
+}
+
+/// Opt-in skin shading for a lit material: light that scatters under the
+/// surface, light through thin edges, two specular lobes and a tiled
+/// micro-normal (the renderer's [`ModelRenderer::set_skin_detail`]).
+///
+/// Diffuse light is taken per colour channel with its own normal, the
+/// mapped normal blended toward the smooth vertex normal by `scatter` (red
+/// light travels furthest under skin, so it sees the softest surface), and
+/// wrapped past the terminator by `wrap`. This is the blurred-normals
+/// approximation of subsurface scattering (Penner and Borshukov,
+/// "Pre-Integrated Skin Shading", GPU Pro 2), with no screen-space pass.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SkinShading {
+    /// Per channel, 0 to 1: how far the diffuse normal leaves the mapped
+    /// surface for the smooth one.
+    pub scatter: Vec3,
+    /// Per channel: how far diffuse light wraps past the terminator
+    /// (0 Lambert).
+    pub wrap: Vec3,
+    /// Light seen through the edges of thin parts (ears, fingers, nostrils)
+    /// when lit from behind: its colour times strength; zero is none.
+    pub transmission: Vec3,
+    /// Specular reflectance at normal incidence (skin: 0.028).
+    pub reflectance: f32,
+    /// Each specular lobe's roughness as a multiple of the material's.
+    pub lobe_roughness: [f32; 2],
+    /// The second lobe's share of the specular.
+    pub lobe_mix: f32,
+    /// How often the micro-normal repeats across one unit of UV.
+    pub detail_tiling: f32,
+    /// How strongly the micro-normal tilts the surface; zero is off.
+    pub detail_strength: f32,
+}
+
+impl Default for SkinShading {
+    fn default() -> Self {
+        Self {
+            scatter: Vec3::new(0.85, 0.4, 0.25),
+            wrap: Vec3::new(0.32, 0.12, 0.08),
+            transmission: Vec3::new(0.5, 0.12, 0.06),
+            reflectance: 0.028,
+            lobe_roughness: [0.75, 1.3],
+            lobe_mix: 0.15,
+            detail_tiling: 48.0,
+            detail_strength: 0.5,
+        }
+    }
+}
+
+impl SkinShading {
+    fn uniform(&self) -> [[f32; 4]; 4] {
+        [
+            [1.0, self.detail_tiling, self.detail_strength, self.lobe_mix],
+            [self.scatter.x, self.scatter.y, self.scatter.z, self.lobe_roughness[0]],
+            [self.wrap.x, self.wrap.y, self.wrap.z, self.lobe_roughness[1]],
+            [
+                self.transmission.x,
+                self.transmission.y,
+                self.transmission.z,
+                self.reflectance,
+            ],
+        ]
+    }
+}
+
+/// Diagnostic output for PBR model materials.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ModelMaterialInspection {
+    #[default]
+    Shaded,
+    BaseColor,
+    GeometricNormal,
+    MappedNormal,
+    Roughness,
+    Irradiance,
+    NeutralNormal,
+    Direct,
+    DirectNeutralNormal,
 }
 
 /// A light as Babylon hands it to the shader.
@@ -117,8 +261,8 @@ pub struct ModelDraw {
     /// Replaces the material's alpha (a fade); the material must already
     /// blend (a lit model uploaded as glass).
     pub alpha: Option<f32>,
-    /// A standard material's texture matrix (its texture's offsets, scales
-    /// and rotation, as `getTextureMatrix` makes them).
+    /// The material UV transform (its offsets, scales and rotation, as
+    /// `getTextureMatrix` makes them).
     pub texture_matrix: Option<TextureMatrix>,
     /// A standard material's texture `level`.
     pub texture_level: Option<f32>,
@@ -265,6 +409,15 @@ struct Globals {
     lights: [LightUniform; MAX_LIGHTS],
     fog: FogUniforms,
     dynamic: DynamicLightBlock,
+    probe_position: [f32; 4],
+    probe_min: [f32; 4],
+    probe_max: [f32; 4],
+    /// The shadowed light's view and projection.
+    shadow_view_proj: [[f32; 4]; 4],
+    /// x: the shadowed light's index plus one (0 none), y: one texel in
+    /// map coordinates, z: the receiver's normal offset in world units,
+    /// w: the filter's reach in texels.
+    shadow: [f32; 4],
 }
 
 #[repr(C)]
@@ -272,11 +425,15 @@ struct Globals {
 struct MaterialUniform {
     base_color: [f32; 4],
     params: [f32; 4],
-    /// x: 1 with a normal map, y: 1 with two-sided lighting, z: lightmap range (0 off).
+    /// x: 1 with a normal map, y: 1 with two-sided lighting, z: lightmap
+    /// range (0 off), w: the occlusion strength in the metallic-roughness
+    /// map's red channel (0 none).
     maps: [f32; 4],
     /// rgb: `emissiveColor` (glTF's factor times its strength), w: 1 with
     /// an emissive texture.
     emissive: [f32; 4],
+    /// [`SkinShading::uniform`]; all zero for any other material.
+    skin: [[f32; 4]; 4],
 }
 
 /// Dynamic uniform offsets must be 256-byte aligned.
@@ -295,6 +452,8 @@ struct PipelineKey {
     mirrored: bool,
     skinned: bool,
     extended_skin: bool,
+    /// Skinned about per-vertex centres of rotation (colour pass only).
+    rotation_centers: bool,
     pass: PassKind,
 }
 
@@ -307,6 +466,7 @@ fn pipeline_keys(
     skinned: bool,
     extended_skin: bool,
     outlined: bool,
+    rotation_centers: bool,
 ) -> impl Iterator<Item = PipelineKey> + use<> {
     let key = PipelineKey {
         blend: material.blend,
@@ -317,6 +477,7 @@ fn pipeline_keys(
         mirrored,
         skinned,
         extended_skin,
+        rotation_centers: rotation_centers && skinned && extended_skin && !material.standard,
         pass: PassKind::Color,
     };
     // At most three passes a draw: a fixed array, no allocation per draw.
@@ -326,11 +487,13 @@ fn pipeline_keys(
                 [
                     PipelineKey {
                         pass: PassKind::Outline,
+                        rotation_centers: false,
                         ..key
                     },
                     key,
                     PipelineKey {
                         pass: PassKind::OutlineDepth,
+                        rotation_centers: false,
                         ..key
                     },
                 ],
@@ -392,6 +555,9 @@ struct GpuPrimitive {
     outline_vertex: Option<wgpu::Buffer>,
     skin: Option<wgpu::Buffer>,
     secondary_skin: Option<wgpu::Buffer>,
+    /// Centre-of-rotation skinning's per-vertex centres
+    /// ([`ModelRenderer::set_rotation_centers`]).
+    rotation_centers: Option<wgpu::Buffer>,
     index: wgpu::Buffer,
     count: u32,
     material: usize,
@@ -496,8 +662,23 @@ pub struct ModelRenderer {
     globals_layout: wgpu::BindGroupLayout,
     globals_bind_group: wgpu::BindGroup,
     probe_sampler: wgpu::Sampler,
+    /// The bound specular probe (the black one without).
+    probe_view: wgpu::TextureView,
     black_probe: wgpu::TextureView,
+    /// The opt-in shadow map ([`Self::set_shadow`]), its depth texture (a
+    /// 1x1 stand-in when off) and comparison sampler.
+    shadow: Option<ModelShadow>,
+    shadow_map: wgpu::TextureView,
+    shadow_sampler: wgpu::Sampler,
+    shadow_layout: wgpu::PipelineLayout,
+    shadow_globals: wgpu::Buffer,
+    shadow_bind_group: wgpu::BindGroup,
+    /// Depth-only pipelines by (skinned, extended skin, rotation centres).
+    shadow_pipelines: HashMap<(bool, bool, bool), wgpu::RenderPipeline>,
     probe_intensity: f32,
+    probe_box: Option<[Vec3; 3]>,
+    material_filtering: bool,
+    material_inspection: ModelMaterialInspection,
     probe_max_lod: f32,
     /// The last `prepare`'s globals, and a second set for another view of
     /// the same frame (the water's actor reflection).
@@ -514,6 +695,8 @@ pub struct ModelRenderer {
     white: wgpu::TextureView,
     /// A normal map that leaves the normal as it is.
     flat_normal: wgpu::TextureView,
+    /// The tiled micro-normal skin materials uploaded from now on use.
+    skin_detail: Option<wgpu::TextureView>,
     models: Vec<GpuModel>,
     /// Decoded and uploaded images by their encoded bytes: the same weapon or
     /// player model uploads more than once (several bots, a pickup and the
@@ -542,6 +725,8 @@ pub struct ModelRenderer {
     vertex_scratch: Vec<ModelVertex>,
     /// Diffuse BRDF: false Lambert, true Burley.
     burley: bool,
+    /// Whether materials uploaded from now on draw a packed occlusion map.
+    packed_occlusion: bool,
 }
 
 fn create_buffer(gpu: &Gpu, label: &str, size: u64, usage: wgpu::BufferUsages) -> wgpu::Buffer {
@@ -592,13 +777,27 @@ fn uniform_entry(binding: u32, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
     }
 }
 
+/// What a globals bind group samples besides its uniform: the specular
+/// probe and its sampler, the shadow map and its comparison sampler.
+struct GlobalsViews<'a> {
+    probe: &'a wgpu::TextureView,
+    sampler: &'a wgpu::Sampler,
+    shadow: &'a wgpu::TextureView,
+    shadow_sampler: &'a wgpu::Sampler,
+}
+
 fn model_globals_bind_group(
     gpu: &Gpu,
     layout: &wgpu::BindGroupLayout,
     buffer: &wgpu::Buffer,
-    probe: &wgpu::TextureView,
-    sampler: &wgpu::Sampler,
+    views: &GlobalsViews<'_>,
 ) -> wgpu::BindGroup {
+    let GlobalsViews {
+        probe,
+        sampler,
+        shadow,
+        shadow_sampler,
+    } = *views;
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("model globals"),
         layout,
@@ -615,13 +814,50 @@ fn model_globals_bind_group(
                 binding: 2,
                 resource: wgpu::BindingResource::Sampler(sampler),
             },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(shadow),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::Sampler(shadow_sampler),
+            },
         ],
     })
 }
 
+/// A depth texture for the shadow map (or the 1x1 stand-in).
+fn shadow_texture(gpu: &Gpu, label: &str, size: u32) -> wgpu::TextureView {
+    gpu.device
+        .create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width: size,
+                height: size,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: SHADOW_FORMAT,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::RENDER_ATTACHMENT,
+            view_formats: &[],
+        })
+        .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// The shadow map's depth format.
+const SHADOW_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Depth32Float;
+
 impl ModelRenderer {
     #[must_use]
     pub fn new(gpu: &Gpu, color_format: wgpu::TextureFormat) -> Self {
+        Self::with_material_filtering(gpu, color_format, 1)
+    }
+
+    /// Opt in to anisotropy and normal-variance filtering for PBR materials.
+    pub fn with_material_filtering(gpu: &Gpu, color_format: wgpu::TextureFormat, anisotropy: u16) -> Self {
+        let anisotropy = super::world_renderer::sampler_anisotropy(f64::from(anisotropy));
         let device = &gpu.device;
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("model globals"),
@@ -629,6 +865,23 @@ impl ModelRenderer {
                 uniform_entry(0, false),
                 texture_entry(1, wgpu::TextureViewDimension::Cube),
                 sampler_entry(2),
+                // The shadow map and its comparison sampler.
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 4,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Comparison),
+                    count: None,
+                },
             ],
         });
         let draw_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -660,11 +913,19 @@ impl ModelRenderer {
                 // A PBR material's emissive map; white without.
                 texture_entry(5, wgpu::TextureViewDimension::D2),
                 texture_entry(6, wgpu::TextureViewDimension::D2),
+                // A skin material's tiled micro-normal; flat without.
+                texture_entry(7, wgpu::TextureViewDimension::D2),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("model"),
             bind_group_layouts: &[Some(&globals_layout), Some(&draw_layout), Some(&material_layout)],
+            immediate_size: 0,
+        });
+        // The shadow pass runs the same vertex stages with no material.
+        let shadow_layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("model shadow"),
+            bind_group_layouts: &[Some(&globals_layout), Some(&draw_layout)],
             immediate_size: 0,
         });
         let shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
@@ -689,16 +950,45 @@ impl ModelRenderer {
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
             ..Default::default()
         });
-        let globals_bind_group =
-            model_globals_bind_group(gpu, &globals_layout, &globals_buffer, &black_probe, &probe_sampler);
+        let shadow_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("model shadow"),
+            mag_filter: wgpu::FilterMode::Linear,
+            min_filter: wgpu::FilterMode::Linear,
+            compare: Some(wgpu::CompareFunction::LessEqual),
+            ..Default::default()
+        });
+        let shadow_map = shadow_texture(gpu, "model shadow off", 1);
+        // The shadow pass's own globals, which cannot sample the map it draws.
+        let shadow_stand_in = shadow_texture(gpu, "model shadow stand-in", 1);
+        let globals_views = GlobalsViews {
+            probe: &black_probe,
+            sampler: &probe_sampler,
+            shadow: &shadow_map,
+            shadow_sampler: &shadow_sampler,
+        };
+        let globals_bind_group = model_globals_bind_group(gpu, &globals_layout, &globals_buffer, &globals_views);
         let view_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("model view globals"),
             size: std::mem::size_of::<Globals>() as u64,
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let view_bind_group =
-            model_globals_bind_group(gpu, &globals_layout, &view_buffer, &black_probe, &probe_sampler);
+        let view_bind_group = model_globals_bind_group(gpu, &globals_layout, &view_buffer, &globals_views);
+        let shadow_globals = device.create_buffer(&wgpu::BufferDescriptor {
+            label: Some("model shadow globals"),
+            size: std::mem::size_of::<Globals>() as u64,
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+            mapped_at_creation: false,
+        });
+        let shadow_bind_group = model_globals_bind_group(
+            gpu,
+            &globals_layout,
+            &shadow_globals,
+            &GlobalsViews {
+                shadow: &shadow_stand_in,
+                ..globals_views
+            },
+        );
         let draw_capacity = 64;
         let draw_buffer = create_buffer(
             gpu,
@@ -722,6 +1012,7 @@ impl ModelRenderer {
             mag_filter: wgpu::FilterMode::Linear,
             min_filter: wgpu::FilterMode::Linear,
             mipmap_filter: wgpu::MipmapFilterMode::Linear,
+            anisotropy_clamp: anisotropy,
             ..Default::default()
         });
         let white = upload_texture(gpu, "model white", &Rgba8Image::white())
@@ -741,8 +1032,19 @@ impl ModelRenderer {
             globals_layout,
             globals_bind_group,
             probe_sampler,
+            probe_view: black_probe.clone(),
             black_probe,
+            shadow: None,
+            shadow_map,
+            shadow_sampler,
+            shadow_layout,
+            shadow_globals,
+            shadow_bind_group,
+            shadow_pipelines: HashMap::new(),
             probe_intensity: 0.0,
+            probe_box: None,
+            material_filtering: anisotropy > 1,
+            material_inspection: ModelMaterialInspection::Shaded,
             probe_max_lod: 0.0,
             globals: Globals::zeroed(),
             view_buffer,
@@ -756,6 +1058,7 @@ impl ModelRenderer {
             sampler,
             white,
             flat_normal,
+            skin_detail: None,
             models: Vec::new(),
             images: HashMap::new(),
             lights: Vec::new(),
@@ -770,6 +1073,7 @@ impl ModelRenderer {
             upload_scratch: Vec::new(),
             vertex_scratch: Vec::new(),
             burley: false,
+            packed_occlusion: false,
         }
     }
 
@@ -789,8 +1093,59 @@ impl ModelRenderer {
     }
 
     /// Chooses the directional lights' diffuse BRDF: Burley's, or Lambert's.
+    /// Skins one eight-influence primitive about per-vertex centres of
+    /// rotation (see [`super::skin_rotation_centers`]) instead of linear
+    /// blending, from the next frame. `centers` are in the primitive's bind
+    /// space, one per vertex.
+    pub fn set_rotation_centers(
+        &mut self,
+        gpu: &Gpu,
+        model: ModelHandle,
+        primitive: usize,
+        centers: &[[f32; 3]],
+    ) -> Result<(), &'static str> {
+        let p = self
+            .models
+            .get_mut(model.0)
+            .and_then(|m| m.primitives.get_mut(primitive))
+            .ok_or("no such model primitive")?;
+        if p.secondary_skin.is_none() {
+            return Err("rotation centres need an eight-influence skin");
+        }
+        if centers.len() as u64 * 12 != p.vertex.size() / std::mem::size_of::<ModelVertex>() as u64 * 12
+            || centers.iter().flatten().any(|c| !c.is_finite())
+        {
+            return Err("one finite rotation centre per vertex");
+        }
+        p.rotation_centers = Some(gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("model rotation centres"),
+            contents: bytemuck::cast_slice(centers),
+            usage: wgpu::BufferUsages::VERTEX,
+        }));
+        Ok(())
+    }
+
+    /// Opt in (for models uploaded after this call) to glTF's
+    /// `occlusionTexture` where it is packed in the metallic-roughness
+    /// map's red channel: it darkens hemispheric light and reflections.
+    pub fn set_packed_occlusion(&mut self, on: bool) {
+        self.packed_occlusion = on;
+    }
+
+    /// The tiled tangent-space micro-normal (pores and fine lines) that
+    /// skin materials ([`ModelMaterialMode::Skin`]) uploaded after this
+    /// call sample; a flat one before it.
+    pub fn set_skin_detail(&mut self, gpu: &Gpu, image: &Rgba8Image) {
+        self.skin_detail =
+            Some(upload_texture(gpu, "skin detail", image).create_view(&wgpu::TextureViewDescriptor::default()));
+    }
+
     pub fn set_burley_diffuse(&mut self, burley: bool) {
         self.burley = burley;
+    }
+
+    pub fn set_material_inspection(&mut self, mode: ModelMaterialInspection) {
+        self.material_inspection = mode;
     }
 
     /// Sets an optional prefiltered specular environment for this renderer.
@@ -799,18 +1154,202 @@ impl ModelRenderer {
     /// legacy reflection fills take precedence. Diffuse and BSP are unchanged.
     pub fn set_specular_probe(&mut self, gpu: &Gpu, probe: Option<&SpecularProbe>) -> Result<(), &'static str> {
         let uploaded = probe.map(|p| p.upload(gpu)).transpose()?;
-        let view = uploaded.as_ref().unwrap_or(&self.black_probe);
-        self.globals_bind_group = model_globals_bind_group(
-            gpu,
-            &self.globals_layout,
-            &self.globals_buffer,
-            view,
-            &self.probe_sampler,
-        );
-        self.view_bind_group =
-            model_globals_bind_group(gpu, &self.globals_layout, &self.view_buffer, view, &self.probe_sampler);
+        self.probe_view = uploaded.unwrap_or_else(|| self.black_probe.clone());
+        self.rebind_globals(gpu);
         self.probe_intensity = probe.map_or(0.0, |p| p.intensity);
         self.probe_max_lod = probe.map_or(0.0, |p| (p.levels.len() - 1) as f32);
+        self.probe_box = None;
+        Ok(())
+    }
+
+    /// Remakes the main and second view's globals bind groups after their
+    /// probe or shadow map changed.
+    fn rebind_globals(&mut self, gpu: &Gpu) {
+        let views = GlobalsViews {
+            probe: &self.probe_view,
+            sampler: &self.probe_sampler,
+            shadow: &self.shadow_map,
+            shadow_sampler: &self.shadow_sampler,
+        };
+        self.globals_bind_group = model_globals_bind_group(gpu, &self.globals_layout, &self.globals_buffer, &views);
+        self.view_bind_group = model_globals_bind_group(gpu, &self.globals_layout, &self.view_buffer, &views);
+    }
+
+    /// Turns the shadow map on (or off with `None`) from the next
+    /// [`Self::prepare`]: it draws the frame's opaque lit draws from the
+    /// light before the frame and darkens that light's share on every lit
+    /// material. Without it, nothing changes.
+    pub fn set_shadow(&mut self, gpu: &Gpu, shadow: Option<ModelShadow>) {
+        let size = |s: Option<&ModelShadow>| {
+            s.map_or(1, |s| {
+                s.resolution.clamp(16, gpu.device.limits().max_texture_dimension_2d)
+            })
+        };
+        if size(shadow.as_ref()) != size(self.shadow.as_ref()) || shadow.is_some() != self.shadow.is_some() {
+            self.shadow_map = shadow_texture(gpu, "model shadow", size(shadow.as_ref()));
+            self.rebind_globals(gpu);
+        }
+        self.shadow = shadow.map(|s| ModelShadow {
+            resolution: size(Some(&s)),
+            ..s
+        });
+    }
+
+    fn shadow_pipeline(&mut self, gpu: &Gpu, skinned: bool, extended: bool, centers: bool) {
+        if self.shadow_pipelines.contains_key(&(skinned, extended, centers)) {
+            return;
+        }
+        let mesh_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<ModelVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![0 => Float32x3, 1 => Float32x3, 2 => Float32x2, 5 => Float32x2],
+        };
+        let skin_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkinVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![3 => Uint32x4, 4 => Float32x4],
+        };
+        let secondary_layout = wgpu::VertexBufferLayout {
+            array_stride: std::mem::size_of::<SkinVertex>() as u64,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![6 => Uint32x4, 7 => Float32x4],
+        };
+        let centers_layout = wgpu::VertexBufferLayout {
+            array_stride: 12,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![8 => Float32x3],
+        };
+        let buffers = [
+            Some(mesh_layout),
+            Some(skin_layout),
+            Some(secondary_layout),
+            Some(centers_layout),
+        ];
+        let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+            label: Some("model shadow"),
+            layout: Some(&self.shadow_layout),
+            vertex: wgpu::VertexState {
+                module: &self.shader,
+                entry_point: Some(match (skinned, extended) {
+                    (true, true) if centers => "vs_skinned_centers",
+                    (true, true) => "vs_skinned_extended",
+                    (true, false) => "vs_skinned",
+                    (false, _) => "vs_main",
+                }),
+                compilation_options: wgpu::PipelineCompilationOptions::default(),
+                buffers: &buffers[..if centers {
+                    4
+                } else if extended {
+                    3
+                } else if skinned {
+                    2
+                } else {
+                    1
+                }],
+            },
+            // Both faces cast: thin and double-sided pieces (an ear, a
+            // shirt) block light whichever way they face.
+            primitive: wgpu::PrimitiveState {
+                topology: wgpu::PrimitiveTopology::TriangleList,
+                cull_mode: None,
+                ..Default::default()
+            },
+            depth_stencil: Some(wgpu::DepthStencilState {
+                format: SHADOW_FORMAT,
+                depth_write_enabled: Some(true),
+                depth_compare: Some(wgpu::CompareFunction::LessEqual),
+                stencil: wgpu::StencilState::default(),
+                bias: wgpu::DepthBiasState {
+                    constant: 2,
+                    slope_scale: 1.5,
+                    clamp: 0.0,
+                },
+            }),
+            multisample: wgpu::MultisampleState::default(),
+            fragment: None,
+            multiview_mask: None,
+            cache: None,
+        });
+        self.shadow_pipelines.insert((skinned, extended, centers), pipeline);
+    }
+
+    /// Draws this frame's opaque lit draws into the shadow map and submits
+    /// it, after `prepare` has written their uniforms.
+    fn render_shadow(&mut self, gpu: &Gpu, shadow: &ModelShadow) {
+        let casters: Vec<usize> = self
+            .frame
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, key))| key.blend == BlendKind::Opaque && key.pass == PassKind::Color && !key.standard)
+            .map(|(i, _)| i)
+            .collect();
+        for &i in &casters {
+            let key = self.frame[i].1;
+            self.shadow_pipeline(gpu, key.skinned, key.extended_skin, key.rotation_centers);
+        }
+        let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
+            label: Some("model shadow"),
+        });
+        {
+            let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+                label: Some("model shadow"),
+                color_attachments: &[],
+                depth_stencil_attachment: Some(wgpu::RenderPassDepthStencilAttachment {
+                    view: &self.shadow_map,
+                    depth_ops: Some(wgpu::Operations {
+                        load: wgpu::LoadOp::Clear(1.0),
+                        store: wgpu::StoreOp::Store,
+                    }),
+                    stencil_ops: None,
+                }),
+                timestamp_writes: None,
+                occlusion_query_set: None,
+                multiview_mask: None,
+            });
+            pass.set_bind_group(0, &self.shadow_bind_group, &[]);
+            let _ = shadow;
+            for i in casters {
+                let (draw, key) = &self.frame[i];
+                let primitive = &self.models[draw.model.0].primitives[draw.primitive];
+                pass.set_pipeline(&self.shadow_pipelines[&(key.skinned, key.extended_skin, key.rotation_centers)]);
+                pass.set_bind_group(1, &self.draw_bind_group, &[(i as u64 * DRAW_STRIDE) as u32]);
+                let morph = self.frame_morphs.get(i).and_then(Option::as_ref);
+                pass.set_vertex_buffer(0, morph.map_or(&primitive.vertex, |m| &m.vertex).slice(..));
+                if let Some(skin) = &primitive.skin {
+                    pass.set_vertex_buffer(1, skin.slice(..));
+                }
+                if let Some(skin) = &primitive.secondary_skin {
+                    pass.set_vertex_buffer(2, skin.slice(..));
+                }
+                if let (true, Some(centers)) = (key.rotation_centers, &primitive.rotation_centers) {
+                    pass.set_vertex_buffer(3, centers.slice(..));
+                }
+                pass.set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32);
+                pass.draw_indexed(0..primitive.count, 0, 0..1);
+            }
+        }
+        gpu.queue.submit([encoder.finish()]);
+    }
+
+    /// Bind one box-projected cubemap. Points outside the box use its original direction.
+    pub fn set_box_specular_probe(
+        &mut self,
+        gpu: &Gpu,
+        probe: &SpecularProbe,
+        position: Vec3,
+        min: Vec3,
+        max: Vec3,
+    ) -> Result<(), &'static str> {
+        if !position.is_finite()
+            || !min.is_finite()
+            || !max.is_finite()
+            || !position.cmpgt(min).all()
+            || !position.cmplt(max).all()
+        {
+            return Err("invalid specular probe box");
+        }
+        self.set_specular_probe(gpu, Some(probe))?;
+        self.probe_box = Some([position, min, max]);
         Ok(())
     }
 
@@ -955,6 +1494,8 @@ impl ModelRenderer {
             roughness: 1.0,
             metallic_roughness_image: None,
             normal_image: None,
+            occlusion_image: None,
+            occlusion_strength: 1.0,
             emissive: [0.0; 3],
             emissive_image: None,
             alpha_mode: AlphaMode::Opaque,
@@ -1015,7 +1556,14 @@ impl ModelRenderer {
                 materials.push(GpuMaterial {
                     bind_group: self.material_bind_group(
                         gpu,
-                        [view, &self.flat_normal, &self.white, &self.white, &self.white],
+                        [
+                            view,
+                            &self.flat_normal,
+                            &self.white,
+                            &self.white,
+                            &self.white,
+                            &self.flat_normal,
+                        ],
                         &buffer,
                     ),
                     blend: match (params.blends(), params.alpha_mode) {
@@ -1057,7 +1605,21 @@ impl ModelRenderer {
                 ),
                 ModelMaterialMode::AddedLight => (BlendKind::Add, true, 1.0, 1.0),
                 ModelMaterialMode::Glass(alpha) => (BlendKind::Alpha, true, alpha, 0.0),
+                ModelMaterialMode::Skin(_) => (
+                    if m.alpha_mode == AlphaMode::Blend {
+                        BlendKind::Alpha
+                    } else {
+                        BlendKind::Opaque
+                    },
+                    m.double_sided,
+                    1.0,
+                    0.0,
+                ),
                 ModelMaterialMode::Standard(_) => unreachable!("handled above"),
+            };
+            let skin = match mode {
+                ModelMaterialMode::Skin(shading) => Some(shading),
+                _ => None,
             };
             let uniform = MaterialUniform {
                 base_color: m.base_color,
@@ -1070,7 +1632,16 @@ impl ModelRenderer {
                     lightmap
                         .filter(|_| blend == BlendKind::Opaque && unlit == 0.0)
                         .map_or(0.0, |(_, _, range)| range),
-                    0.0,
+                    // Packed occlusion: the same image as metallic-roughness.
+                    if self.packed_occlusion
+                        && m.occlusion_image.is_some()
+                        && m.occlusion_image == m.metallic_roughness_image
+                        && views.contains_key(&m.occlusion_image.unwrap_or(usize::MAX))
+                    {
+                        m.occlusion_strength.clamp(0.0, 1.0)
+                    } else {
+                        0.0
+                    },
                 ],
                 emissive: [
                     m.emissive[0],
@@ -1078,6 +1649,7 @@ impl ModelRenderer {
                     m.emissive[2],
                     f32::from(u8::from(emissive_view.is_some())),
                 ],
+                skin: skin.map_or([[0.0; 4]; 4], |shading| shading.uniform()),
             };
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("model material"),
@@ -1093,6 +1665,7 @@ impl ModelRenderer {
                         mr_view,
                         emissive_view.unwrap_or(&self.white),
                         lightmap.map_or(&self.white, |(_, view, _)| view),
+                        skin.and(self.skin_detail.as_ref()).unwrap_or(&self.flat_normal),
                     ],
                     &buffer,
                 ),
@@ -1191,6 +1764,7 @@ impl ModelRenderer {
                             usage: wgpu::BufferUsages::VERTEX,
                         })
                     }),
+                    rotation_centers: None,
                     index: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("model indices"),
                         contents: bytemuck::cast_slice(&p.indices),
@@ -1249,8 +1823,8 @@ impl ModelRenderer {
 
     /// The base colour, normal, metallic-roughness and emissive textures
     /// and the material's uniform.
-    fn material_bind_group(&self, gpu: &Gpu, views: [&wgpu::TextureView; 5], buffer: &wgpu::Buffer) -> wgpu::BindGroup {
-        let [view, normal, metallic_roughness, emissive, lightmap] = views;
+    fn material_bind_group(&self, gpu: &Gpu, views: [&wgpu::TextureView; 6], buffer: &wgpu::Buffer) -> wgpu::BindGroup {
+        let [view, normal, metallic_roughness, emissive, lightmap, skin_detail] = views;
         gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("model material"),
             layout: &self.material_layout,
@@ -1282,6 +1856,10 @@ impl ModelRenderer {
                 wgpu::BindGroupEntry {
                     binding: 6,
                     resource: wgpu::BindingResource::TextureView(lightmap),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 7,
+                    resource: wgpu::BindingResource::TextureView(skin_detail),
                 },
             ],
         })
@@ -1327,6 +1905,7 @@ impl ModelRenderer {
             BlendKind::Add | BlendKind::OneOne => 1.0,
         };
         let vertex_entry = match (outline, key.skinned, key.extended_skin) {
+            (false, true, true) if key.rotation_centers => "vs_skinned_centers",
             (false, true, true) => "vs_skinned_extended",
             (true, true, true) => "vs_outline_skinned_extended",
             (false, false, _) => "vs_main",
@@ -1349,7 +1928,17 @@ impl ModelRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![6 => Uint32x4, 7 => Float32x4],
         };
-        let buffers = [Some(mesh_layout), Some(skin_layout), Some(secondary_layout)];
+        let centers_layout = wgpu::VertexBufferLayout {
+            array_stride: 12,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![8 => Float32x3],
+        };
+        let buffers = [
+            Some(mesh_layout),
+            Some(skin_layout),
+            Some(secondary_layout),
+            Some(centers_layout),
+        ];
         let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("model"),
             layout: Some(&self.layout),
@@ -1361,7 +1950,9 @@ impl ModelRenderer {
                 },
                 entry_point: Some(vertex_entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &buffers[..if key.extended_skin {
+                buffers: &buffers[..if key.rotation_centers {
+                    4
+                } else if key.extended_skin {
                     3
                 } else if key.skinned {
                     2
@@ -1462,6 +2053,7 @@ impl ModelRenderer {
                             skinned,
                             primitive.secondary_skin.is_some(),
                             outlined,
+                            primitive.rotation_centers.is_some(),
                         ));
                     }
                 }
@@ -1559,19 +2151,57 @@ impl ModelRenderer {
         }
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
-            eye: [eye.x, eye.y, eye.z, 0.0],
+            eye: [eye.x, eye.y, eye.z, if self.material_filtering { 1.0 } else { 0.0 }],
             image: [
                 self.probe_intensity,
                 self.probe_max_lod,
                 if self.burley { 1.0 } else { 0.0 },
-                0.0,
+                self.material_inspection as u8 as f32,
             ],
             lights,
             fog: self.fog,
             dynamic: self.dynamic,
+            probe_position: self
+                .probe_box
+                .map_or([0.0; 4], |[position, _, _]| position.extend(1.0).into()),
+            probe_min: self.probe_box.map_or([0.0; 4], |[_, min, _]| min.extend(0.0).into()),
+            probe_max: self.probe_box.map_or([0.0; 4], |[_, _, max]| max.extend(0.0).into()),
+            shadow_view_proj: [[0.0; 4]; 4],
+            shadow: [0.0; 4],
+        };
+        // The shadow, when its light is a directional one.
+        let shadow = self.shadow.and_then(|shadow| match self.lights.get(shadow.light) {
+            Some(ModelLight::Directional { direction, .. }) if shadow.light < MAX_LIGHTS => {
+                Some((shadow, shadow_view_projection(&shadow, *direction)))
+            }
+            _ => None,
+        });
+        let globals = match shadow {
+            Some((shadow, light_view_proj)) => {
+                let texel = 2.0 * shadow.radius / shadow.resolution as f32;
+                Globals {
+                    shadow_view_proj: light_view_proj.to_cols_array_2d(),
+                    shadow: [
+                        (shadow.light + 1) as f32,
+                        1.0 / shadow.resolution as f32,
+                        texel * 1.5,
+                        shadow.softness.max(0.0),
+                    ],
+                    ..globals
+                }
+            }
+            None => globals,
         };
         gpu.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
+        if let Some((_, light_view_proj)) = shadow {
+            let light = Globals {
+                view_proj: light_view_proj.to_cols_array_2d(),
+                ..globals
+            };
+            gpu.queue
+                .write_buffer(&self.shadow_globals, 0, bytemuck::bytes_of(&light));
+        }
         self.globals = globals;
 
         // Opaque first, then blended back to front.
@@ -1600,6 +2230,7 @@ impl ModelRenderer {
                 skinned,
                 primitive.secondary_skin.is_some(),
                 outlined,
+                primitive.rotation_centers.is_some(),
             );
             if material.blend == BlendKind::Opaque {
                 opaque.extend(keys.map(|key| (*draw, key, source_index)));
@@ -1727,6 +2358,9 @@ impl ModelRenderer {
             gpu.queue
                 .write_buffer(&self.joint_buffer, 0, bytemuck::cast_slice(joints));
         }
+        if let Some((shadow, _)) = shadow {
+            self.render_shadow(gpu, &shadow);
+        }
     }
 
     /// Records this frame's opaque draws.
@@ -1757,7 +2391,7 @@ impl ModelRenderer {
         }
         let globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
-            eye: [eye.x, eye.y, eye.z, 0.0],
+            eye: [eye.x, eye.y, eye.z, self.globals.eye[3]],
             ..self.globals
         };
         gpu.queue
@@ -1827,6 +2461,9 @@ impl ModelRenderer {
             if let Some(skin) = &primitive.secondary_skin {
                 pass.set_vertex_buffer(2, skin.slice(..));
             }
+            if let Some(centers) = &primitive.rotation_centers {
+                pass.set_vertex_buffer(3, centers.slice(..));
+            }
             pass.set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32);
             bound.buffers = Some(buffers);
         }
@@ -1868,6 +2505,41 @@ fn skin_vertices(p: &ModelPrimitive) -> Option<Vec<SkinVertex>> {
 mod tests {
     use super::*;
     use crate::rendering::camera::Camera;
+
+    #[test]
+    fn shadow_box_holds_its_region_and_faces_the_light() {
+        let shadow = ModelShadow {
+            center: Vec3::new(0.3, 1.2, -0.4),
+            radius: 1.0,
+            resolution: 1024,
+            ..ModelShadow::default()
+        };
+        let direction = Vec3::new(-0.7, -0.6, 0.4);
+        let m = shadow_view_projection(&shadow, direction);
+        let c = m.project_point3(shadow.center);
+        // Snapping moves the centre by under a texel.
+        assert!(c.x.abs() < 2.0 / 1024.0 && c.y.abs() < 2.0 / 1024.0, "{c}");
+        assert!((c.z - 0.5).abs() < 1e-4, "{c}");
+        // Nearer the light is nearer in depth; the region's corners fit.
+        let toward_light = m.project_point3(shadow.center - direction.normalize() * 0.5);
+        assert!(toward_light.z < c.z);
+        for corner in [Vec3::splat(-0.55), Vec3::splat(0.55), Vec3::new(0.55, -0.55, 0.0)] {
+            let p = m.project_point3(shadow.center + corner);
+            assert!(
+                p.x.abs() <= 1.0 && p.y.abs() <= 1.0 && (0.0..=1.0).contains(&p.z),
+                "{p}"
+            );
+        }
+    }
+
+    #[test]
+    fn skin_uniform_marks_skin_and_carries_its_settings() {
+        let skin = SkinShading::default().uniform();
+        assert_eq!(skin[0][0], 1.0);
+        assert_eq!(skin[3][3], 0.028);
+        assert_eq!(skin[1][3], 0.75);
+        assert_eq!(skin[2][3], 1.3);
+    }
 
     #[test]
     fn draws_out_of_view_are_culled_unless_told_not_to() {
