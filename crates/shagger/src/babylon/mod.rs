@@ -18,6 +18,7 @@
 //! processing (RUST.md 21.9).
 
 pub mod animations;
+pub mod cameras;
 pub mod materials;
 pub mod maths;
 pub mod meshes;

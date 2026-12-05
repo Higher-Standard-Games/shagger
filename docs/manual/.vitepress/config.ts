@@ -81,7 +81,8 @@ export default defineConfig({
               collapsed: false,
               items: [
                 { text: 'Collision and Physics', link: '/guides/collision-and-physics' },
-                { text: 'Networking and Lobby', link: '/guides/networking-and-lobby' }
+                { text: 'Networking and Lobby', link: '/guides/networking-and-lobby' },
+                { text: 'Game Modules', link: '/guides/game-modules' }
               ]
             }
           ]

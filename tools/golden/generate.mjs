@@ -219,6 +219,14 @@ execFileSync(
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
 
+// --- Game modules: Random, Color, ArcadeCar, SideWalk, GroundPath, GroundWalker,
+// TiledCollision (imports @babylonjs/core: SHAG needs its node_modules) ------------
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "game_modules.mjs", shag, resolve(root, "crates/shagger_shared/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);
+
 // --- Washoi movement (needs wash-fps at <shag>/src/games/fps) ---------------------
 execFileSync(
   process.execPath,

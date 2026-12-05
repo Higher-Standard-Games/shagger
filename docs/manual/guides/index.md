@@ -15,6 +15,7 @@ Each guide covers one subsystem's Rust API and where it differs from SHAG. The b
 | [Viewport and weapons](./viewport-and-weapons.md) | `camera`, `viewport`, `weapon` | [Camera system](https://shag.dev/guides/camera-system.html), [Viewport effects](https://shag.dev/guides/viewport-effects.html), [Weapon system](https://shag.dev/guides/weapon-system.html) |
 | [UI](./ui.md) | `ui` | none yet |
 | [Demos and highlight reels](./demos-and-reels.md) | `shagger_shared::demo` | none yet |
+| [Game modules](./game-modules.md) | `shagger_shared::{core, movement}`, `physics::tiled_collision`, `core::{cvar_table, cvar_config}`, `camera::{isometric_camera, side_view_camera}` | [Game Modules](https://shag.dev/guides/game-modules.html) |
 | [JavaScript parity](./js-parity.md) | `shagger_shared::{js, fdlibm, json, math_random}` | none: this is the port's own |
 | [Native runtime](./native-runtime.md) | `core::{crash_report, console_log, atomic_file, join}`, TLS | none: this is the port's own |
 | [Host](./host.md) | `host`: window or canvas, device and frame loop | none: SHAG's page hosts the browser game |

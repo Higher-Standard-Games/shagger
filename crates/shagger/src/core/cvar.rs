@@ -491,6 +491,12 @@ impl Cvars {
         self.find(name)
     }
 
+    /// `Cvar.getCvar`, to change its fields in place, as SHAG's game modules
+    /// do (`CvarConfig` makes a value the default). Saves nothing.
+    pub fn get_cvar_mut(&mut self, name: &str) -> Option<&mut CvarInstance> {
+        self.find_mut(name)
+    }
+
     /// `Cvar.list`: visible cvars starting with `filter`, by name.
     #[must_use]
     pub fn list(&self, filter: Option<&str>) -> Vec<&CvarInstance> {
