@@ -58,6 +58,31 @@ pub struct ModelMaterial {
     pub double_sided: bool,
 }
 
+/// glTF's defaults for a material that names nothing: white, fully metallic
+/// and rough, no images, opaque, one-sided. Build a material with
+/// `ModelMaterial { name, ..Default::default() }` so a field added here
+/// later does not break the code that builds one.
+impl Default for ModelMaterial {
+    fn default() -> Self {
+        Self {
+            name: String::new(),
+            base_color: [1.0; 4],
+            base_color_image: None,
+            metallic: 1.0,
+            roughness: 1.0,
+            metallic_roughness_image: None,
+            normal_image: None,
+            occlusion_image: None,
+            occlusion_strength: 1.0,
+            emissive: [0.0; 3],
+            emissive_image: None,
+            alpha_mode: AlphaMode::Opaque,
+            alpha_cutoff: 0.5,
+            double_sided: false,
+        }
+    }
+}
+
 /// An image as the file stores it (WebP, PNG or JPEG bytes).
 #[derive(Debug, Clone)]
 pub struct ModelImage {
@@ -1041,6 +1066,14 @@ mod tests {
         assert_eq!(m.metallic, 0.0);
         assert_eq!(m.roughness, 1.0);
         assert_eq!(model.images[0].bytes, b"RIFF\0\0\0\0WEBP");
+        // What the file leaves out reads as the default material.
+        let expected = ModelMaterial {
+            name: "models/x/x_glow".to_owned(),
+            base_color_image: Some(0),
+            metallic: 0.0,
+            ..Default::default()
+        };
+        assert_eq!(*m, expected);
     }
 
     #[test]
