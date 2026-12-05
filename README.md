@@ -36,6 +36,8 @@ Rust differs.
 - `crates/shagger_shared/src/fdlibm.rs`: V8's `Math.sin` and `Math.cos`,
   ported from Sun's fdlibm, under fdlibm's permissive notice (kept at the top
   of the file).
+- `crates/shagger/tests/assets/immediate/LilitaOne-Regular.ttf`: a test font
+  under the SIL Open Font License 1.1 (`LilitaOne-OFL.txt` beside it).
 - `cargo deny check` enforces the dependency license allow-list in CI.
 
 ## Parity with the TypeScript
@@ -66,7 +68,8 @@ HTTP downloads, the package store and streamed music (minimp3 is C). Native
 builds are unchanged. Not everything that builds for wasm32 runs there yet:
 audio still opens its device and probes on threads, and the files under
 `core/` write to a disk the browser does not have. `host` opens a window or a
-browser canvas with its device and runs the frame loop on both. The manual's
+browser canvas with its device and runs the frame loop on both, and
+`immediate` draws a 3D scene and 2D overlay into it (`examples/immediate_scene.rs`). The manual's
 [native runtime](docs/manual/guides/native-runtime.md#webassembly) guide lists
 what is left out.
 

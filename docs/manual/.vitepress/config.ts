@@ -54,6 +54,7 @@ export default defineConfig({
                 { text: 'Input', link: '/guides/input' },
                 { text: 'Native Runtime', link: '/guides/native-runtime' },
                 { text: 'Host', link: '/guides/host' },
+                { text: 'Immediate drawing', link: '/guides/immediate' },
                 { text: 'JavaScript Parity', link: '/guides/js-parity' }
               ]
             },

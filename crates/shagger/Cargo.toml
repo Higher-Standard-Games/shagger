@@ -29,6 +29,10 @@ glam = { version = "0.34", features = ["bytemuck"] }
 # the server never simulates bodies.
 rapier3d = "0.36"
 bytemuck = { version = "1", features = ["derive"] }
+# Immediate drawing (immediate): the overlay's 8x8 fallback glyphs, and
+# the outlines its distance-field text atlas is built from.
+font8x8 = "0.3"
+ab_glyph = "0.2.32"
 half = "2"
 pollster = "0.4"
 # KHR_draco_mesh_compression for the player model (RUST.md 20.7): a pure
