@@ -282,6 +282,86 @@ fn vs_skinned_extended(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn) -> Ve
     return shade_vertex(in, draw.world * (skin_matrix(skin) + secondary_skin_matrix(extra)));
 }
 
+struct CenterIn {
+    @location(8) center: vec3f,
+};
+
+// A joint matrix's rotation as a unit quaternion (xyz, w), its columns
+// normalised first so a little scale does not skew it.
+fn joint_rotation(m: mat4x4f) -> vec4f {
+    let x = normalize(m[0].xyz);
+    let y = normalize(m[1].xyz);
+    let z = normalize(m[2].xyz);
+    let trace = x.x + y.y + z.z;
+    var q: vec4f;
+    if trace > 0.0 {
+        let s = sqrt(trace + 1.0) * 2.0;
+        q = vec4f((y.z - z.y) / s, (z.x - x.z) / s, (x.y - y.x) / s, 0.25 * s);
+    } else if x.x > y.y && x.x > z.z {
+        let s = sqrt(1.0 + x.x - y.y - z.z) * 2.0;
+        q = vec4f(0.25 * s, (y.x + x.y) / s, (z.x + x.z) / s, (y.z - z.y) / s);
+    } else if y.y > z.z {
+        let s = sqrt(1.0 + y.y - x.x - z.z) * 2.0;
+        q = vec4f((y.x + x.y) / s, 0.25 * s, (z.y + y.z) / s, (z.x - x.z) / s);
+    } else {
+        let s = sqrt(1.0 + z.z - x.x - y.y) * 2.0;
+        q = vec4f((z.x + x.z) / s, (z.y + y.z) / s, 0.25 * s, (x.y - y.x) / s);
+    }
+    return normalize(q);
+}
+
+fn rotation_matrix(q: vec4f) -> mat3x3f {
+    let x2 = q.x + q.x;
+    let y2 = q.y + q.y;
+    let z2 = q.z + q.z;
+    let xx = q.x * x2;
+    let xy = q.x * y2;
+    let xz = q.x * z2;
+    let yy = q.y * y2;
+    let yz = q.y * z2;
+    let zz = q.z * z2;
+    let wx = q.w * x2;
+    let wy = q.w * y2;
+    let wz = q.w * z2;
+    return mat3x3f(
+        vec3f(1.0 - (yy + zz), xy + wz, xz - wy),
+        vec3f(xy - wz, 1.0 - (xx + zz), yz + wx),
+        vec3f(xz + wy, yz - wx, 1.0 - (xx + yy)),
+    );
+}
+
+// The weighted sum of the joints' quaternions, each turned to the first's
+// hemisphere.
+fn blend_rotation(skin: SkinIn, extra: SecondarySkinIn) -> vec4f {
+    let base = draw.skin.x;
+    let first = joint_rotation(joints[base + skin.joints.x]);
+    var q = first * skin.weights.x;
+    for (var i = 1; i < 4; i++) {
+        let r = joint_rotation(joints[base + skin.joints[i]]);
+        q += select(r, -r, dot(r, first) < 0.0) * skin.weights[i];
+    }
+    for (var i = 0; i < 4; i++) {
+        if extra.weights[i] > 0.0 {
+            let r = joint_rotation(joints[base + extra.joints[i]]);
+            q += select(r, -r, dot(r, first) < 0.0) * extra.weights[i];
+        }
+    }
+    return normalize(q);
+}
+
+// Centre-of-rotation skinning (Le and Hodgins 2016): the vertex turns by
+// the blended rotation about its centre, which moves as linear blending
+// moves it. The world matrix follows.
+@vertex
+fn vs_skinned_centers(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn, center: CenterIn) -> VertexOut {
+    let blended = skin_matrix(skin) + secondary_skin_matrix(extra);
+    let r = rotation_matrix(blend_rotation(skin, extra));
+    let moved_center = (blended * vec4f(center.center, 1.0)).xyz;
+    let t = moved_center - r * center.center;
+    let model = mat4x4f(vec4f(r[0], 0.0), vec4f(r[1], 0.0), vec4f(r[2], 0.0), vec4f(t, 1.0));
+    return shade_vertex(in, draw.world * model);
+}
+
 fn outline_vertex(in: VertexIn, model: mat4x4f) -> VertexOut {
     var pushed = in;
     pushed.position = in.position + in.normal * draw.outline.w;

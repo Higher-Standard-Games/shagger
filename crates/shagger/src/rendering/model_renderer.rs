@@ -452,6 +452,8 @@ struct PipelineKey {
     mirrored: bool,
     skinned: bool,
     extended_skin: bool,
+    /// Skinned about per-vertex centres of rotation (colour pass only).
+    rotation_centers: bool,
     pass: PassKind,
 }
 
@@ -464,6 +466,7 @@ fn pipeline_keys(
     skinned: bool,
     extended_skin: bool,
     outlined: bool,
+    rotation_centers: bool,
 ) -> impl Iterator<Item = PipelineKey> + use<> {
     let key = PipelineKey {
         blend: material.blend,
@@ -474,6 +477,7 @@ fn pipeline_keys(
         mirrored,
         skinned,
         extended_skin,
+        rotation_centers: rotation_centers && skinned && extended_skin && !material.standard,
         pass: PassKind::Color,
     };
     // At most three passes a draw: a fixed array, no allocation per draw.
@@ -483,11 +487,13 @@ fn pipeline_keys(
                 [
                     PipelineKey {
                         pass: PassKind::Outline,
+                        rotation_centers: false,
                         ..key
                     },
                     key,
                     PipelineKey {
                         pass: PassKind::OutlineDepth,
+                        rotation_centers: false,
                         ..key
                     },
                 ],
@@ -549,6 +555,9 @@ struct GpuPrimitive {
     outline_vertex: Option<wgpu::Buffer>,
     skin: Option<wgpu::Buffer>,
     secondary_skin: Option<wgpu::Buffer>,
+    /// Centre-of-rotation skinning's per-vertex centres
+    /// ([`ModelRenderer::set_rotation_centers`]).
+    rotation_centers: Option<wgpu::Buffer>,
     index: wgpu::Buffer,
     count: u32,
     material: usize,
@@ -664,8 +673,8 @@ pub struct ModelRenderer {
     shadow_layout: wgpu::PipelineLayout,
     shadow_globals: wgpu::Buffer,
     shadow_bind_group: wgpu::BindGroup,
-    /// Depth-only pipelines by (skinned, extended skin).
-    shadow_pipelines: HashMap<(bool, bool), wgpu::RenderPipeline>,
+    /// Depth-only pipelines by (skinned, extended skin, rotation centres).
+    shadow_pipelines: HashMap<(bool, bool, bool), wgpu::RenderPipeline>,
     probe_intensity: f32,
     probe_box: Option<[Vec3; 3]>,
     material_filtering: bool,
@@ -1084,6 +1093,38 @@ impl ModelRenderer {
     }
 
     /// Chooses the directional lights' diffuse BRDF: Burley's, or Lambert's.
+    /// Skins one eight-influence primitive about per-vertex centres of
+    /// rotation (see [`super::skin_rotation_centers`]) instead of linear
+    /// blending, from the next frame. `centers` are in the primitive's bind
+    /// space, one per vertex.
+    pub fn set_rotation_centers(
+        &mut self,
+        gpu: &Gpu,
+        model: ModelHandle,
+        primitive: usize,
+        centers: &[[f32; 3]],
+    ) -> Result<(), &'static str> {
+        let p = self
+            .models
+            .get_mut(model.0)
+            .and_then(|m| m.primitives.get_mut(primitive))
+            .ok_or("no such model primitive")?;
+        if p.secondary_skin.is_none() {
+            return Err("rotation centres need an eight-influence skin");
+        }
+        if centers.len() as u64 * 12 != p.vertex.size() / std::mem::size_of::<ModelVertex>() as u64 * 12
+            || centers.iter().flatten().any(|c| !c.is_finite())
+        {
+            return Err("one finite rotation centre per vertex");
+        }
+        p.rotation_centers = Some(gpu.device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("model rotation centres"),
+            contents: bytemuck::cast_slice(centers),
+            usage: wgpu::BufferUsages::VERTEX,
+        }));
+        Ok(())
+    }
+
     /// Opt in (for models uploaded after this call) to glTF's
     /// `occlusionTexture` where it is packed in the metallic-roughness
     /// map's red channel: it darkens hemispheric light and reflections.
@@ -1154,8 +1195,8 @@ impl ModelRenderer {
         });
     }
 
-    fn shadow_pipeline(&mut self, gpu: &Gpu, skinned: bool, extended: bool) {
-        if self.shadow_pipelines.contains_key(&(skinned, extended)) {
+    fn shadow_pipeline(&mut self, gpu: &Gpu, skinned: bool, extended: bool, centers: bool) {
+        if self.shadow_pipelines.contains_key(&(skinned, extended, centers)) {
             return;
         }
         let mesh_layout = wgpu::VertexBufferLayout {
@@ -1173,19 +1214,32 @@ impl ModelRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![6 => Uint32x4, 7 => Float32x4],
         };
-        let buffers = [Some(mesh_layout), Some(skin_layout), Some(secondary_layout)];
+        let centers_layout = wgpu::VertexBufferLayout {
+            array_stride: 12,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![8 => Float32x3],
+        };
+        let buffers = [
+            Some(mesh_layout),
+            Some(skin_layout),
+            Some(secondary_layout),
+            Some(centers_layout),
+        ];
         let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("model shadow"),
             layout: Some(&self.shadow_layout),
             vertex: wgpu::VertexState {
                 module: &self.shader,
                 entry_point: Some(match (skinned, extended) {
+                    (true, true) if centers => "vs_skinned_centers",
                     (true, true) => "vs_skinned_extended",
                     (true, false) => "vs_skinned",
                     (false, _) => "vs_main",
                 }),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &buffers[..if extended {
+                buffers: &buffers[..if centers {
+                    4
+                } else if extended {
                     3
                 } else if skinned {
                     2
@@ -1216,7 +1270,7 @@ impl ModelRenderer {
             multiview_mask: None,
             cache: None,
         });
-        self.shadow_pipelines.insert((skinned, extended), pipeline);
+        self.shadow_pipelines.insert((skinned, extended, centers), pipeline);
     }
 
     /// Draws this frame's opaque lit draws into the shadow map and submits
@@ -1231,7 +1285,7 @@ impl ModelRenderer {
             .collect();
         for &i in &casters {
             let key = self.frame[i].1;
-            self.shadow_pipeline(gpu, key.skinned, key.extended_skin);
+            self.shadow_pipeline(gpu, key.skinned, key.extended_skin, key.rotation_centers);
         }
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("model shadow"),
@@ -1257,7 +1311,7 @@ impl ModelRenderer {
             for i in casters {
                 let (draw, key) = &self.frame[i];
                 let primitive = &self.models[draw.model.0].primitives[draw.primitive];
-                pass.set_pipeline(&self.shadow_pipelines[&(key.skinned, key.extended_skin)]);
+                pass.set_pipeline(&self.shadow_pipelines[&(key.skinned, key.extended_skin, key.rotation_centers)]);
                 pass.set_bind_group(1, &self.draw_bind_group, &[(i as u64 * DRAW_STRIDE) as u32]);
                 let morph = self.frame_morphs.get(i).and_then(Option::as_ref);
                 pass.set_vertex_buffer(0, morph.map_or(&primitive.vertex, |m| &m.vertex).slice(..));
@@ -1266,6 +1320,9 @@ impl ModelRenderer {
                 }
                 if let Some(skin) = &primitive.secondary_skin {
                     pass.set_vertex_buffer(2, skin.slice(..));
+                }
+                if let (true, Some(centers)) = (key.rotation_centers, &primitive.rotation_centers) {
+                    pass.set_vertex_buffer(3, centers.slice(..));
                 }
                 pass.set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..primitive.count, 0, 0..1);
@@ -1707,6 +1764,7 @@ impl ModelRenderer {
                             usage: wgpu::BufferUsages::VERTEX,
                         })
                     }),
+                    rotation_centers: None,
                     index: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("model indices"),
                         contents: bytemuck::cast_slice(&p.indices),
@@ -1847,6 +1905,7 @@ impl ModelRenderer {
             BlendKind::Add | BlendKind::OneOne => 1.0,
         };
         let vertex_entry = match (outline, key.skinned, key.extended_skin) {
+            (false, true, true) if key.rotation_centers => "vs_skinned_centers",
             (false, true, true) => "vs_skinned_extended",
             (true, true, true) => "vs_outline_skinned_extended",
             (false, false, _) => "vs_main",
@@ -1869,7 +1928,17 @@ impl ModelRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![6 => Uint32x4, 7 => Float32x4],
         };
-        let buffers = [Some(mesh_layout), Some(skin_layout), Some(secondary_layout)];
+        let centers_layout = wgpu::VertexBufferLayout {
+            array_stride: 12,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![8 => Float32x3],
+        };
+        let buffers = [
+            Some(mesh_layout),
+            Some(skin_layout),
+            Some(secondary_layout),
+            Some(centers_layout),
+        ];
         let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("model"),
             layout: Some(&self.layout),
@@ -1881,7 +1950,9 @@ impl ModelRenderer {
                 },
                 entry_point: Some(vertex_entry),
                 compilation_options: wgpu::PipelineCompilationOptions::default(),
-                buffers: &buffers[..if key.extended_skin {
+                buffers: &buffers[..if key.rotation_centers {
+                    4
+                } else if key.extended_skin {
                     3
                 } else if key.skinned {
                     2
@@ -1982,6 +2053,7 @@ impl ModelRenderer {
                             skinned,
                             primitive.secondary_skin.is_some(),
                             outlined,
+                            primitive.rotation_centers.is_some(),
                         ));
                     }
                 }
@@ -2158,6 +2230,7 @@ impl ModelRenderer {
                 skinned,
                 primitive.secondary_skin.is_some(),
                 outlined,
+                primitive.rotation_centers.is_some(),
             );
             if material.blend == BlendKind::Opaque {
                 opaque.extend(keys.map(|key| (*draw, key, source_index)));
@@ -2387,6 +2460,9 @@ impl ModelRenderer {
             }
             if let Some(skin) = &primitive.secondary_skin {
                 pass.set_vertex_buffer(2, skin.slice(..));
+            }
+            if let Some(centers) = &primitive.rotation_centers {
+                pass.set_vertex_buffer(3, centers.slice(..));
             }
             pass.set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32);
             bound.buffers = Some(buffers);
