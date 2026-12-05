@@ -292,3 +292,11 @@ if (process.env.WASHOI_MAPS) {
 }
 
 console.log(`wrote ${round.length} round, ${hypot.length} hypot and ${texts.length} pk3IndexHash vectors`);
+
+// --- Watercolour: paper, texture-space painter, pass helpers (imports
+// @babylonjs/core: SHAG needs its node_modules) ------------------------------------
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "watercolor.mjs", shag, resolve(root, "crates/shagger_shared/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);

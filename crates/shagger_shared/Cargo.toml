@@ -14,3 +14,5 @@ workspace = true
 [dependencies]
 # Demo files are gzip. Pure Rust backend (miniz_oxide): no C toolchain.
 flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
+# fdlibm's asin (FreeBSD msun), as V8 computes Math.asin, and scalbn for fdlibm::pow.
+libm = "0.2"
