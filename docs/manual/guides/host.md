@@ -40,3 +40,7 @@ A lost surface is made again for the same window; an outdated one is configured 
 ## The example
 
 `cargo run -p shagger --example host_clear` clears the window to a drifting colour; `SHAGGER_HOST_FRAMES=n` closes it after n frames. The same file runs in a WebGPU browser when built for `wasm32-unknown-unknown` and loaded from a page through `wasm-bindgen --target web`.
+
+## Fixed steps
+
+`core::fixed_clock::FixedClock` turns frame times into a number of fixed simulation steps, so the simulation runs at the same rate whatever the display does. It counts at most `DEFAULT_MAX_FRAME` (0.1 s, or `with_max_frame`) of any one frame, so a stall does not run minutes of simulation at once. `alpha` gives how far into the next step the leftover time is, for drawing between two states. It has no SHAG source and comes from SHAGR.
