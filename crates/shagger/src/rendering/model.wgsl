@@ -66,6 +66,11 @@ struct Globals {
     // receiver's normal offset, w: the filter's reach in texels.
     shadow_view_proj: mat4x4f,
     shadow: vec4f,
+    // The opt-in target size (ModelRenderer::set_target_size): x, y one
+    // pixel's share of it (0 unset); z: 1 when a mirror view is bound.
+    screen: vec4f,
+    // x: 1 to drop what lies below the plane at height y (a mirror view).
+    clip: vec4f,
 };
 
 struct Draw {
@@ -91,6 +96,9 @@ struct Draw {
     ripple_shape: vec4f,
     ripple_tint: vec4f,
     ripple_rings: vec4f,
+    // x: the planar mirror's strength (0 none); y: 1 when the outline's
+    // width is in target pixels.
+    mirror: vec4f,
 };
 
 struct Material {
@@ -118,6 +126,9 @@ struct Material {
 @group(0) @binding(2) var probe_sampler: sampler;
 @group(0) @binding(3) var shadow_map: texture_depth_2d;
 @group(0) @binding(4) var shadow_sampler: sampler_comparison;
+// The opt-in planar mirror's view (ModelRenderer::set_mirror_texture),
+// drawn flipped left to right ([`mirror_view_projection`]).
+@group(0) @binding(5) var mirror_texture: texture_2d<f32>;
 
 // How much of the shadowed light reaches `p` (1 lit, 0 shadowed): the map
 // compared over a disc of taps, each filtered bilinearly. Outside the map,
@@ -378,6 +389,19 @@ fn vs_skinned_centers(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn, center
 }
 
 fn outline_vertex(in: VertexIn, model: mat4x4f) -> VertexOut {
+    if draw.mirror.y > 0.5 && globals.screen.x > 0.0 {
+        // The width in target pixels: the vertex moved on screen the way its
+        // normal points there.
+        var out = shade_vertex(in, model);
+        let normal = normalize((model * vec4f(in.normal, 0.0)).xyz);
+        let ahead = globals.view_proj * vec4f(out.world_position + normal * 0.01, 1.0);
+        let half_size = 0.5 / globals.screen.xy;
+        let step = (ahead.xy / ahead.w - out.clip.xy / out.clip.w) * half_size;
+        if ahead.w > 0.0 && out.clip.w > 0.0 && dot(step, step) > 1e-12 {
+            out.clip = vec4f(out.clip.xy + normalize(step) * draw.outline.w / half_size * out.clip.w, out.clip.zw);
+        }
+        return out;
+    }
     var pushed = in;
     pushed.position = in.position + in.normal * draw.outline.w;
     return shade_vertex(pushed, model);
@@ -669,6 +693,27 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             color += radiance * reflectance * globals.image.x * energy * occlusion;
         }
     }
+    // The opt-in planar mirror (ModelDraw::mirror): the mirror view at this
+    // pixel, blurred by roughness, nudged by the normal map, stronger at
+    // grazing angles. Lit materials only.
+    if draw.mirror.x > 0.0 && globals.screen.z > 0.5 && material.params.z < 0.5 {
+        let size = vec2i(textureDimensions(mirror_texture));
+        let screen_uv = in.clip.xy * globals.screen.xy;
+        let nudge = (n.xz - geometric_normal.xz) * 0.04;
+        let uv = vec2f(1.0 - screen_uv.x, screen_uv.y) + nudge;
+        let blur = clamp(material.params.y, 0.0, 1.0) * 0.03 + 0.0015;
+        var reflected = vec4f(0.0);
+        for (var y = -1; y <= 1; y++) {
+            for (var x = -1; x <= 1; x++) {
+                let at = vec2i((uv + vec2f(f32(x), f32(y)) * blur) * vec2f(size));
+                reflected += textureLoad(mirror_texture, clamp(at, vec2i(0), size - 1), 0);
+            }
+        }
+        reflected /= 9.0;
+        let facing = clamp(abs(dot(n, normalize(globals.eye.xyz - in.world_position))), 0.0, 1.0);
+        let strength = draw.mirror.x * (0.35 + 0.65 * pow(1.0 - facing, 3.0));
+        color = mix(color, reflected.rgb, clamp(strength * reflected.a, 0.0, 1.0));
+    }
     // The material's emissive: emissiveColor times its texture, which
     // glTF stores in gamma space (GAMMAEMISSIVE).
     var material_emissive = material.emissive.rgb;
@@ -677,6 +722,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     color += material_emissive;
     color += ripple;
+    // Below a mirror view's plane: not part of the reflection.
+    if globals.clip.x > 0.5 && in.world_position.y < globals.clip.y {
+        discard;
+    }
     // A draw's emissive (a powerup glow), added as PBR adds its own.
     if draw.emissive.w > 0.5 {
         color += draw.emissive.rgb;
