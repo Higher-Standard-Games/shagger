@@ -224,6 +224,13 @@ struct VertexOut {
     // (Babylon's positionUpdated).
     @location(3) model_position: vec3f,
     @location(4) lightmap_uv: vec2f,
+    // Multiplies the albedo and alpha: a mesh's own vertex colours
+    // (ModelRenderer::upload_mesh), white for every other draw.
+    @location(5) color: vec4f,
+};
+
+struct ColorIn {
+    @location(9) color: vec4f,
 };
 
 struct SkinIn {
@@ -264,12 +271,20 @@ fn shade_vertex(in: VertexIn, model: mat4x4f) -> VertexOut {
     out.uv = in.uv;
     out.lightmap_uv = in.lightmap_uv;
     out.model_position = in.position;
+    out.color = vec4f(1.0);
     return out;
 }
 
 @vertex
 fn vs_main(in: VertexIn) -> VertexOut {
     return shade_vertex(in, draw.world);
+}
+
+@vertex
+fn vs_colored(in: VertexIn, color: ColorIn) -> VertexOut {
+    var out = shade_vertex(in, draw.world);
+    out.color = color.color;
+    return out;
 }
 
 @vertex
@@ -478,10 +493,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let ripple = pole_ripple(in);
     let frame = cotangent_frame(normalize(in.normal), in.world_position, uv, NORMAL_MAP_SIGNS);
     let albedo_color = select(material.base_color.rgb, draw.tint.rgb, draw.tint.w > 0.5);
-    let albedo = pow(texel.rgb, vec3f(2.2)) * albedo_color;
+    let albedo = pow(texel.rgb, vec3f(2.2)) * albedo_color * in.color.rgb;
     // A draw's alpha override (a fade) is stored plus one in uv_origin.w;
     // the material must already blend.
-    let alpha = select(material.base_color.a * material.params.w, draw.uv_origin.w - 1.0, draw.uv_origin.w > 0.5);
+    let alpha = select(material.base_color.a * material.params.w, draw.uv_origin.w - 1.0, draw.uv_origin.w > 0.5) * in.color.a;
     // ModelMaterialInspection discriminants.
     let inspection = u32(globals.image.w);
     let face_sign = select(1.0, -1.0, !front && material.maps.y > 0.5);

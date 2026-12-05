@@ -55,7 +55,9 @@ use super::reflection_probe::SpecularProbe;
 use crate::babylon::materials::standard_material::StandardAlphaMode;
 use crate::babylon::materials::standard_material::StandardMaterialParams;
 use crate::babylon::materials::texture::TextureMatrix;
-use crate::loader::model::gltf_model::{AlphaMode, ExtendedSkinStreams, GltfModel, ModelMaterial, ModelPrimitive};
+use crate::loader::model::gltf_model::{
+    AlphaMode, ExtendedSkinStreams, GltfModel, ModelImage, ModelMaterial, ModelPrimitive,
+};
 
 type LightmapUpload<'a> = (&'a [Option<Vec<[f32; 2]>>], &'a wgpu::TextureView, f32);
 use crate::loader::texture::decode_image;
@@ -235,6 +237,72 @@ pub enum ModelLight {
         specular: Vec3,
         intensity: f32,
     },
+}
+
+/// Geometry a program builds itself rather than loads: one primitive with a
+/// colour per vertex, for [`ModelRenderer::upload_mesh`]. Not SHAG's (SHAG
+/// builds such meshes with Babylon's `VertexData`); an opt-in for games
+/// that make their own geometry, such as Brutal Beer Hockey.
+///
+/// `normals`, `uvs` and `colors` are each empty or one per position; empty
+/// normals face up, empty UVs are zero and empty colours white. Colours are
+/// linear RGBA and multiply the material's albedo and alpha.
+#[derive(Debug, Clone, Default, PartialEq)]
+pub struct MeshData {
+    pub positions: Vec<[f32; 3]>,
+    pub normals: Vec<[f32; 3]>,
+    pub uvs: Vec<[f32; 2]>,
+    pub colors: Vec<[f32; 4]>,
+    pub indices: Vec<u32>,
+}
+
+impl MeshData {
+    fn check(&self) -> Result<(), &'static str> {
+        let n = self.positions.len();
+        if [self.normals.len(), self.uvs.len(), self.colors.len()]
+            .iter()
+            .any(|&len| len != 0 && len != n)
+        {
+            return Err("mesh streams differ in length");
+        }
+        if !self.indices.len().is_multiple_of(3) || self.indices.iter().any(|&i| i as usize >= n) {
+            return Err("mesh indices are not triangles of its vertices");
+        }
+        Ok(())
+    }
+
+    fn vertices(&self) -> Vec<ModelVertex> {
+        self.positions
+            .iter()
+            .enumerate()
+            .map(|(i, &position)| ModelVertex {
+                position,
+                normal: self.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
+                uv: self.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
+                lightmap_uv: [-1.0, -1.0],
+            })
+            .collect()
+    }
+
+    fn colors(&self) -> Vec<[f32; 4]> {
+        if self.colors.is_empty() {
+            vec![[1.0; 4]; self.positions.len()]
+        } else {
+            self.colors.clone()
+        }
+    }
+}
+
+/// A buffer of at least `bytes`, kept when big enough: a mesh rewritten each
+/// frame grows to its largest frame and then reuses its buffers.
+fn fit_buffer(gpu: &Gpu, buffer: &mut wgpu::Buffer, label: &str, usage: wgpu::BufferUsages, bytes: &[u8]) {
+    if (bytes.len() as u64) > buffer.size() {
+        let size = (bytes.len() as u64).next_power_of_two().max(256);
+        *buffer = create_buffer(gpu, label, size, usage | wgpu::BufferUsages::COPY_DST);
+    }
+    if !bytes.is_empty() {
+        gpu.queue.write_buffer(buffer, 0, bytes);
+    }
 }
 
 /// An uploaded model (the default is the first, for tests).
@@ -456,6 +524,9 @@ struct PipelineKey {
     extended_skin: bool,
     /// Skinned about per-vertex centres of rotation (colour pass only).
     rotation_centers: bool,
+    /// Takes the primitive's vertex colours ([`ModelRenderer::upload_mesh`];
+    /// unskinned lit colour pass only).
+    colored: bool,
     pass: PassKind,
 }
 
@@ -469,6 +540,7 @@ fn pipeline_keys(
     extended_skin: bool,
     outlined: bool,
     rotation_centers: bool,
+    colored: bool,
 ) -> impl Iterator<Item = PipelineKey> + use<> {
     let key = PipelineKey {
         blend: material.blend,
@@ -480,6 +552,7 @@ fn pipeline_keys(
         skinned,
         extended_skin,
         rotation_centers: rotation_centers && skinned && extended_skin && !material.standard,
+        colored: colored && !skinned && !material.standard,
         pass: PassKind::Color,
     };
     // At most three passes a draw: a fixed array, no allocation per draw.
@@ -490,12 +563,14 @@ fn pipeline_keys(
                     PipelineKey {
                         pass: PassKind::Outline,
                         rotation_centers: false,
+                        colored: false,
                         ..key
                     },
                     key,
                     PipelineKey {
                         pass: PassKind::OutlineDepth,
                         rotation_centers: false,
+                        colored: false,
                         ..key
                     },
                 ],
@@ -560,6 +635,9 @@ struct GpuPrimitive {
     /// Centre-of-rotation skinning's per-vertex centres
     /// ([`ModelRenderer::set_rotation_centers`]).
     rotation_centers: Option<wgpu::Buffer>,
+    /// A mesh's vertex colours ([`ModelRenderer::upload_mesh`]), bound in
+    /// the skin's slot: such a mesh is never skinned.
+    colors: Option<wgpu::Buffer>,
     index: wgpu::Buffer,
     count: u32,
     material: usize,
@@ -1830,6 +1908,7 @@ impl ModelRenderer {
                         })
                     }),
                     rotation_centers: None,
+                    colors: None,
                     index: device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                         label: Some("model indices"),
                         contents: bytemuck::cast_slice(&p.indices),
@@ -1846,6 +1925,100 @@ impl ModelRenderer {
             .collect();
         self.models.push(GpuModel { primitives, materials });
         ModelHandle(self.models.len() - 1)
+    }
+
+    /// Uploads a mesh the program built ([`MeshData`]) with one material
+    /// (its images, if any, in `images`), drawn as `mode` says. The mesh is
+    /// primitive 0 of the returned model; [`Self::rewrite_mesh`] replaces
+    /// its geometry, of any size, every frame if need be. Vertex colours
+    /// take effect on lit unskinned materials; a standard material ignores
+    /// them.
+    pub fn upload_mesh(
+        &mut self,
+        gpu: &Gpu,
+        mesh: &MeshData,
+        material: &ModelMaterial,
+        images: &[ModelImage],
+        mode: ModelMaterialMode,
+    ) -> Result<ModelHandle, &'static str> {
+        mesh.check()?;
+        let (min, max) = position_bounds(&mesh.positions);
+        let vertices = mesh.vertices();
+        let model = GltfModel {
+            primitives: vec![ModelPrimitive {
+                name: "mesh".into(),
+                node: 0,
+                node_scale: Vec3::ONE,
+                node_matrix: Mat4::IDENTITY,
+                positions: mesh.positions.clone(),
+                normals: vertices.iter().map(|v| v.normal).collect(),
+                uvs: vertices.iter().map(|v| v.uv).collect(),
+                indices: mesh.indices.clone(),
+                material: Some(0),
+                bounds_center: (min + max) * 0.5,
+                creation_order: 0,
+                skin: None,
+            }],
+            materials: vec![material.clone()],
+            images: images.to_vec(),
+            attachment_points: Default::default(),
+            skeleton: Default::default(),
+        };
+        let handle = self.upload_inner(gpu, &model, |_| mode, None, None);
+        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        let colors = mesh.colors();
+        let p = &mut self.models[handle.0].primitives[0];
+        let mut buffer = create_buffer(gpu, "mesh colours", 256, usage);
+        fit_buffer(gpu, &mut buffer, "mesh colours", usage, bytemuck::cast_slice(&colors));
+        p.colors = Some(buffer);
+        let index_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
+        let mut index = create_buffer(gpu, "mesh indices", 256, index_usage);
+        fit_buffer(
+            gpu,
+            &mut index,
+            "mesh indices",
+            index_usage,
+            bytemuck::cast_slice(&mesh.indices),
+        );
+        p.index = index;
+        Ok(handle)
+    }
+
+    /// Replaces the geometry of a mesh from [`Self::upload_mesh`]: any
+    /// vertex and index count, its buffers growing as needed and kept.
+    pub fn rewrite_mesh(&mut self, gpu: &Gpu, model: ModelHandle, mesh: &MeshData) -> Result<(), &'static str> {
+        mesh.check()?;
+        let p = self
+            .models
+            .get_mut(model.0)
+            .and_then(|m| m.primitives.get_mut(0))
+            .filter(|p| p.colors.is_some())
+            .ok_or("not a mesh from upload_mesh")?;
+        let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
+        fit_buffer(
+            gpu,
+            &mut p.vertex,
+            "model vertices",
+            usage,
+            bytemuck::cast_slice(&mesh.vertices()),
+        );
+        if let Some(colors) = &mut p.colors {
+            fit_buffer(gpu, colors, "mesh colours", usage, bytemuck::cast_slice(&mesh.colors()));
+        }
+        let index_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
+        fit_buffer(
+            gpu,
+            &mut p.index,
+            "mesh indices",
+            index_usage,
+            bytemuck::cast_slice(&mesh.indices),
+        );
+        p.count = mesh.indices.len() as u32;
+        let (min, max) = position_bounds(&mesh.positions);
+        p.bounds_center = (min + max) * 0.5;
+        p.bounds_min = min;
+        p.bounds_max = max;
+        Ok(())
     }
 
     /// Rewrites one primitive's vertices (an effect's geometry that moves
@@ -1970,6 +2143,7 @@ impl ModelRenderer {
             BlendKind::Add | BlendKind::OneOne => 1.0,
         };
         let vertex_entry = match (outline, key.skinned, key.extended_skin) {
+            (false, false, _) if key.colored => "vs_colored",
             (false, true, true) if key.rotation_centers => "vs_skinned_centers",
             (false, true, true) => "vs_skinned_extended",
             (true, true, true) => "vs_outline_skinned_extended",
@@ -1998,12 +2172,21 @@ impl ModelRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![8 => Float32x3],
         };
-        let buffers = [
-            Some(mesh_layout),
-            Some(skin_layout),
-            Some(secondary_layout),
-            Some(centers_layout),
-        ];
+        let color_layout = wgpu::VertexBufferLayout {
+            array_stride: 16,
+            step_mode: wgpu::VertexStepMode::Vertex,
+            attributes: &wgpu::vertex_attr_array![9 => Float32x4],
+        };
+        let buffers = if key.colored {
+            [Some(mesh_layout), Some(color_layout), None, None]
+        } else {
+            [
+                Some(mesh_layout),
+                Some(skin_layout),
+                Some(secondary_layout),
+                Some(centers_layout),
+            ]
+        };
         let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("model"),
             layout: Some(&self.layout),
@@ -2019,7 +2202,7 @@ impl ModelRenderer {
                     4
                 } else if key.extended_skin {
                     3
-                } else if key.skinned {
+                } else if key.skinned || key.colored {
                     2
                 } else {
                     1
@@ -2119,6 +2302,7 @@ impl ModelRenderer {
                             primitive.secondary_skin.is_some(),
                             outlined,
                             primitive.rotation_centers.is_some(),
+                            primitive.colors.is_some(),
                         ));
                     }
                 }
@@ -2296,6 +2480,7 @@ impl ModelRenderer {
                 primitive.secondary_skin.is_some(),
                 outlined,
                 primitive.rotation_centers.is_some(),
+                primitive.colors.is_some(),
             );
             if material.blend == BlendKind::Opaque {
                 opaque.extend(keys.map(|key| (*draw, key, source_index)));
@@ -2529,6 +2714,9 @@ impl ModelRenderer {
             if let Some(centers) = &primitive.rotation_centers {
                 pass.set_vertex_buffer(3, centers.slice(..));
             }
+            if let Some(colors) = &primitive.colors {
+                pass.set_vertex_buffer(1, colors.slice(..));
+            }
             pass.set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32);
             bound.buffers = Some(buffers);
         }
@@ -2679,6 +2867,69 @@ mod tests {
         );
         assert!(draw_visible(&frustum, &scaled, unit, false));
         assert_eq!(position_bounds(&[]), (Vec3::ZERO, Vec3::ZERO));
+    }
+
+    /// A quad over `x0..x1` of the view (identity camera), coloured `color`.
+    fn quad(mesh: &mut MeshData, x0: f32, x1: f32, color: [f32; 4]) {
+        let base = mesh.positions.len() as u32;
+        for [x, y] in [[x0, -1.0], [x1, -1.0], [x1, 1.0], [x0, 1.0]] {
+            mesh.positions.push([x, y, 0.5]);
+            mesh.colors.push(color);
+        }
+        mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+    }
+
+    #[test]
+    fn built_meshes_take_vertex_colours_and_grow_when_rewritten() {
+        let Ok(gpu) = crate::rendering::gpu::Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 0.0, [0.5, 0.0, 0.0, 1.0]);
+        quad(&mut mesh, 0.0, 1.0, [0.0, 0.25, 0.0, 1.0]);
+        let material = ModelMaterial {
+            double_sided: true,
+            ..ModelMaterial::default()
+        };
+        // Unlit and added over black: the albedo as it is.
+        let handle = renderer
+            .upload_mesh(&gpu, &mesh, &material, &[], ModelMaterialMode::AddedLight)
+            .unwrap();
+        let draws = [ModelDraw {
+            cull: false,
+            ..ModelDraw::new(handle, 0, Mat4::IDENTITY)
+        }];
+        let frame = |renderer: &mut ModelRenderer| {
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[]);
+            crate::rendering::offscreen::render_to_rgba(&gpu, 8, 2, wgpu::Color::BLACK, |pass| {
+                renderer.draw_opaque(pass);
+                renderer.draw_blended(pass);
+            })
+        };
+        let px = |rgba: &[u8], x: usize| [rgba[x * 4], rgba[x * 4 + 1], rgba[x * 4 + 2]];
+        let rgba = frame(&mut renderer);
+        let near = |a: [u8; 3], b: [u8; 3]| a.iter().zip(b).all(|(&a, b)| a.abs_diff(b) <= 2);
+        assert!(near(px(&rgba, 1), [128, 0, 0]), "{:?}", px(&rgba, 1));
+        assert!(near(px(&rgba, 6), [0, 64, 0]), "{:?}", px(&rgba, 6));
+        // Grown past its first buffers: three quads, the last over the rest.
+        let mut bigger = MeshData::default();
+        quad(&mut bigger, -1.0, -0.5, [0.0, 0.0, 1.0, 1.0]);
+        quad(&mut bigger, -0.5, 0.5, [1.0, 1.0, 1.0, 1.0]);
+        quad(&mut bigger, 0.5, 1.0, [0.0, 1.0, 1.0, 1.0]);
+        for _ in 0..20 {
+            quad(&mut bigger, 2.0, 3.0, [1.0; 4]);
+        }
+        renderer.rewrite_mesh(&gpu, handle, &bigger).unwrap();
+        let rgba = frame(&mut renderer);
+        assert!(near(px(&rgba, 0), [0, 0, 255]), "{:?}", px(&rgba, 0));
+        assert!(near(px(&rgba, 4), [255, 255, 255]), "{:?}", px(&rgba, 4));
+        assert!(near(px(&rgba, 7), [0, 255, 255]), "{:?}", px(&rgba, 7));
+        // Loaded models keep drawing as before: no colour buffer, white.
+        assert!(renderer.rewrite_mesh(&gpu, ModelHandle(7), &bigger).is_err());
+        bigger.indices.push(9999);
+        assert!(renderer.rewrite_mesh(&gpu, handle, &bigger).is_err());
     }
 
     #[test]
