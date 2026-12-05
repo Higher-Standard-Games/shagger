@@ -503,9 +503,116 @@ fn pole_ripple(in: VertexOut) -> vec3f {
     return texel * draw.ripple_tint.rgb * (shape.z * (0.35 + 0.9 * ring * ring) * flicker * on);
 }
 
+// An eye's catchlight (EyeShading's catchlight): a soft round reflection
+// on the cornea, placed in the iris's own UV a little up and toward the
+// viewer's right of the pupil, as the eye sees the room's upper light.
+fn eye_catchlight(in: VertexOut, uv: vec2f) -> f32 {
+    let a = material.skin_scatter;
+    let b = material.skin_wrap;
+    let da = distance(uv, a.xy) / max(a.z, 1e-4);
+    let db = distance(uv, b.xy) / max(b.z, 1e-4);
+    let iris = select(b, a, da < db);
+    let n = normalize(in.normal);
+    let p = in.world_position;
+    let dp1 = dpdx(p);
+    let dp2 = dpdy(p);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    let gu = dp2perp * duv1.x + dp1perp * duv2.x;
+    let gv = dp2perp * duv1.y + dp1perp * duv2.y;
+    let area = dot(n, cross(dp1, dp2));
+    let v = normalize(globals.eye.xyz - p);
+    let up = vec3f(0.0, 1.0, 0.0);
+    let right = normalize(cross(up, v) + vec3f(1e-5, 0.0, 0.0));
+    // World directions, as UV directions on this surface.
+    var up_uv = vec2f(dot(gu, up), dot(gv, up)) * sign(area);
+    var right_uv = vec2f(dot(gu, right), dot(gv, right)) * sign(area);
+    up_uv = up_uv / max(length(up_uv), 1e-12);
+    right_uv = right_uv / max(length(right_uv), 1e-12);
+    let center = iris.xy + (up_uv * 0.2 - right_uv * 0.3) * iris.z;
+    let spot = distance(uv, center) / (0.11 * iris.z);
+    return 1.0 - smoothstep(0.6, 1.0, spot);
+}
+
+// How far an eye's cornea turns its normal past the eyeball's
+// (EyeShading's bulge): the cornea is a smaller sphere, so its normal
+// tilts away from the iris centre faster than the eyeball's does.
+fn eye_cornea_bulge(in: VertexOut, uv: vec2f) -> vec3f {
+    let a = material.skin_scatter;
+    let b = material.skin_wrap;
+    let da = distance(uv, a.xy) / max(a.z, 1e-4);
+    let db = distance(uv, b.xy) / max(b.z, 1e-4);
+    let iris = select(b, a, da < db);
+    let d = min(da, db);
+    let dp1 = dpdx(in.world_position);
+    let dp2 = dpdy(in.world_position);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let det = duv1.x * duv2.y - duv2.x * duv1.y;
+    if abs(det) < 1e-14 {
+        return vec3f(0.0);
+    }
+    // The surface's change per unit of UV.
+    let dpdu = (dp1 * duv2.y - dp2 * duv1.y) / det;
+    let dpdv = (dp2 * duv1.x - dp1 * duv2.x) / det;
+    let offset = uv - iris.xy;
+    let outward = offset.x * dpdu + offset.y * dpdv;
+    let inside = 1.0 - smoothstep(0.95, 1.2, d);
+    return outward * material.skin_transmission.w * inside;
+}
+
+// An eye's iris, seen through its cornea (EyeShading): the UV the view
+// ray reaches on the iris plane `iris_depth` behind the surface after
+// refracting, and how far the surface point is from the nearer iris's
+// centre in iris radii.
+fn eye_iris_uv(in: VertexOut, uv: vec2f) -> vec3f {
+    let a = material.skin_scatter;
+    let b = material.skin_wrap;
+    let da = distance(uv, a.xy) / max(a.z, 1e-4);
+    let db = distance(uv, b.xy) / max(b.z, 1e-4);
+    let d = min(da, db);
+    let radius = select(b.z, a.z, da < db);
+    let n = normalize(in.normal);
+    let p = in.world_position;
+    let dp1 = dpdx(p);
+    let dp2 = dpdy(p);
+    let duv1 = dpdx(uv);
+    let duv2 = dpdy(uv);
+    let dp2perp = cross(dp2, n);
+    let dp1perp = cross(n, dp1);
+    // UV's gradients over the surface.
+    let area = dot(n, cross(dp1, dp2));
+    let gu = dp2perp * duv1.x + dp1perp * duv2.x;
+    let gv = dp2perp * duv1.y + dp1perp * duv2.y;
+    let v = normalize(globals.eye.xyz - p);
+    let into = refract(-v, n, 1.0 / max(material.skin.z, 1.0));
+    let lateral = into - n * dot(into, n);
+    let reach = lateral / max(-dot(into, n), 0.25) * material.skin.y;
+    var shift = select(vec2f(0.0), vec2f(dot(gu, reach), dot(gv, reach)) / area, abs(area) > 1e-12);
+    let most = radius * 0.6;
+    shift *= min(1.0, most / max(length(shift), 1e-6));
+    let inside = 1.0 - smoothstep(0.9, 1.1, d);
+    return vec3f(uv + shift * inside, d);
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
-    let uv = in.uv.x * draw.uv_rows.xy + in.uv.y * draw.uv_rows.zw + draw.uv_origin.xy;
+    let mapped_uv = in.uv.x * draw.uv_rows.xy + in.uv.y * draw.uv_rows.zw + draw.uv_origin.xy;
+    // Eyes (EyeShading): the iris seen through the refracting cornea.
+    let eye = material.skin.x > 1.5 && material.params.z < 0.5;
+    var uv = mapped_uv;
+    var iris_distance = 4.0;
+    var cornea_bulge = vec3f(0.0);
+    var catchlight = 0.0;
+    if eye {
+        let looked = eye_iris_uv(in, mapped_uv);
+        uv = looked.xy;
+        iris_distance = looked.z;
+        cornea_bulge = eye_cornea_bulge(in, mapped_uv);
+        catchlight = eye_catchlight(in, mapped_uv);
+    }
     let texel = textureSample(base_texture, base_sampler, uv);
     // Sampled before any branch: derivatives need uniform control flow.
     let bump = textureSample(normal_texture, base_sampler, uv).xyz * 2.0 - 1.0;
@@ -517,7 +624,20 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let ripple = pole_ripple(in);
     let frame = cotangent_frame(normalize(in.normal), in.world_position, uv, NORMAL_MAP_SIGNS);
     let albedo_color = select(material.base_color.rgb, draw.tint.rgb, draw.tint.w > 0.5);
-    let albedo = pow(texel.rgb, vec3f(2.2)) * albedo_color * in.color.rgb;
+    var albedo = pow(texel.rgb, vec3f(2.2)) * albedo_color * in.color.rgb;
+    // The eye's lids and socket shade it away from the iris, and a dark
+    // limbal ring closes the iris.
+    var eye_shade = 1.0;
+    if eye {
+        if texel.a < 0.5 {
+            discard;
+        }
+        let ring = smoothstep(0.78, 0.98, iris_distance) * (1.0 - smoothstep(1.0, 1.2, iris_distance));
+        eye_shade = 1.0 - material.skin_transmission.x * smoothstep(1.15, 2.6, iris_distance);
+        // The upper lid shades the top of the eyeball.
+        eye_shade *= 1.0 - material.skin_transmission.z * smoothstep(-0.05, 0.35, normalize(in.normal).y);
+        albedo *= (1.0 - material.skin_transmission.y * ring) * eye_shade;
+    }
     // A draw's alpha override (a fade) is stored plus one in uv_origin.w;
     // the material must already blend.
     let alpha = select(material.base_color.a * material.params.w, draw.uv_origin.w - 1.0, draw.uv_origin.w > 0.5) * in.color.a;
@@ -526,7 +646,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let face_sign = select(1.0, -1.0, !front && material.maps.y > 0.5);
     let geometric_normal = normalize(in.normal) * face_sign;
     var n = geometric_normal;
-    let skin = material.skin.x > 0.5 && material.params.z < 0.5;
+    let skin = material.skin.x > 0.5 && material.skin.x < 1.5 && material.params.z < 0.5;
     if material.maps.x > 0.5 && inspection != 6u && inspection != 8u {
         n = normalize(frame * bump) * face_sign;
     }
@@ -534,8 +654,14 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // The micro-normal over the material's own, by whiteout blending in
         // tangent space.
         let base = select(vec3f(0.0, 0.0, 1.0), bump, material.maps.x > 0.5);
-        let tilted = vec3f(base.xy + skin_detail.xy * material.skin.z, base.z * mix(1.0, skin_detail.z, material.skin.z));
+        // A packed skin map's blue keeps less of the micro-normal where it
+        // is brighter (lids, lips); old bakes leave it black.
+        let strength = material.skin.z * select(1.0, 1.0 - metal_rough.b, material.maps.w > 0.0);
+        let tilted = vec3f(base.xy + skin_detail.xy * strength, base.z * mix(1.0, skin_detail.z, strength));
         n = normalize(frame * normalize(tilted)) * face_sign;
+    }
+    if eye {
+        n = normalize(n + cornea_bulge * face_sign);
     }
     if skin {
         skin_smooth = geometric_normal;
@@ -568,6 +694,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         color = albedo;
     } else {
         var roughness = material_roughness;
+        if eye {
+            // A glassy cornea over the iris, a wet sclera round it.
+            let cornea = 1.0 - smoothstep(0.95, 1.15, iris_distance);
+            roughness = mix(material.skin_wrap.w, material.skin_scatter.w, cornea);
+        }
         if globals.eye.w > 0.5 && material.maps.x > 0.5 && inspection != 6u && inspection != 8u {
             // Linear normal mips retain unresolved variation as vector shortening.
             let variance = max(0.0, 1.0 - length(bump));
@@ -582,10 +713,13 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         if skin {
             f0 = vec3f(material.skin_transmission.w);
         }
+        if eye {
+            f0 = vec3f(0.025);
+        }
         // Ambient occlusion (glTF's occlusionTexture packed in the
         // metallic-roughness map's red): it darkens the sky's light and
         // the reflections, which reach into creases only in part.
-        let occlusion = 1.0 - material.maps.w * (1.0 - metal_rough.r);
+        let occlusion = (1.0 - material.maps.w * (1.0 - metal_rough.r)) * eye_shade;
         for (var i = 0; i < 4; i++) {
             let light = globals.lights[i];
             if light.kind.x == 1.0 {
@@ -667,6 +801,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // lighting twice. Unmapped primitives follow the original path.
         if has_irradiance && inspection < 7u {
             diffuse = irradiance;
+        }
+        if eye {
+            // The eye light: a soft source above and beside the viewer
+            // whose reflection sits on the cornea, up and across from the
+            // pupil whichever way the eye turns.
+            specular += vec3f(catchlight * material.skin.w * eye_shade);
         }
         color = diffuse * albedo * (1.0 - metallic) + specular * energy;
         // A reflection texture with no irradiance (its spherical polynomial
