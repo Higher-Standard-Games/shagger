@@ -55,9 +55,7 @@ use super::reflection_probe::SpecularProbe;
 use crate::babylon::materials::standard_material::StandardAlphaMode;
 use crate::babylon::materials::standard_material::StandardMaterialParams;
 use crate::babylon::materials::texture::TextureMatrix;
-use crate::loader::model::gltf_model::{
-    AlphaMode, ExtendedSkinStreams, GltfModel, ModelImage, ModelMaterial, ModelPrimitive,
-};
+use crate::loader::model::gltf_model::{AlphaMode, ExtendedSkinStreams, GltfModel, ModelMaterial, ModelPrimitive};
 
 type LightmapUpload<'a> = (&'a [Option<Vec<[f32; 2]>>], &'a wgpu::TextureView, f32);
 use crate::loader::texture::decode_image;
@@ -291,6 +289,23 @@ impl MeshData {
             self.colors.clone()
         }
     }
+}
+
+/// A texture made for built meshes ([`ModelRenderer::add_texture`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub struct ModelTexture(usize);
+
+/// The textures a built mesh's material reads ([`ModelRenderer::upload_mesh`]);
+/// each replaces the material's image of that kind.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct MeshTextures {
+    /// Base colour, in display gamma as glTF stores it.
+    pub base: Option<ModelTexture>,
+    /// A tangent-space normal map.
+    pub normal: Option<ModelTexture>,
+    /// glTF's metallic (blue) and roughness (green) map, with occlusion in
+    /// red when the renderer reads packed occlusion.
+    pub metallic_roughness: Option<ModelTexture>,
 }
 
 /// A buffer of at least `bytes`, kept when big enough: a mesh rewritten each
@@ -870,6 +885,8 @@ pub struct ModelRenderer {
     /// hand weapon), and its images are decoded and stored once. Models are
     /// never removed, so this holds nothing the models do not.
     images: HashMap<Vec<u8>, Option<wgpu::TextureView>>,
+    /// Textures made for built meshes ([`Self::add_texture`]).
+    textures: Vec<wgpu::TextureView>,
     lights: Vec<ModelLight>,
     dynamic: DynamicLightBlock,
     /// World fog, from the next `prepare`.
@@ -1285,6 +1302,7 @@ impl ModelRenderer {
             skin_detail: None,
             models: Vec::new(),
             images: HashMap::new(),
+            textures: Vec::new(),
             lights: Vec::new(),
             dynamic: DynamicLightBlock::default(),
             fog: FogUniforms::default(),
@@ -1608,7 +1626,7 @@ impl ModelRenderer {
         model: &GltfModel,
         mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
     ) -> ModelHandle {
-        self.upload_inner(gpu, model, mode, None, None)
+        self.upload_inner(gpu, model, mode, None, None, HashMap::new())
     }
 
     /// Upload an opt-in rigged model with a second skin stream. Models
@@ -1659,7 +1677,7 @@ impl ModelRenderer {
         {
             return Err("invalid extended skin stream");
         }
-        Ok(self.upload_inner(gpu, model, mode, None, Some(streams)))
+        Ok(self.upload_inner(gpu, model, mode, None, Some(streams), HashMap::new()))
     }
 
     /// Opt-in static diffuse irradiance. UV1 streams correspond to the model's
@@ -1720,7 +1738,7 @@ impl ModelRenderer {
             &atlas.pixels,
         );
         let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(self.upload_inner(gpu, model, mode, Some((uvs, &view, range)), None))
+        Ok(self.upload_inner(gpu, model, mode, Some((uvs, &view, range)), None, HashMap::new()))
     }
 
     fn upload_inner(
@@ -1730,9 +1748,11 @@ impl ModelRenderer {
         mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
         lightmap: Option<LightmapUpload<'_>>,
         extended: Option<&ExtendedSkinStreams>,
+        // Views for image indices that are already textures (built meshes').
+        preset: HashMap<usize, wgpu::TextureView>,
     ) -> ModelHandle {
         let device = &gpu.device;
-        let mut views: HashMap<usize, wgpu::TextureView> = HashMap::new();
+        let mut views = preset;
         let mut materials = Vec::new();
         let fallback = ModelMaterial::default();
         let count = model.materials.len().max(1);
@@ -2017,8 +2037,59 @@ impl ModelRenderer {
         ModelHandle(self.models.len() - 1)
     }
 
+    /// Uploads an RGBA8 image (display gamma, as glTF stores base colour)
+    /// with its mip chain, for built meshes ([`MeshTextures`]). Not SHAG's.
+    pub fn add_texture(&mut self, gpu: &Gpu, image: &Rgba8Image) -> Result<ModelTexture, &'static str> {
+        let limit = gpu.device.limits().max_texture_dimension_2d;
+        if image.width == 0
+            || image.height == 0
+            || (image.width as usize) * (image.height as usize) * 4 != image.pixels.len()
+        {
+            return Err("texture is not width by height RGBA8");
+        }
+        let levels = super::world_renderer::texture_levels(image, limit);
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some("model built texture"),
+            size: wgpu::Extent3d {
+                width: levels[0].width,
+                height: levels[0].height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: levels.len() as u32,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        for (mip_level, level) in levels.iter().enumerate() {
+            gpu.queue.write_texture(
+                wgpu::TexelCopyTextureInfo {
+                    texture: &texture,
+                    mip_level: mip_level as u32,
+                    origin: wgpu::Origin3d::ZERO,
+                    aspect: wgpu::TextureAspect::All,
+                },
+                &level.pixels,
+                wgpu::TexelCopyBufferLayout {
+                    offset: 0,
+                    bytes_per_row: Some(level.width * 4),
+                    rows_per_image: Some(level.height),
+                },
+                wgpu::Extent3d {
+                    width: level.width,
+                    height: level.height,
+                    depth_or_array_layers: 1,
+                },
+            );
+        }
+        self.textures
+            .push(texture.create_view(&wgpu::TextureViewDescriptor::default()));
+        Ok(ModelTexture(self.textures.len() - 1))
+    }
+
     /// Uploads a mesh the program built ([`MeshData`]) with one material
-    /// (its images, if any, in `images`), drawn as `mode` says. The mesh is
+    /// reading `textures` ([`Self::add_texture`]), drawn as `mode` says. The mesh is
     /// primitive 0 of the returned model; [`Self::rewrite_mesh`] replaces
     /// its geometry, of any size, every frame if need be. Vertex colours
     /// take effect on lit unskinned materials; a standard material ignores
@@ -2028,10 +2099,26 @@ impl ModelRenderer {
         gpu: &Gpu,
         mesh: &MeshData,
         material: &ModelMaterial,
-        images: &[ModelImage],
+        textures: MeshTextures,
         mode: ModelMaterialMode,
     ) -> Result<ModelHandle, &'static str> {
         mesh.check()?;
+        let mut preset = HashMap::new();
+        let mut slot = |texture: Option<ModelTexture>| {
+            let view = self.textures.get(texture?.0)?.clone();
+            let index = preset.len();
+            preset.insert(index, view);
+            Some(index)
+        };
+        let material = ModelMaterial {
+            base_color_image: slot(textures.base),
+            normal_image: slot(textures.normal),
+            metallic_roughness_image: slot(textures.metallic_roughness),
+            emissive_image: None,
+            occlusion_image: None,
+            ..material.clone()
+        };
+        let material = &material;
         let (min, max) = position_bounds(&mesh.positions);
         let vertices = mesh.vertices();
         let model = GltfModel {
@@ -2050,11 +2137,11 @@ impl ModelRenderer {
                 skin: None,
             }],
             materials: vec![material.clone()],
-            images: images.to_vec(),
+            images: Vec::new(),
             attachment_points: Default::default(),
             skeleton: Default::default(),
         };
-        let handle = self.upload_inner(gpu, &model, |_| mode, None, None);
+        let handle = self.upload_inner(gpu, &model, |_| mode, None, None, preset);
         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
         let colors = mesh.colors();
         let p = &mut self.models[handle.0].primitives[0];
@@ -3043,7 +3130,13 @@ mod tests {
         };
         // Unlit and added over black: the albedo as it is.
         let handle = renderer
-            .upload_mesh(&gpu, &mesh, &material, &[], ModelMaterialMode::AddedLight)
+            .upload_mesh(
+                &gpu,
+                &mesh,
+                &material,
+                MeshTextures::default(),
+                ModelMaterialMode::AddedLight,
+            )
             .unwrap();
         let draws = [ModelDraw {
             cull: false,
@@ -3135,7 +3228,7 @@ mod tests {
             ..ModelMaterial::default()
         };
         let floor = renderer
-            .upload_mesh(&gpu, &floor, &black, &[], ModelMaterialMode::Lit)
+            .upload_mesh(&gpu, &floor, &black, MeshTextures::default(), ModelMaterialMode::Lit)
             .unwrap();
         // A small quad whose corner normals point out, with an outline.
         let mut card = MeshData::default();
@@ -3150,7 +3243,7 @@ mod tests {
             .map(|p| Vec3::new(p[0], p[1], 0.0).normalize().into())
             .collect();
         let card = renderer
-            .upload_mesh(&gpu, &card, &black, &[], ModelMaterialMode::Lit)
+            .upload_mesh(&gpu, &card, &black, MeshTextures::default(), ModelMaterialMode::Lit)
             .unwrap();
         renderer.set_target_size([32, 32]);
         renderer.set_mirror_texture(&gpu, Some(&mirror));
@@ -3211,7 +3304,7 @@ mod tests {
             ..ModelMaterial::default()
         };
         let handle = renderer
-            .upload_mesh(&gpu, &mesh, &glow, &[], ModelMaterialMode::Lit)
+            .upload_mesh(&gpu, &mesh, &glow, MeshTextures::default(), ModelMaterialMode::Lit)
             .unwrap();
         let mut drawn = |right_handed: bool| {
             renderer.set_right_handed(right_handed);
@@ -3229,6 +3322,64 @@ mod tests {
         let left = drawn(false);
         assert_ne!(left, drawn(true));
         assert_eq!(left, drawn(false));
+    }
+
+    #[test]
+    fn built_meshes_read_textures_made_for_them() {
+        let Ok(gpu) = crate::rendering::gpu::Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        // Four red texels then four green: the sampler repeats and filters,
+        // so read away from the seams.
+        let image = Rgba8Image {
+            width: 8,
+            height: 1,
+            pixels: [[255, 0, 0, 255]; 4]
+                .into_iter()
+                .chain([[0, 255, 0, 255]; 4])
+                .flatten()
+                .collect(),
+        };
+        let texture = renderer.add_texture(&gpu, &image).unwrap();
+        assert!(
+            renderer
+                .add_texture(
+                    &gpu,
+                    &Rgba8Image {
+                        width: 2,
+                        height: 2,
+                        pixels: vec![0; 4]
+                    }
+                )
+                .is_err()
+        );
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 1.0, [1.0, 1.0, 1.0, 1.0]);
+        mesh.uvs = vec![[0.0, 1.0], [1.0, 1.0], [1.0, 0.0], [0.0, 0.0]];
+        let material = ModelMaterial {
+            double_sided: true,
+            ..ModelMaterial::default()
+        };
+        let textures = MeshTextures {
+            base: Some(texture),
+            ..MeshTextures::default()
+        };
+        let handle = renderer
+            .upload_mesh(&gpu, &mesh, &material, textures, ModelMaterialMode::AddedLight)
+            .unwrap();
+        let draws = [ModelDraw {
+            cull: false,
+            ..ModelDraw::new(handle, 0, Mat4::IDENTITY)
+        }];
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[]);
+        let rgba = crate::rendering::offscreen::render_to_rgba(&gpu, 8, 1, wgpu::Color::BLACK, |pass| {
+            renderer.draw_opaque(pass);
+            renderer.draw_blended(pass);
+        });
+        assert!(rgba[8] > 250 && rgba[9] < 5, "{:?}", &rgba[8..12]);
+        assert!(rgba[20] < 5 && rgba[21] > 250, "{:?}", &rgba[20..24]);
     }
 
     #[test]
