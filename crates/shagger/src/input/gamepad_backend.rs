@@ -6,7 +6,9 @@
 //! order, axes 0-1 the left stick and 2-3 the right, down positive. Any
 //! other pad reads with an empty mapping, which `GamepadInput` ignores.
 
-use gilrs::{Axis, Button, Gilrs, MappingSource};
+use std::collections::HashSet;
+
+use gilrs::{Axis, Button, EventType, Gilrs, MappingSource};
 
 use crate::input::gamepad_input::{PadButton, PadState};
 
@@ -35,6 +37,10 @@ const STANDARD_BUTTONS: [Button; 17] = [
 /// (no pad support here), and the pads read as none.
 pub struct GamepadBackend {
     gilrs: Option<Gilrs>,
+    /// Pads gilrs reported disconnected and not connected since. In a
+    /// browser gilrs keeps answering `is_connected` from the last `Gamepad`
+    /// object it read, which stays connected, so the events decide.
+    disconnected: HashSet<usize>,
 }
 
 impl Default for GamepadBackend {
@@ -57,7 +63,10 @@ impl GamepadBackend {
                 None
             }
         };
-        Self { gilrs }
+        Self {
+            gilrs,
+            disconnected: HashSet::new(),
+        }
     }
 
     /// Whether pads can be read at all (`GamepadInput.available`).
@@ -71,10 +80,21 @@ impl GamepadBackend {
         let Some(gilrs) = &mut self.gilrs else {
             return Vec::new();
         };
-        while gilrs.next_event().is_some() {}
+        while let Some(event) = gilrs.next_event() {
+            match event.event {
+                EventType::Disconnected => {
+                    self.disconnected.insert(usize::from(event.id));
+                }
+                EventType::Connected => {
+                    self.disconnected.remove(&usize::from(event.id));
+                }
+                _ => {}
+            }
+        }
+        let disconnected = &self.disconnected;
         gilrs
             .gamepads()
-            .filter(|(_, pad)| pad.is_connected())
+            .filter(|(id, pad)| pad.is_connected() && !disconnected.contains(&usize::from(*id)))
             .map(|(id, pad)| {
                 let standard = pad.mapping_source() != MappingSource::None;
                 let button = |b: Button| {
