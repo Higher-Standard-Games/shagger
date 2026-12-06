@@ -14,7 +14,8 @@
 // results match V8 bit for bit. The notice above covers this file; the rest
 // of the crate is MIT.
 
-//! `sin`, `cos`, `atan2`, `log`, `exp` and `pow` exactly as V8 (12, Node 22) computes them.
+//! `sin`, `cos`, `atan2`, `log` and `exp` exactly as V8 computes them, and
+//! the fdlibm `pow` V8 12 (Node 22) used for `**`.
 //! (The `libm` crate's `log`, `exp` and `pow` are musl's, which differ from V8 in
 //! the last bit.)
 
@@ -792,8 +793,9 @@ fn with_high(x: f64, hi: i32) -> f64 {
     from_words(hi, low(x))
 }
 
-/// `__ieee754_pow` as V8 12 has it (`base::ieee754::pow`), which `**` and
-/// `Math.pow` call.
+/// `__ieee754_pow` as V8 has it (`base::ieee754::legacy::pow`): what `**`
+/// and `Math.pow` were up to V8 12 (Node 22), and are with
+/// `--no-use-std-math-pow`. Newer V8 calls the C library ([`crate::js::js_pow`]).
 #[must_use]
 #[allow(clippy::too_many_lines, clippy::many_single_char_names, clippy::similar_names)]
 pub fn pow(x: f64, y: f64) -> f64 {

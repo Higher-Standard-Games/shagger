@@ -9,7 +9,7 @@
 // SHAG submodule, or `git -C <wash-fps> archive <pinned commit> | tar -x -C ...`).
 // Set WASHOI_MAPS to a folder of the shipped BSPs to also regenerate the
 // movement, render and shader vectors from the shipped maps and packages.
-// Needs Node 22.18+ (TypeScript type stripping). Writes into crates/*/tests/golden/.
+// Needs Node 24, as SHAG pins (`**` differs on Node 22). Writes into crates/*/tests/golden/.
 // Commit the output together with the SHAG commit it was made from.
 import { execFileSync } from "node:child_process";
 import { writeFileSync } from "node:fs";

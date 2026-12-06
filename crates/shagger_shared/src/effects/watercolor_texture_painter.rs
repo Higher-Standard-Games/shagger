@@ -24,8 +24,8 @@
 //!
 //! The TypeScript keeps every field in a `Float32Array`; so do these `Vec<f32>`,
 //! and every value is worked out in f64 and rounded on store as there, so the
-//! output matches V8 byte for byte (`tests/watercolor_golden.rs`). `exp`,
-//! `log` and `**` are V8's fdlibm ports (`js_exp`, `js_log`, `js_pow`).
+//! output matches V8 byte for byte (`tests/watercolor_golden.rs`). `exp` and
+//! `log` are V8's fdlibm ports (`js_exp`, `js_log`), `**` is `js_pow`.
 
 use crate::js::{js_cos, js_exp, js_log, js_max, js_min, js_pow, js_round, js_sin, to_int32};
 
