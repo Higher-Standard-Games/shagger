@@ -1,6 +1,7 @@
 //! Quake 3 and Warsow maps (SHAG `src/engine/loader/bsp`).
 
 pub mod ambient_entity_handlers;
+pub mod bsp_caster_shadow_plugin;
 pub mod bsp_lighting_profile;
 pub mod bsp_loader;
 pub mod entity_keys;

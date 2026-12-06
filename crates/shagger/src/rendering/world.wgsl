@@ -47,6 +47,20 @@ struct Globals {
     wash_scale: vec4f,
     // The see-through's cut (see_cut below).
     see: SeeCut,
+    // The caster shadows (caster_shadow below).
+    caster: CasterShadow,
+};
+
+// BspCasterShadowPlugin (SHAG, MIT): the map's view-projection; x strength,
+// y bias in depth units, z one texel, w softness in texels; x cloud
+// darkness, y 1 / cloud size, zw cloud drift; the sun's direction and w the
+// relief; x pixel size, yz the cloud edge band, w 1 when on.
+struct CasterShadow {
+    matrix: mat4x4f,
+    params: vec4f,
+    cloud: vec4f,
+    sun: vec4f,
+    pixel: vec4f,
 };
 
 // SeeThroughPlugin (SHAG, MIT): target xyz and its distance from the eye;
@@ -68,6 +82,9 @@ struct SeeCut {
 @group(0) @binding(3) var lightmap_sampler: sampler;
 // The scene depth behind soft particles, copied after the opaque pass.
 @group(2) @binding(0) var soft_depth: texture_depth_2d;
+// The caster shadow map (depth along the sun, 1 where nothing casts).
+@group(3) @binding(0) var caster_shadow_map: texture_2d<f32>;
+@group(3) @binding(1) var caster_shadow_sampler: sampler;
 @group(1) @binding(0) var base_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
 
@@ -299,7 +316,15 @@ fn dynamic_specular(position: vec3f, n: vec3f, v: vec3f, glossiness: f32) -> vec
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     // Decided first, discarded last: after every texture sample (uniform control flow)
     let cut = see_cut(in.clip.xy, in.world_position);
-    let color = soft_particle(in, environment(in, front, shade(in, front)));
+    var color = soft_particle(in, environment(in, front, shade(in, front)));
+    // The caster shadows on the lightmapped surfaces (not the glow overlays)
+    let overlay = material.params.z > 3.5 && material.params.z < 4.5;
+    if (globals.caster.pixel.w > 0.5 && in.lightmapped > 0.5 && !overlay) {
+        let shadow = caster_shadow(in, front);
+        // Babylon's StandardMaterial darkens its display-space colour; the PBR one its linear colour
+        let k = select(pow(shadow, 2.2), shadow, material.surface.z > 0.5);
+        color = vec4f(color.rgb * k, color.a);
+    }
     if (cut) {
         discard;
     }
@@ -588,4 +613,67 @@ fn see_cut(position: vec2f, world: vec3f) -> bool {
         rim = 1.0 - (1.0 - rim) * f * (1.0 - s.mode.y);
     }
     return f > 0.0 && rim < see_bayer(frag);
+}
+
+// BspCasterShadowPlugin (SHAG, MIT): the factor a lightmapped surface's
+// colour takes from the caster shadow map (four taps), the relief of its
+// normal map towards the sun and the drifting cloud shadows. The map's UV
+// has v down (wgpu's rows) where SHAG's has v up.
+fn cs_hash(p: vec2f) -> f32 {
+    return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+}
+
+fn cs_noise(p: vec2f) -> f32 {
+    let i = floor(p);
+    var f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(cs_hash(i), cs_hash(i + vec2f(1.0, 0.0)), f.x), mix(cs_hash(i + vec2f(0.0, 1.0)), cs_hash(i + vec2f(1.0, 1.0)), f.x), f.y);
+}
+
+fn caster_shadow(in: VertexOut, front: bool) -> f32 {
+    let c = globals.caster;
+    let world = in.world_position;
+    // normalW as shade() bends it, and the surface's own normal
+    var geom = normalize(in.normal);
+    var n = geom;
+    if (material.surface.x > 0.5) {
+        let bump = textureSampleLevel(normal_texture, base_sampler, in.uv0, 0.0).xyz;
+        let tbn = mat3x3f(in.tbn0, in.tbn1, in.normal);
+        n = normalize(tbn * (bump * 2.0 - 1.0));
+    }
+    if (!front) { n = -n; }
+    var k = 1.0;
+    // Pixel shadows: look the shadow up at the middle of the world pixel cell this point is in
+    let px = c.pixel.x;
+    let cell = (floor((world - n * 0.01 * px) / max(px, 1e-4)) + 0.5) * px;
+    let pos = select(world, cell, px > 0.0);
+    let clip = c.matrix * vec4f(pos, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z - c.params.y;
+    let step = c.params.z * c.params.w;
+    var shadow = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let offset = vec2f(select(-0.5, 0.5, (i & 1) == 1), select(-0.5, 0.5, (i & 2) == 2)) * step;
+        let caster = textureSampleLevel(caster_shadow_map, caster_shadow_sampler, uv + offset, 0.0).r;
+        shadow += select(0.0, 0.25, depth > caster);
+    }
+    let inside = uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0;
+    k *= 1.0 - c.params.x * select(0.0, shadow, inside);
+    if (c.sun.w > 0.0) {
+        let l = -normalize(c.sun.xyz);
+        let bumped = 0.35 + 0.65 * max(dot(n, l), 0.0) + 0.3 * n.y;
+        let flat_ = 0.35 + 0.65 * max(dot(geom, l), 0.0) + 0.3 * geom.y;
+        let relief = clamp(bumped / max(flat_, 0.05), 0.4, 1.8);
+        k *= mix(1.0, relief, c.sun.w);
+    }
+    if (c.cloud.x > 0.0) {
+        let sun = c.sun.xyz;
+        var ground = world.xz - sun.xz * (world.y / min(sun.y, -0.05));
+        if (px > 0.0) { ground = (floor(ground / px) + 0.5) * px; }
+        let q = ground * c.cloud.y + c.cloud.zw;
+        let noise = cs_noise(q) * 0.55 + cs_noise(q * 2.03 + 17.0) * 0.3 + cs_noise(q * 4.1 + 31.0) * 0.15;
+        k *= 1.0 - c.cloud.x * smoothstep(c.pixel.y, c.pixel.z, noise);
+    }
+    return k;
 }

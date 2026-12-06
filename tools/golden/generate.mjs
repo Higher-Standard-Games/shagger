@@ -318,6 +318,15 @@ execFileSync(
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
 
+// --- HD-2D lights over baked light: FlickerLights, SwitchedLights,
+// GridLitMeshes and BspCasterShadowPlugin's numbers on a NullEngine (SHAG
+// needs its node_modules) -----------------------------------------------------
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "lights.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);
+
 // --- HD-2D sprites: LitSprite, LitSpriteBatch, ScatterSprites on a NullEngine
 // (imports SHAG's BspManager: SHAG needs its node_modules, jszip and pngjs too) --
 execFileSync(

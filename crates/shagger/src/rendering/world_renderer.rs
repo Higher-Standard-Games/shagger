@@ -52,6 +52,8 @@ use super::world_materials::{
 };
 use crate::babylon::materials::texture::get_texture_matrix;
 use crate::effects::wash_tones_plugin::WashTonesSettings;
+use crate::lighting::caster_shadow_map::CASTER_SHADOW_FORMAT;
+use crate::loader::bsp::bsp_caster_shadow_plugin::{CASTER_SHADOW_ROWS, CasterShadowReceiver};
 use crate::loader::bsp::bsp_lighting_profile::bsp_lighting_profile;
 use crate::loader::bsp::bsp_loader::BspFile;
 use crate::loader::bsp::mesh::lightmaps::bsp_lightmap_array_rgba;
@@ -91,6 +93,9 @@ struct Globals {
     /// The see-through's cut (`SeeThroughPlugin`): see
     /// [`SeeCutUniforms`](super::see_through::SeeCutUniforms).
     see: [[f32; 4]; SEE_CUT_ROWS],
+    /// The caster shadows (`BspCasterShadowPlugin`): see
+    /// [`CasterShadowReceiver`](crate::loader::bsp::bsp_caster_shadow_plugin::CasterShadowReceiver).
+    caster: [[f32; 4]; CASTER_SHADOW_ROWS],
 }
 
 /// `Q3_SOFT_FADE_RATE`: a soft particle fades in over 50 units of depth.
@@ -401,6 +406,11 @@ pub struct WorldRenderer {
     wash: [[f32; 4]; 3],
     /// The see-through's cut, from the next `prepare` (`set_see_through`).
     see: [[f32; 4]; SEE_CUT_ROWS],
+    /// The caster shadows, from the next `prepare` (`set_caster_shadow`).
+    caster: [[f32; 4]; CASTER_SHADOW_ROWS],
+    /// The caster shadow map's layout and binding (a blank texel without one).
+    caster_layout: wgpu::BindGroupLayout,
+    caster_bind_group: wgpu::BindGroup,
     /// Batches another renderer draws (`set_hidden_batches`).
     hidden: Vec<bool>,
     /// Each batch's `func_explosive` brush model, if any.
@@ -711,6 +721,28 @@ impl WorldRenderer {
             }],
         });
         let soft_bind_group = soft_depth_bind_group(gpu, &soft_layout, &soft_depth_texture(gpu, (1, 1)));
+        let caster_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("world caster shadow"),
+            entries: &[
+                wgpu::BindGroupLayoutEntry {
+                    binding: 0,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Float { filterable: false },
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    count: None,
+                },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
+                    count: None,
+                },
+            ],
+        });
+        let caster_bind_group = caster_shadow_bind_group(gpu, &caster_layout, &blank_caster_shadow(gpu));
 
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world globals"),
@@ -1265,7 +1297,12 @@ impl WorldRenderer {
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
             label: Some("world"),
-            bind_group_layouts: &[Some(&globals_layout), Some(&texture_layout), Some(&soft_layout)],
+            bind_group_layouts: &[
+                Some(&globals_layout),
+                Some(&texture_layout),
+                Some(&soft_layout),
+                Some(&caster_layout),
+            ],
             immediate_size: 0,
         });
         let pipeline = |key: &PipelineKey| {
@@ -1372,6 +1409,9 @@ impl WorldRenderer {
             fog: FogUniforms::default(),
             wash: [[0.0; 4]; 3],
             see: [[0.0; 4]; SEE_CUT_ROWS],
+            caster: [[0.0; 4]; CASTER_SHADOW_ROWS],
+            caster_bind_group,
+            caster_layout,
             hidden: Vec::new(),
             brush_models: geometry.batches.iter().map(|b| b.brush_model).collect(),
             disabled: vec![false; geometry.batches.len()],
@@ -1690,6 +1730,26 @@ impl WorldRenderer {
         self.see = cut.map_or([[0.0; 4]; SEE_CUT_ROWS], SeeCutUniforms::rows);
     }
 
+    /// `BspCasterShadowPlugin` on the lightmapped surfaces: darken them by
+    /// the caster shadow map's shadows (and clouds and relief) from the next
+    /// [`prepare`](Self::prepare), or not at all (`None`). Bind the map once
+    /// with [`Self::set_caster_shadow_map`].
+    pub fn set_caster_shadow(&mut self, receiver: Option<&CasterShadowReceiver>) {
+        self.caster = receiver.map_or([[0.0; 4]; CASTER_SHADOW_ROWS], CasterShadowReceiver::rows);
+    }
+
+    /// Binds a caster shadow map's view (`CasterShadowMap::view`), or a blank one.
+    pub fn set_caster_shadow_map(&mut self, gpu: &Gpu, view: Option<&wgpu::TextureView>) {
+        let blank;
+        let view = if let Some(view) = view {
+            view
+        } else {
+            blank = blank_caster_shadow(gpu);
+            &blank
+        };
+        self.caster_bind_group = caster_shadow_bind_group(gpu, &self.caster_layout, view);
+    }
+
     /// Records every surface's triangles of the batches `visible` keeps
     /// with whatever pipeline and groups the caller bound (group 0 and up),
     /// the world's vertex and index buffers set: for passes that draw the
@@ -1723,6 +1783,7 @@ impl WorldRenderer {
             soft: self.soft_params,
             wash: self.wash,
             see: self.see,
+            caster: self.caster,
         };
         gpu.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
@@ -1767,6 +1828,7 @@ impl WorldRenderer {
     fn draw_passes(&self, pass: &mut wgpu::RenderPass<'_>, visible: &[bool], range: std::ops::Range<usize>) {
         pass.set_bind_group(0, &self.globals_bind_group, &[]);
         pass.set_bind_group(2, &self.soft_bind_group, &[]);
+        pass.set_bind_group(3, &self.caster_bind_group, &[]);
         pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
         pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
         let mut current = None;
@@ -1786,6 +1848,59 @@ impl WorldRenderer {
             pass.draw_indexed(pass_.first_index..pass_.first_index + pass_.index_count, 0, 0..1);
         }
     }
+}
+
+/// A 1x1 caster shadow map with nothing in it (depth 1).
+fn blank_caster_shadow(gpu: &Gpu) -> wgpu::TextureView {
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("world caster shadow blank"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: CASTER_SHADOW_FORMAT,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    gpu.queue.write_texture(
+        texture.as_image_copy(),
+        &1.0f32.to_le_bytes(),
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: None,
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 1,
+        },
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+fn caster_shadow_bind_group(gpu: &Gpu, layout: &wgpu::BindGroupLayout, view: &wgpu::TextureView) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("world caster shadow"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: wgpu::BindingResource::TextureView(view),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::Sampler(&gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("world caster shadow"),
+                    ..wgpu::SamplerDescriptor::default()
+                })),
+            },
+        ],
+    })
 }
 
 fn soft_depth_texture(gpu: &Gpu, (width, height): (u32, u32)) -> wgpu::Texture {

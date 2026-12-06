@@ -8,7 +8,9 @@
 // plain value methods on Copy types; a `Matrix` is its sixteen f32 values.
 // The arithmetic and its order are Babylon's (Quaternion,
 // Matrix.ComposeToRef, FromValuesToRef, TransformCoordinates,
-// MultiplyMatricesToArray and Vector3.ProjectToRef from Babylon.js 9.38.1),
+// MultiplyMatricesToArray, Vector3.ProjectToRef, InvertMatrixToArray,
+// Matrix.TransposeToRef and Vector3.TransformNormalFromFloatsToRef from
+// Babylon.js 9.38.1),
 // so results match bit for bit.
 
 //! `Vector3`, as SHAG's physics uses it, and the `Quaternion` and `Matrix`
@@ -242,4 +244,79 @@ pub fn project(v: Vector3, transform: &Matrix, viewport: [f64; 4], half_z: bool)
     ]);
     // The identity world times `transform` is `transform`, value for value.
     transform_coordinates(v, &multiply(transform, &viewport_matrix))
+}
+
+/// `Matrix.invertToRef` (`InvertMatrixToArray`): the cofactors over the
+/// determinant, in f64 from the f32 values, each entry rounded to f32. A
+/// matrix that cannot be inverted (determinant 0) comes back as it is.
+#[must_use]
+#[allow(clippy::cast_possible_truncation, clippy::float_cmp)]
+pub fn invert(source: &Matrix) -> Matrix {
+    let m = source.map(f64::from);
+    let (m00, m01, m02, m03) = (m[0], m[1], m[2], m[3]);
+    let (m10, m11, m12, m13) = (m[4], m[5], m[6], m[7]);
+    let (m20, m21, m22, m23) = (m[8], m[9], m[10], m[11]);
+    let (m30, m31, m32, m33) = (m[12], m[13], m[14], m[15]);
+    let det_22_33 = m22 * m33 - m32 * m23;
+    let det_21_33 = m21 * m33 - m31 * m23;
+    let det_21_32 = m21 * m32 - m31 * m22;
+    let det_20_33 = m20 * m33 - m30 * m23;
+    let det_20_32 = m20 * m32 - m22 * m30;
+    let det_20_31 = m20 * m31 - m30 * m21;
+    let cofact_00 = m11 * det_22_33 - m12 * det_21_33 + m13 * det_21_32;
+    let cofact_01 = -(m10 * det_22_33 - m12 * det_20_33 + m13 * det_20_32);
+    let cofact_02 = m10 * det_21_33 - m11 * det_20_33 + m13 * det_20_31;
+    let cofact_03 = -(m10 * det_21_32 - m11 * det_20_32 + m12 * det_20_31);
+    let det = m00 * cofact_00 + m01 * cofact_01 + m02 * cofact_02 + m03 * cofact_03;
+    if det == 0.0 {
+        return *source;
+    }
+    let det_inv = 1.0 / det;
+    let det_12_33 = m12 * m33 - m32 * m13;
+    let det_11_33 = m11 * m33 - m31 * m13;
+    let det_11_32 = m11 * m32 - m31 * m12;
+    let det_10_33 = m10 * m33 - m30 * m13;
+    let det_10_32 = m10 * m32 - m30 * m12;
+    let det_10_31 = m10 * m31 - m30 * m11;
+    let det_12_23 = m12 * m23 - m22 * m13;
+    let det_11_23 = m11 * m23 - m21 * m13;
+    let det_11_22 = m11 * m22 - m21 * m12;
+    let det_10_23 = m10 * m23 - m20 * m13;
+    let det_10_22 = m10 * m22 - m20 * m12;
+    let det_10_21 = m10 * m21 - m20 * m11;
+    let cofact_10 = -(m01 * det_22_33 - m02 * det_21_33 + m03 * det_21_32);
+    let cofact_11 = m00 * det_22_33 - m02 * det_20_33 + m03 * det_20_32;
+    let cofact_12 = -(m00 * det_21_33 - m01 * det_20_33 + m03 * det_20_31);
+    let cofact_13 = m00 * det_21_32 - m01 * det_20_32 + m02 * det_20_31;
+    let cofact_20 = m01 * det_12_33 - m02 * det_11_33 + m03 * det_11_32;
+    let cofact_21 = -(m00 * det_12_33 - m02 * det_10_33 + m03 * det_10_32);
+    let cofact_22 = m00 * det_11_33 - m01 * det_10_33 + m03 * det_10_31;
+    let cofact_23 = -(m00 * det_11_32 - m01 * det_10_32 + m02 * det_10_31);
+    let cofact_30 = -(m01 * det_12_23 - m02 * det_11_23 + m03 * det_11_22);
+    let cofact_31 = m00 * det_12_23 - m02 * det_10_23 + m03 * det_10_22;
+    let cofact_32 = -(m00 * det_11_23 - m01 * det_10_23 + m03 * det_10_21);
+    let cofact_33 = m00 * det_11_22 - m01 * det_10_22 + m02 * det_10_21;
+    [
+        cofact_00, cofact_10, cofact_20, cofact_30, cofact_01, cofact_11, cofact_21, cofact_31, cofact_02, cofact_12,
+        cofact_22, cofact_32, cofact_03, cofact_13, cofact_23, cofact_33,
+    ]
+    .map(|c| (c * det_inv) as f32)
+}
+
+/// `Matrix.TransposeToRef`.
+#[must_use]
+pub fn transpose(m: &Matrix) -> Matrix {
+    std::array::from_fn(|i| m[(i % 4) * 4 + i / 4])
+}
+
+/// `Vector3.TransformNormalFromFloatsToRef`: the direction times the matrix,
+/// without the translation.
+#[must_use]
+pub fn transform_normal(v: Vector3, m: &Matrix) -> Vector3 {
+    let m = m.map(f64::from);
+    Vector3::new(
+        v.x * m[0] + v.y * m[4] + v.z * m[8],
+        v.x * m[1] + v.y * m[5] + v.z * m[9],
+        v.x * m[2] + v.y * m[6] + v.z * m[10],
+    )
 }

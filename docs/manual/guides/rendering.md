@@ -78,6 +78,14 @@ SHAG's pixel layer is `rendering::pixel_layer`: the game draws chosen models int
 
 SHAG's see-through is `rendering::see_through`. The cut is part of the world's shader (`world.wgsl`, `WorldRenderer::set_see_through`): every world fragment inside the circle round the target, nearer the camera than the target and above its feet, is discarded with an ordered dither on the rim, or only inside the blocker boxes when the game gives them. Because cut fragments never write depth, the depth every later pass reads already has the cut taken out, which SHAG does with `cutDepth`. A ghost pass draws the same cut fragments' distance and rim into a small float target, and the ink pass outlines them over the scene. Models are not cut, and the `cap` setting (painting the insides the cut lays bare in one colour) is not drawn yet: it needs the world's back faces drawn while the cut is on.
 
+### Lights over baked light
+
+SHAG's lamps over a baked map are `lighting::flicker_lights` (fire and torch flicker) and `lighting::switched_lights` (lamps the game turns on and off, warming up and cooling down). Both give `DynamicLight`s for `WorldRenderer::set_dynamic_lights`, which light the lightmapped surfaces as SHAG's point lights do; at most `MAX_DYNAMIC_LIGHTS` (16) reach the shader.
+
+`lighting::caster_shadow_map` is the sun shadow of moving things only (sprites, props): the static shadows are in the lightmaps. Each frame it draws its casters' depth along the sun into an `R32Float` target from an orthographic view round a point, and the world's lightmapped surfaces darken where they are behind a caster (`WorldRenderer::set_caster_shadow` and `set_caster_shadow_map`, SHAG's `BspCasterShadowPlugin`), with soft edges, optional drifting cloud shadow, relief from the bump and a pixel grid. The darkening is applied after the world's own shading and before fog. Models are not receivers.
+
+`lighting::grid_lit_meshes` lights meshes that have no lightmap from the map's light grid, as vertex colours.
+
 ## Offscreen frames
 
 `rendering::offscreen` renders into an `Rgba8Unorm` image and reads it back, for screenshots, the visual parity harness (RUST.md 8.3) and tests. `render_to_rgba` takes a closure that records into the main pass; the `render_hdr_*` variants run the HDR target and image processing, with an overlay or a UI pass on top. `begin_main_pass`, `begin_overlay_pass` and `begin_ui_pass` give a windowed frame the same passes.
