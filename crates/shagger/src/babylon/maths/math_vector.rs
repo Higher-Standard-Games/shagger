@@ -7,8 +7,9 @@
 // Changes: only the methods SHAG's collision code and sprites call, as
 // plain value methods on Copy types; a `Matrix` is its sixteen f32 values.
 // The arithmetic and its order are Babylon's (Quaternion,
-// Matrix.ComposeToRef, FromValuesToRef and TransformCoordinates from
-// Babylon.js 9.38.1), so results match bit for bit.
+// Matrix.ComposeToRef, FromValuesToRef, TransformCoordinates,
+// MultiplyMatricesToArray and Vector3.ProjectToRef from Babylon.js 9.38.1),
+// so results match bit for bit.
 
 //! `Vector3`, as SHAG's physics uses it, and the `Quaternion` and `Matrix`
 //! helpers its sprites use.
@@ -193,4 +194,52 @@ pub fn transform_coordinates(v: Vector3, m: &Matrix) -> Vector3 {
     let rz = v.x * m[2] + v.y * m[6] + v.z * m[10] + m[14];
     let rw = 1.0 / (v.x * m[3] + v.y * m[7] + v.z * m[11] + m[15]);
     Vector3::new(rx * rw, ry * rw, rz * rw)
+}
+
+/// `MultiplyMatricesToArray(a, b)`: `a` times `b` in Babylon's row-vector
+/// order, each sum of four f64 products rounded to f32 as the store rounds it.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn multiply(a: &Matrix, b: &Matrix) -> Matrix {
+    let m = a.map(f64::from);
+    let o = b.map(f64::from);
+    let mut out = [0.0f32; 16];
+    for row in 0..4 {
+        for col in 0..4 {
+            let r = row * 4;
+            out[r + col] =
+                (m[r] * o[col] + m[r + 1] * o[4 + col] + m[r + 2] * o[8 + col] + m[r + 3] * o[12 + col]) as f32;
+        }
+    }
+    out
+}
+
+/// `Vector3.ProjectToRef(vector, Matrix.Identity, transform, viewport)`:
+/// the point on screen, in pixels from the viewport's top left (`x`, `y`)
+/// and depth (`z`). `half_z` is the engine's `isNDCHalfZRange` (true for
+/// SHAGGER's 0..1 depth).
+#[must_use]
+pub fn project(v: Vector3, transform: &Matrix, viewport: [f64; 4], half_z: bool) -> Vector3 {
+    let [cx, cy, cw, ch] = viewport;
+    let (z_scale, z_offset) = if half_z { (1.0, 0.0) } else { (0.5, 0.5) };
+    let viewport_matrix = from_values([
+        cw / 2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        -ch / 2.0,
+        0.0,
+        0.0,
+        0.0,
+        0.0,
+        z_scale,
+        0.0,
+        cx + cw / 2.0,
+        ch / 2.0 + cy,
+        z_offset,
+        1.0,
+    ]);
+    // The identity world times `transform` is `transform`, value for value.
+    transform_coordinates(v, &multiply(transform, &viewport_matrix))
 }

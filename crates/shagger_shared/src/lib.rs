@@ -19,6 +19,7 @@ pub mod movement;
 pub mod net;
 pub mod network;
 pub mod physics;
+pub mod rendering;
 pub mod server;
 pub mod settings;
 pub mod spread_utils;

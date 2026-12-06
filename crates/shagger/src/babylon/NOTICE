@@ -35,7 +35,8 @@ Ported files, with the Babylon.js source each came from and its version:
     Matrix.ComposeToRef, Matrix.FromValuesToRef and
     Vector3.TransformCoordinatesFromFloatsToRef, with the matrix held as
     f32 as Babylon's Float32Array holds it: the sprites' world and shadow
-    matrices.
+    matrices. MultiplyMatricesToArray and Vector3.ProjectToRef (9.38.1): the
+    see-through's circle on screen.
 
   materials/texture.rs
     from packages/dev/core/src/Materials/Textures/texture.ts (Texture),

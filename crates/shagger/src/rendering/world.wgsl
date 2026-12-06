@@ -45,6 +45,21 @@ struct Globals {
     wash_shape: vec4f,
     // x: 1 / blotch, y: 1 when on, z: 1 when lightmapped surfaces keep their light
     wash_scale: vec4f,
+    // The see-through's cut (see_cut below).
+    see: SeeCut,
+};
+
+// SeeThroughPlugin (SHAG, MIT): target xyz and its distance from the eye;
+// circle centre (pixels, origin bottom left), radius, and the render height;
+// x lift, y margin, z rim softness, w 1 when on; x 1 for blocker boxes only,
+// y share of their fragments kept; then the boxes, min xyz with the fade,
+// max xyz.
+struct SeeCut {
+    aim: vec4f,
+    circle: vec4f,
+    params: vec4f,
+    mode: vec4f,
+    boxes: array<vec4f, 16>,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -282,7 +297,12 @@ fn dynamic_specular(position: vec3f, n: vec3f, v: vec3f, glossiness: f32) -> vec
 // World fog over the shaded surface (AtmosphericFogPlugin).
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
+    // Decided first, discarded last: after every texture sample (uniform control flow)
+    let cut = see_cut(in.clip.xy, in.world_position);
     let color = soft_particle(in, environment(in, front, shade(in, front)));
+    if (cut) {
+        discard;
+    }
     let fogged = atm_fog_apply(globals.fog, color.rgb, in.world_position, globals.eye.xyz, material.fog.x, false);
     if (material.fog.y > 0.5) {
         // A ShaderMaterial's display colour, fogged in display space and
@@ -527,4 +547,45 @@ fn wash_tones(color: vec3f, light: vec3f, position: vec3f) -> vec3f {
     let t2 = smoothstep(globals.wash_shape.y - globals.wash_shape.z, globals.wash_shape.y + globals.wash_shape.z, x);
     let tone = mix(mix(globals.wash_tones.x, globals.wash_tones.y, t1), globals.wash_tones.z, t2);
     return color * (tone / clamp(lit, 1e-3, 1.0));
+}
+
+// SeeThroughPlugin's fragment code (SHAG, MIT): inside the circle, nearer
+// the camera than the target by the margin and higher than its feet by the
+// lift, a fragment is cut, with an ordered dither softening the rim. With
+// blocker boxes, only what is inside one, by its fade, and a share kept.
+fn see_bayer(p: vec2f) -> f32 {
+    let x = i32(p.x) % 4;
+    let y = i32(p.y) % 4;
+    var m = array<f32, 16>(0.0, 8.0, 2.0, 10.0, 12.0, 4.0, 14.0, 6.0, 3.0, 11.0, 1.0, 9.0, 15.0, 7.0, 13.0, 5.0);
+    return (m[x + y * 4] + 0.5) / 16.0;
+}
+
+fn see_in_box(p: vec3f, a: vec4f, b: vec4f) -> f32 {
+    if (all(p >= a.xyz) && all(p <= b.xyz)) {
+        return a.w;
+    }
+    return 0.0;
+}
+
+fn see_cut(position: vec2f, world: vec3f) -> bool {
+    let s = globals.see;
+    if (s.params.w < 0.5) {
+        return false;
+    }
+    // Fragment position with the origin at the bottom left, as the circle is given
+    let frag = vec2f(position.x, s.circle.w - position.y);
+    let r = length((frag - s.circle.xy) / max(s.circle.z, 1.0));
+    if (r >= 1.0 || world.y < s.aim.y + s.params.x || distance(world, globals.eye.xyz) > s.aim.w - s.params.y) {
+        return false;
+    }
+    var rim = smoothstep(1.0 - s.params.z, 1.0, r);
+    var f = 1.0;
+    if (s.mode.x > 0.5) {
+        f = 0.0;
+        for (var i = 0; i < 8; i++) {
+            f = max(f, see_in_box(world, s.boxes[i * 2], s.boxes[i * 2 + 1]));
+        }
+        rim = 1.0 - (1.0 - rim) * f * (1.0 - s.mode.y);
+    }
+    return f > 0.0 && rim < see_bayer(frag);
 }
