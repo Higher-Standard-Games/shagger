@@ -9,7 +9,7 @@ node tools/golden/generate.mjs <path to a SHAG checkout> [<path to wash-fps-rust
 cargo test --workspace
 ```
 
-- **Node 22.18 or later**, for TypeScript type stripping. The scripts import SHAG's `.ts` files directly through `tools/golden/ts-register.mjs`.
+- **Node 24**, as SHAG pins it (`.nvmrc`); type stripping needs 22.18 or later, and `**` differs before 24. The scripts import SHAG's `.ts` files directly through `tools/golden/ts-register.mjs`.
 - **The SHAG checkout needs its dependencies** (`npm ci` in it): the collision and player model scripts import Babylon from SHAG's `node_modules`.
 - **wash-fps-rust** receives Washoi's own vectors (its snapshot events and movement). It defaults to `../wash-fps-rust` next to the shagger checkout. The movement vectors run wash-fps's own simulation, so wash-fps must be checked out at `<shag>/src/games/fps`, as SHAG's submodule.
 - **`WASHOI_MAPS`**, when set to a folder of the shipped BSPs, also regenerates the vectors taken from the shipped maps and packages (movement on the maps, rendering, shaders, KTX, stage evaluation, autosprites, skyboxes, PVS, pickups). wash-fps-rust's `tools/fetch_maps.sh` fills such a folder from the published data. Without it, those files are left as they are.

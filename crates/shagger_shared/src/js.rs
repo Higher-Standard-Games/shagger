@@ -402,10 +402,28 @@ pub fn js_exp(x: f64) -> f64 {
     crate::fdlibm::exp(x)
 }
 
-/// `Math.pow` and `**`: V8's fdlibm port, as [`js_sin`].
+/// `Math.pow` and `**` as V8 13 (Node 24, current Chrome) computes them
+/// (`v8::internal::math::pow`): the spec's special cases, `x * x` for an
+/// exponent of 2 and `sqrt` for 0.5, and the platform's `pow` otherwise.
+/// V8 calls the C library's `pow` there, as `f64::powf` does, so the result
+/// is the platform's (glibc's on Linux) in both. V8 12 (Node 22) used fdlibm
+/// instead ([`crate::fdlibm::pow`]).
 #[must_use]
 pub fn js_pow(x: f64, y: f64) -> f64 {
-    crate::fdlibm::pow(x, y)
+    if y.is_nan() || (y.is_infinite() && (x == 1.0 || x == -1.0)) {
+        return f64::NAN;
+    }
+    if y == 2.0 {
+        return x * x;
+    }
+    if y == 0.5 {
+        return if x.is_infinite() {
+            f64::INFINITY
+        } else {
+            (x + 0.0).sqrt()
+        };
+    }
+    x.powf(y)
 }
 
 /// `Math.atan2`: V8's fdlibm port, as [`js_sin`].
