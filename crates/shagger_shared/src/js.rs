@@ -390,6 +390,12 @@ pub fn js_cos(x: f64) -> f64 {
     crate::fdlibm::cos(x)
 }
 
+/// `Math.tan`: V8's fdlibm port, as [`js_sin`].
+#[must_use]
+pub fn js_tan(x: f64) -> f64 {
+    crate::fdlibm::tan(x)
+}
+
 /// `Math.log`: V8's fdlibm port, as [`js_sin`].
 #[must_use]
 pub fn js_log(x: f64) -> f64 {

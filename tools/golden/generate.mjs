@@ -301,6 +301,14 @@ execFileSync(
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
 
+// --- HD-2D full-screen passes: grade profiles and the diorama, cone light,
+// Kuwahara and ink uniforms on a NullEngine (SHAG needs its node_modules) ------
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "diorama.mjs", shag, resolve(root, "crates/shagger_shared/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);
+
 // --- HD-2D sprites: LitSprite, LitSpriteBatch, ScatterSprites on a NullEngine
 // (imports SHAG's BspManager: SHAG needs its node_modules, jszip and pngjs too) --
 execFileSync(

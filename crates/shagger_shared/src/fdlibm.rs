@@ -437,6 +437,88 @@ pub fn sin(x: f64) -> f64 {
     }
 }
 
+const T: [f64; 13] = [
+    3.333_333_333_333_340_919_86e-01,
+    1.333_333_333_332_012_426_99e-01,
+    5.396_825_397_622_605_213_77e-02,
+    2.186_948_829_485_954_245_99e-02,
+    8.863_239_823_599_300_057_37e-03,
+    3.592_079_107_591_312_353_56e-03,
+    1.456_209_454_325_290_255_16e-03,
+    5.880_412_408_202_640_968_74e-04,
+    2.464_631_348_184_699_068_12e-04,
+    7.817_944_429_395_570_923_00e-05,
+    7.140_724_913_826_081_903_05e-05,
+    -1.855_863_748_552_754_566_54e-05,
+    2.590_730_518_636_337_128_84e-05,
+];
+const PIO4: f64 = 7.853_981_633_974_482_789_99e-01;
+const PIO4_LO: f64 = 3.061_616_997_868_383_017_93e-17;
+
+/// `-1 / (x + y)` with `w = x + y` and `r` its tail, carefully.
+fn minus_inverse(x: f64, r: f64, w: f64) -> f64 {
+    let z = with_low(w, 0);
+    let v = r - (z - x);
+    let a = -1.0 / w;
+    let t = with_low(a, 0);
+    let s = 1.0 + t * z;
+    t + a * (s + t * v)
+}
+
+/// `__kernel_tan` on [-pi/4, pi/4]: tan(x + y) when `iy` is 1, -1/tan when -1.
+fn kernel_tan(mut x: f64, mut y: f64, iy: i32) -> f64 {
+    let hx = high(x);
+    let ix = hx & 0x7fff_ffff;
+    if ix < 0x3e30_0000 && x as i32 == 0 {
+        if (ix as u32 | low(x)) | (iy + 1) as u32 == 0 {
+            return 1.0 / x.abs();
+        }
+        if iy == 1 {
+            return x;
+        }
+        let w = x + y;
+        return minus_inverse(x, y, w);
+    }
+    let big = ix >= 0x3fe5_9428;
+    if big {
+        if hx < 0 {
+            x = -x;
+            y = -y;
+        }
+        let z = PIO4 - x;
+        let w = PIO4_LO - y;
+        x = z + w;
+        y = 0.0;
+    }
+    let z = x * x;
+    let w = z * z;
+    let mut r = T[1] + w * (T[3] + w * (T[5] + w * (T[7] + w * (T[9] + w * T[11]))));
+    let v = z * (T[2] + w * (T[4] + w * (T[6] + w * (T[8] + w * (T[10] + w * T[12])))));
+    let s = z * x;
+    r = y + z * (s * (r + v) + y);
+    r += T[0] * s;
+    let w = x + r;
+    if big {
+        let v = f64::from(iy);
+        return f64::from(1 - ((hx >> 30) & 2)) * (v - 2.0 * (x - (w * w / (w + v) - r)));
+    }
+    if iy == 1 { w } else { minus_inverse(x, r, w) }
+}
+
+/// `Math.tan`.
+#[must_use]
+pub fn tan(x: f64) -> f64 {
+    let ix = high(x) & 0x7fff_ffff;
+    if ix <= 0x3fe9_21fb {
+        return kernel_tan(x, 0.0, 1);
+    }
+    if ix >= 0x7ff0_0000 {
+        return x - x;
+    }
+    let (n, y0, y1) = rem_pio2(x);
+    kernel_tan(y0, y1, 1 - ((n & 1) << 1))
+}
+
 /// `Math.cos`.
 #[must_use]
 pub fn cos(x: f64) -> f64 {

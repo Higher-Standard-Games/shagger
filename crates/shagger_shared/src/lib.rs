@@ -13,6 +13,7 @@ pub mod entities;
 pub mod fdlibm;
 pub mod js;
 pub mod json;
+pub mod lighting;
 pub mod math_random;
 pub mod movement;
 pub mod net;

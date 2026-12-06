@@ -44,6 +44,7 @@
 
 use bytemuck::{Pod, Zeroable};
 
+use super::post_pass::fullscreen_pass;
 use crate::rendering::camera::Camera;
 use crate::rendering::gpu::Gpu;
 use crate::rendering::hdr_target::{HDR_FORMAT, HdrTarget};
@@ -275,34 +276,6 @@ impl WatercolorPostProcess {
         r.encode(gpu, encoder, hdr);
         r.targets.as_ref().map(|t| &t.output)
     }
-}
-
-fn fullscreen_pass(
-    encoder: &mut wgpu::CommandEncoder,
-    label: &str,
-    target: &wgpu::TextureView,
-    pipeline: &wgpu::RenderPipeline,
-    bind_group: &wgpu::BindGroup,
-) {
-    let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
-        label: Some(label),
-        color_attachments: &[Some(wgpu::RenderPassColorAttachment {
-            view: target,
-            depth_slice: None,
-            resolve_target: None,
-            ops: wgpu::Operations {
-                load: wgpu::LoadOp::Clear(wgpu::Color::TRANSPARENT),
-                store: wgpu::StoreOp::Store,
-            },
-        })],
-        depth_stencil_attachment: None,
-        timestamp_writes: None,
-        occlusion_query_set: None,
-        multiview_mask: None,
-    });
-    pass.set_pipeline(pipeline);
-    pass.set_bind_group(0, bind_group, &[]);
-    pass.draw(0..3, 0..1);
 }
 
 impl Resources {

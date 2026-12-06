@@ -68,6 +68,10 @@ Differences from SHAG: the pass reads the scene's own depth buffer (Babylon rend
 
 HD-2D pixel sprites (`sprites`) draw with their own pipelines over the scene's depth: the cut-out sprites with the opaque world, their planar shadows and glows with the blended surfaces. [Game modules](./game-modules.md#drawing-sprites) covers the API. `WorldRenderer::set_image_sampling(ImageSampling::NearestTexels)` (`rendering::texture_sampling`, SHAG's `TextureSampling`) samples the world's image textures nearest, for the picmipped pixel look; lightmaps keep their filtering.
 
+## HD-2D passes
+
+SHAG's diorama (tilt-shift depth of field, mist, height haze, grade, mood grade with lookup tables, vignette, spotlight, shade field, grain and the pixel cone light), Kuwahara and ink passes are `effects::diorama_post_process`, `effects::kuwahara_post_process` and `effects::ink_post_process`. They run between the scene and image processing, as the watercolour does; [Game modules](./game-modules.md#full-screen-passes) shows the chain. Their depth is `effects::view_depth::ViewDepth`: the scene's depth buffer turned into camera-space Z (0 where nothing was drawn) in a full-float target, which stands in for the Babylon `DepthRenderer` SHAG renders. Surfaces that do not write depth are left out of it, as SHAG leaves blended meshes out.
+
 ## Offscreen frames
 
 `rendering::offscreen` renders into an `Rgba8Unorm` image and reads it back, for screenshots, the visual parity harness (RUST.md 8.3) and tests. `render_to_rgba` takes a closure that records into the main pass; the `render_hdr_*` variants run the HDR target and image processing, with an overlay or a UI pass on top. `begin_main_pass`, `begin_overlay_pass` and `begin_ui_pass` give a windowed frame the same passes.

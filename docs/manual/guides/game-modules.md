@@ -26,6 +26,11 @@ SHAGGER ports them wave by wave. This page lists what is ported, where it lives 
 | `sprites/SpriteGlow.ts` | `sprites::sprite_glow`, `sprite.wgsl` | Bit for bit with V8 on the CPU side. |
 | `sprites/ScatterSprites.ts` | `sprites::scatter_sprites`, `scatter_sprites.wgsl` | No observer: call `before_render(light_at)` once a frame and `prepare(.., time)` with the clock. Never culled. Bit for bit with V8 on the CPU side. |
 | `sprites/SpriteMaterials.ts` | `sprites::sprite_materials` | One set of wgpu pipelines (`SpritePipelines`) for sprites, shadows, glows and scatter; `SpriteSheetTexture` and `SpriteDrawList`. |
+| `effects/DioramaPostProcess.ts` | `effects::diorama_post_process` (numbers: `shagger_shared::effects::diorama_post_process`) | `apply` runs over a `PassInput` and returns its colour; `focusDistance` and `extraDepth` are `apply` arguments; `lut_textures` and `shade_map` are fields. Depth comes from `ViewDepth` (the scene's depth buffer as camera-space Z). `refresh` is not needed. Uniforms bit for bit with V8. |
+| `effects/GradeProfiles.ts` | `shagger_shared::effects::grade_profiles` | `GradeMixer` (`define`, `push`, `pop`, `set_zones`, `update`), `blend`, `lut_strip`. Bit for bit with V8, including a SHAG quirk: a profile's lift, gamma, gain and tint lerp the running result rather than adding to neutral (the neutral and the result share one array there). |
+| `lighting/PixelConeLight.ts` | `lighting::pixel_cone_light` (numbers: `shagger_shared::lighting::pixel_cone_light`) | `CONE_LIGHT_WGSL` is appended to the diorama shader; the diorama's `settings_mut().cone` is the lamp. Uniforms bit for bit with V8. |
+| `effects/KuwaharaPostProcess.ts` | `effects::kuwahara_post_process` | No attach and detach: `apply` returns `None` while the settings leave it off. |
+| `effects/InkPostProcess.ts` | `effects::ink_post_process` (numbers: `shagger_shared::effects::ink_post_process`) | The depths come in `InkDepths` (usually the diorama's `depth_map()`); the marked meshes' depth is a texture the game draws, not a mesh filter. Uniforms bit for bit with V8. |
 | `rendering/TextureSampling.ts` | `rendering::texture_sampling` | The world's image textures only: `WorldRenderer::set_image_sampling` swaps between two bind groups per surface. |
 
 `babylon::cameras::arc_rotate_camera` is the part of Babylon's `ArcRotateCamera` the rigs need: the angles, limits, `setTarget`, the view and a picking ray. `to_camera()` hands it to the renderer's `Camera`.
@@ -36,9 +41,30 @@ A game makes one `SpritePipelines` for its HDR format, one `SpriteSheetTexture` 
 
 The sprite shader is Babylon's `StandardMaterial` with lighting off as the sprites use it: the art cut out at half alpha, times the sprite's light clamped to 0..1. Scene fog is not applied to sprites. `FilteredRenderList` (a Babylon render-list workaround) and `WorldVertex` (a vertex shader for water, ground light and the see-through ghost) come with the passes that use them.
 
+### Full-screen passes
+
+The HD-2D passes run over the HDR scene before image processing, each taking the previous one's colour. A game chains them in SHAG's order and hands the last colour to `resolve_through`:
+
+```rust
+let input = PassInput::scene(&hdr, &camera);
+let mut colour = diorama.apply(&gpu, &mut encoder, input, focus_distance, None);
+if let Some(c) = kuwahara.apply(&gpu, &mut encoder, input.with_source(colour.unwrap_or(&hdr.color))) {
+    colour = Some(c);
+}
+let depths = InkDepths { depth: diorama.depth_map(), ..InkDepths::default() };
+if let Some(c) = ink.apply(&gpu, &mut encoder, input.with_source(colour.unwrap_or(&hdr.color)), depths) {
+    colour = Some(c);
+}
+hdr.resolve_through(&gpu, &mut encoder, &post, &config, colour, &output);
+```
+
+Each pass owns its target, so the colours stay borrowed from the passes until the frame is encoded. The mood grade is `GradeMixer::update` each frame, put into the diorama's `settings_mut().grade`.
+
 The modules that a headless simulation may run (random numbers, colours, walking, tiles, cars) live in `shagger_shared` and are re-exported by `shagger` at their engine paths, as the collision sweep is.
 
 ## Golden vectors
+
+`tools/golden/diorama.mjs` runs SHAG's `GradeMixer` over scripted pushes, pops, zones and fades, `blend`, `lutStrip`, and the `onApply` of the diorama (with the cone light), Kuwahara and ink passes on a NullEngine with a recording effect, and `crates/shagger_shared/tests/diorama_golden.rs` checks every grade and uniform bit for bit (and `Math.tan`, now `js_tan`). GPU tests in the three pass modules check the shaders validate and draw on a real adapter.
 
 `tools/golden/sprites.mjs` runs SHAG's `fitSpriteLight`, `LitSprite`, `LitSpriteBatch` and `ScatterSprites` on a Babylon NullEngine, with scripted light grid, occlusion and `Math.random` answers, and `crates/shagger/tests/sprites_golden.rs` checks every light, matrix, edge value, shadow corner, glow quad and buffer, bit for bit. GPU tests in `sprites::sprite_materials` draw the sprites, shadows, glows, batches and scatter on a real adapter.
 
@@ -46,4 +72,4 @@ The modules that a headless simulation may run (random numbers, colours, walking
 
 ## Not ported yet
 
-The rest of the HD-2D look (full-screen passes, lights over baked light), day and night lighting, the effects, sprite stacks and rig figures, the pixel UI pieces, and generated sound and music. SHAG's command-line tools (`pixelgen`, `blockmap`, `paint`) stay in TypeScript: they make assets offline.
+The rest of the HD-2D look (the pixel layer, see-through, lights over baked light), day and night lighting, the effects, sprite stacks and rig figures, the pixel UI pieces, and generated sound and music. SHAG's command-line tools (`pixelgen`, `blockmap`, `paint`) stay in TypeScript: they make assets offline.
