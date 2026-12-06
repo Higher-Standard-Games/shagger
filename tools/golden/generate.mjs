@@ -300,3 +300,11 @@ execFileSync(
   ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "watercolor.mjs", shag, resolve(root, "crates/shagger_shared/tests/golden"), shagCommit],
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
+
+// --- HD-2D sprites: LitSprite, LitSpriteBatch, ScatterSprites on a NullEngine
+// (imports SHAG's BspManager: SHAG needs its node_modules, jszip and pngjs too) --
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "sprites.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);

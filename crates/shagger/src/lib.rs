@@ -24,6 +24,7 @@ pub mod movement;
 pub mod network;
 pub mod physics;
 pub mod rendering;
+pub mod sprites;
 pub mod ui;
 pub mod viewport;
 pub mod weapon;

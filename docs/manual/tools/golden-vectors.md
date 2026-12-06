@@ -30,6 +30,9 @@ Values are written as IEEE 754 bit patterns in hex, so a test compares exact bit
 | `collision.mjs` | `collision.json` | `shagger/tests/collision_golden.rs` |
 | `movement.mjs`, `movement_maps.mjs` | Washoi's movement vectors | wash-fps-rust |
 | `render_maps.mjs`, `shaders.mjs`, `shader_materials.mjs`, `ktx.mjs`, `stage_evaluation.mjs`, `autosprites.mjs`, `skybox.mjs`, `pvs.mjs`, `pickups.mjs` | vectors from the shipped maps | wash-fps-rust |
+| `game_modules.mjs` | `game_modules.json` | `shagger_shared/tests/game_modules_golden.rs` |
+| `watercolor.mjs` | `watercolor.json` | `shagger_shared/tests/watercolor_golden.rs` |
+| `sprites.mjs` | `sprites.json` (needs `jszip` and `pngjs` in SHAG's `node_modules`) | `shagger/tests/sprites_golden.rs` |
 | `player_model.mts`, `player_model_layers.mts` | `player_model_retarget.json`, `player_model_retarget_skew.json`, `player_model_layers.json` | `shagger/tests/player_model_golden.rs` |
 
 `maps.mjs` builds the synthetic IBSP maps the collision and movement vectors run on, record by record from a seeded random source. `movement_run.mjs` is the shared runner of the movement scripts.

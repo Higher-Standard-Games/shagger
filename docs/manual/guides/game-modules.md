@@ -20,15 +20,30 @@ SHAGGER ports them wave by wave. This page lists what is ported, where it lives 
 | `movement/ArcadeCar.ts` | `shagger_shared::movement::arcade_car` | Bit for bit with V8. |
 | `camera/IsometricCamera.ts` | `camera::isometric_camera` | Drives a `babylon::cameras::ArcRotateCamera` passed to each call. |
 | `camera/SideViewCamera.ts` | `camera::side_view_camera` | As above; `update` takes the view's aspect and `pick` the view's size in render pixels. |
+| `sprites/LitSprite.ts` | `sprites::lit_sprite` | `LitSprite.keepHue`, `gridSource`, `occlusion`, the frame time and `Math.random` come in a `SpriteLightContext`; `bsp_light_grid(bsp)` is `BspManager.getLightingInto`. `set_glow` takes a closure that changes the settings; `clear_glow` is `setGlow(null)`. Bit for bit with V8. |
+| `sprites/LitSpriteBatch.ts` | `sprites::lit_sprite_batch` | Keeps the thin-instance buffers per frame kind; the GPU draws every kind in one call. Bit for bit with V8. |
+| `sprites/SpriteEdgePlugin.ts` | `sprites::sprite_edge_plugin`, `sprite.wgsl` | Part of the sprite shader, its state per instance. |
+| `sprites/SpriteGlow.ts` | `sprites::sprite_glow`, `sprite.wgsl` | Bit for bit with V8 on the CPU side. |
+| `sprites/ScatterSprites.ts` | `sprites::scatter_sprites`, `scatter_sprites.wgsl` | No observer: call `before_render(light_at)` once a frame and `prepare(.., time)` with the clock. Never culled. Bit for bit with V8 on the CPU side. |
+| `sprites/SpriteMaterials.ts` | `sprites::sprite_materials` | One set of wgpu pipelines (`SpritePipelines`) for sprites, shadows, glows and scatter; `SpriteSheetTexture` and `SpriteDrawList`. |
+| `rendering/TextureSampling.ts` | `rendering::texture_sampling` | The world's image textures only: `WorldRenderer::set_image_sampling` swaps between two bind groups per surface. |
 
 `babylon::cameras::arc_rotate_camera` is the part of Babylon's `ArcRotateCamera` the rigs need: the angles, limits, `setTarget`, the view and a picking ray. `to_camera()` hands it to the renderer's `Camera`.
+
+### Drawing sprites
+
+A game makes one `SpritePipelines` for its HDR format, one `SpriteSheetTexture` per sheet image (sampled nearest, as `usePixelSampling` sets, or trilinear for sprites with pixel-art anti-aliasing) and one `SpriteDrawList` per sheet. Each frame it updates the sprites (`update_lighting`, `update`), fills the list (`push_lit_sprite`, `push_batch`), calls `upload` and `SpritePipelines::prepare` with the view-projection, then draws `draw_opaque` with the world's opaque surfaces and `draw_blended` (planar shadows, then glows) with the blended ones. `ScatterSprites` draws itself with the same pipelines.
+
+The sprite shader is Babylon's `StandardMaterial` with lighting off as the sprites use it: the art cut out at half alpha, times the sprite's light clamped to 0..1. Scene fog is not applied to sprites. `FilteredRenderList` (a Babylon render-list workaround) and `WorldVertex` (a vertex shader for water, ground light and the see-through ghost) come with the passes that use them.
 
 The modules that a headless simulation may run (random numbers, colours, walking, tiles, cars) live in `shagger_shared` and are re-exported by `shagger` at their engine paths, as the collision sweep is.
 
 ## Golden vectors
 
+`tools/golden/sprites.mjs` runs SHAG's `fitSpriteLight`, `LitSprite`, `LitSpriteBatch` and `ScatterSprites` on a Babylon NullEngine, with scripted light grid, occlusion and `Math.random` answers, and `crates/shagger/tests/sprites_golden.rs` checks every light, matrix, edge value, shadow corner, glow quad and buffer, bit for bit. GPU tests in `sprites::sprite_materials` draw the sprites, shadows, glows, batches and scatter on a real adapter.
+
 `tools/golden/game_modules.mjs` runs SHAG's own `Random`, `Color`, `ArcadeCar`, `SideWalk`, `GroundPath` (over a synthetic probe) and `GroundWalker` with `TiledCollision` (over synthetic maps through `SweepCollisionBackend`), and `crates/shagger_shared/tests/game_modules_golden.rs` checks the Rust against every number, bit for bit.
 
 ## Not ported yet
 
-The HD-2D look (sprites, full-screen passes, lights over baked light), day and night lighting, the effects, sprite stacks and rig figures, the pixel UI pieces, and generated sound and music. SHAG's command-line tools (`pixelgen`, `blockmap`, `paint`) stay in TypeScript: they make assets offline.
+The rest of the HD-2D look (full-screen passes, lights over baked light), day and night lighting, the effects, sprite stacks and rig figures, the pixel UI pieces, and generated sound and music. SHAG's command-line tools (`pixelgen`, `blockmap`, `paint`) stay in TypeScript: they make assets offline.

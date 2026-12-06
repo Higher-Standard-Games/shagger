@@ -4,11 +4,14 @@
 // (class Vector3), Copyright Babylon.js contributors, licensed under the
 // Apache License 2.0 (see ../LICENSE).
 //
-// Changes: only the methods SHAG's collision code calls, as plain value
-// methods on a Copy struct. The arithmetic and its order are Babylon's, so
-// results match bit for bit.
+// Changes: only the methods SHAG's collision code and sprites call, as
+// plain value methods on Copy types; a `Matrix` is its sixteen f32 values.
+// The arithmetic and its order are Babylon's (Quaternion,
+// Matrix.ComposeToRef, FromValuesToRef and TransformCoordinates from
+// Babylon.js 9.38.1), so results match bit for bit.
 
-//! `Vector3`, as SHAG's physics uses it.
+//! `Vector3`, as SHAG's physics uses it, and the `Quaternion` and `Matrix`
+//! helpers its sprites use.
 
 // Babylon's method names (`add`, `subtract`, ...), kept so ports read alike.
 #![allow(clippy::should_implement_trait)]
@@ -104,4 +107,90 @@ impl Vector3 {
     pub fn distance(a: Self, b: Self) -> f64 {
         Self::distance_squared(a, b).sqrt()
     }
+}
+
+/// Babylon's `Quaternion`, as `Quaternion.RotationYawPitchRollToRef` builds it.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Quaternion {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64,
+    pub w: f64,
+}
+
+impl Quaternion {
+    /// `Quaternion.RotationYawPitchRollToRef`: the y-x-z orientation.
+    #[must_use]
+    pub fn rotation_yaw_pitch_roll(yaw: f64, pitch: f64, roll: f64) -> Self {
+        use shagger_shared::js::{js_cos, js_sin};
+        let half_roll = roll * 0.5;
+        let half_pitch = pitch * 0.5;
+        let half_yaw = yaw * 0.5;
+        let sin_roll = js_sin(half_roll);
+        let cos_roll = js_cos(half_roll);
+        let sin_pitch = js_sin(half_pitch);
+        let cos_pitch = js_cos(half_pitch);
+        let sin_yaw = js_sin(half_yaw);
+        let cos_yaw = js_cos(half_yaw);
+        Self {
+            x: cos_yaw * sin_pitch * cos_roll + sin_yaw * cos_pitch * sin_roll,
+            y: sin_yaw * cos_pitch * cos_roll - cos_yaw * sin_pitch * sin_roll,
+            z: cos_yaw * cos_pitch * sin_roll - sin_yaw * sin_pitch * cos_roll,
+            w: cos_yaw * cos_pitch * cos_roll + sin_yaw * sin_pitch * sin_roll,
+        }
+    }
+}
+
+/// Babylon's `Matrix`: sixteen values in a `Float32Array`, row-major as
+/// Babylon names them (`m[12..15]` the translation).
+pub type Matrix = [f32; 16];
+
+/// `Matrix.ComposeToRef`: scale, then rotate, then translate; each value
+/// rounded to f32 as the store into `_m` rounds it.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn compose(scale: Vector3, rotation: Quaternion, translation: Vector3) -> Matrix {
+    let Quaternion { x, y, z, w } = rotation;
+    let (x2, y2, z2) = (x + x, y + y, z + z);
+    let (xx, xy, xz) = (x * x2, x * y2, x * z2);
+    let (yy, yz, zz) = (y * y2, y * z2, z * z2);
+    let (wx, wy, wz) = (w * x2, w * y2, w * z2);
+    let (sx, sy, sz) = (scale.x, scale.y, scale.z);
+    [
+        ((1.0 - (yy + zz)) * sx) as f32,
+        ((xy + wz) * sx) as f32,
+        ((xz - wy) * sx) as f32,
+        0.0,
+        ((xy - wz) * sy) as f32,
+        ((1.0 - (xx + zz)) * sy) as f32,
+        ((yz + wx) * sy) as f32,
+        0.0,
+        ((xz + wy) * sz) as f32,
+        ((yz - wx) * sz) as f32,
+        ((1.0 - (xx + yy)) * sz) as f32,
+        0.0,
+        translation.x as f32,
+        translation.y as f32,
+        translation.z as f32,
+        1.0,
+    ]
+}
+
+/// `Matrix.FromValuesToRef`: sixteen values, each rounded to f32.
+#[must_use]
+#[allow(clippy::cast_possible_truncation)]
+pub fn from_values(values: [f64; 16]) -> Matrix {
+    values.map(|v| v as f32)
+}
+
+/// `Vector3.TransformCoordinates` with the matrix's f32 values widened, as
+/// Babylon reads `_m`: the point times the matrix, divided by w.
+#[must_use]
+pub fn transform_coordinates(v: Vector3, m: &Matrix) -> Vector3 {
+    let m = m.map(f64::from);
+    let rx = v.x * m[0] + v.y * m[4] + v.z * m[8] + m[12];
+    let ry = v.x * m[1] + v.y * m[5] + v.z * m[9] + m[13];
+    let rz = v.x * m[2] + v.y * m[6] + v.z * m[10] + m[14];
+    let rw = 1.0 / (v.x * m[3] + v.y * m[7] + v.z * m[11] + m[15]);
+    Vector3::new(rx * rw, ry * rw, rz * rw)
 }
