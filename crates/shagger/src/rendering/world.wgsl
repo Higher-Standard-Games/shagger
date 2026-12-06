@@ -47,6 +47,43 @@ struct Globals {
     wash_scale: vec4f,
     // The see-through's cut (see_cut below).
     see: SeeCut,
+    // The caster shadows (caster_shadow below).
+    caster: CasterShadow,
+    // The reflection volumes (reflect_volumes below).
+    reflect: Reflect,
+    // The lightmap mix (mixed_light below).
+    mix: LightmapMix,
+};
+
+// LightmapMixPlugin and LayeredLightmapMixPlugin (SHAG, MIT): each slot's
+// first layer in the mix array (its set times the pages); each slot's tint;
+// x 1 when on, y 1 when the sets have direction pages.
+struct LightmapMix {
+    layers: vec4f,
+    tints: array<vec4f, 4>,
+    params: vec4f,
+};
+
+// BspReflectionPlugin (SHAG, MIT): the eye and w the blur (mip level); x
+// darken, y 1 or -1 to flip the cubes' y, z the volume count (0 = off);
+// then each volume's min with w its strength, max with w its puddles, tint
+// with w its faces (0 all, 1 floors, 2 walls), probe with w its reach.
+struct Reflect {
+    eye: vec4f,
+    wet: vec4f,
+    volumes: array<vec4f, 16>,
+};
+
+// BspCasterShadowPlugin (SHAG, MIT): the map's view-projection; x strength,
+// y bias in depth units, z one texel, w softness in texels; x cloud
+// darkness, y 1 / cloud size, zw cloud drift; the sun's direction and w the
+// relief; x pixel size, yz the cloud edge band, w 1 when on.
+struct CasterShadow {
+    matrix: mat4x4f,
+    params: vec4f,
+    cloud: vec4f,
+    sun: vec4f,
+    pixel: vec4f,
 };
 
 // SeeThroughPlugin (SHAG, MIT): target xyz and its distance from the eye;
@@ -66,8 +103,20 @@ struct SeeCut {
 @group(0) @binding(1) var lightmap: texture_2d_array<f32>;
 @group(0) @binding(2) var lightmap_direction: texture_2d_array<f32>;
 @group(0) @binding(3) var lightmap_sampler: sampler;
+// The lightmap mix's sets of every page, and their direction pages.
+@group(0) @binding(4) var mix_lightmap: texture_2d_array<f32>;
+@group(0) @binding(5) var mix_direction: texture_2d_array<f32>;
 // The scene depth behind soft particles, copied after the opaque pass.
 @group(2) @binding(0) var soft_depth: texture_depth_2d;
+// The caster shadow map (depth along the sun, 1 where nothing casts).
+@group(3) @binding(0) var caster_shadow_map: texture_2d<f32>;
+@group(3) @binding(1) var caster_shadow_sampler: sampler;
+// The reflection volumes' cubes (linear light, with mipmaps).
+@group(3) @binding(2) var reflect_cube0: texture_cube<f32>;
+@group(3) @binding(3) var reflect_cube1: texture_cube<f32>;
+@group(3) @binding(4) var reflect_cube2: texture_cube<f32>;
+@group(3) @binding(5) var reflect_cube3: texture_cube<f32>;
+@group(3) @binding(6) var reflect_sampler: sampler;
 @group(1) @binding(0) var base_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
 
@@ -299,7 +348,19 @@ fn dynamic_specular(position: vec3f, n: vec3f, v: vec3f, glossiness: f32) -> vec
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     // Decided first, discarded last: after every texture sample (uniform control flow)
     let cut = see_cut(in.clip.xy, in.world_position);
-    let color = soft_particle(in, environment(in, front, shade(in, front)));
+    var color = soft_particle(in, environment(in, front, shade(in, front)));
+    // The caster shadows on the lightmapped surfaces (not the glow overlays)
+    let overlay = material.params.z > 3.5 && material.params.z < 4.5;
+    if (globals.caster.pixel.w > 0.5 && in.lightmapped > 0.5 && !overlay) {
+        let shadow = caster_shadow(in, front);
+        // Babylon's StandardMaterial darkens its display-space colour; the PBR one its linear colour
+        let k = select(pow(shadow, 2.2), shadow, material.surface.z > 0.5);
+        color = vec4f(color.rgb * k, color.a);
+    }
+    // The reflection volumes, after the caster shadows so a reflection is not shadowed
+    if (globals.reflect.wet.z > 0.5 && in.lightmapped > 0.5 && !overlay) {
+        color = vec4f(reflect_volumes(in, front, color.rgb, material.surface.z > 0.5), color.a);
+    }
     if (cut) {
         discard;
     }
@@ -388,7 +449,13 @@ fn shade(in: VertexOut, front: bool) -> vec4f {
         if (in.lightmapped > 0.5) {
             let layer = floor(in.uv2.x * 0.5);
             let uv = vec2f(in.uv2.x - layer * 2.0, in.uv2.y);
-            lit = base.rgb * textureSampleLevel(lightmap, lightmap_sampler, uv, i32(layer), 0.0).rgb * globals.lighting.x;
+            var light = textureSampleLevel(lightmap, lightmap_sampler, uv, i32(layer), 0.0).rgb * globals.lighting.x;
+            if (globals.mix.params.x > 0.5) {
+                var n = normalize(in.normal);
+                if (!front) { n = -n; }
+                light = mixed_light(uv, layer, n);
+            }
+            lit = base.rgb * light;
         }
         var color = lit + glow_sample.rgb;
         if (material.gloss.x > 0.5) { color = mix(lit, glow_sample.rgb, glow_sample.a); }
@@ -470,6 +537,10 @@ fn shade(in: VertexOut, front: bool) -> vec4f {
             let half_vector = normalize(dir + view);
             spec = gloss_map * material.gloss.x * pow(max(dot(n, half_vector), 0.0), material.gloss.y);
         }
+    }
+    // The lightmap mix swaps the baked light (the gloss keeps the page's direction)
+    if (globals.mix.params.x > 0.5) {
+        light = mixed_light(uv, layer, n);
     }
 
     if (material.surface.z > 0.5) {
@@ -588,4 +659,162 @@ fn see_cut(position: vec2f, world: vec3f) -> bool {
         rim = 1.0 - (1.0 - rim) * f * (1.0 - s.mode.y);
     }
     return f > 0.0 && rim < see_bayer(frag);
+}
+
+// BspCasterShadowPlugin (SHAG, MIT): the factor a lightmapped surface's
+// colour takes from the caster shadow map (four taps), the relief of its
+// normal map towards the sun and the drifting cloud shadows. The map's UV
+// has v down (wgpu's rows) where SHAG's has v up.
+fn cs_hash(p: vec2f) -> f32 {
+    return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453);
+}
+
+fn cs_noise(p: vec2f) -> f32 {
+    let i = floor(p);
+    var f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(cs_hash(i), cs_hash(i + vec2f(1.0, 0.0)), f.x), mix(cs_hash(i + vec2f(0.0, 1.0)), cs_hash(i + vec2f(1.0, 1.0)), f.x), f.y);
+}
+
+fn caster_shadow(in: VertexOut, front: bool) -> f32 {
+    let c = globals.caster;
+    let world = in.world_position;
+    // normalW as shade() bends it, and the surface's own normal
+    var geom = normalize(in.normal);
+    var n = geom;
+    if (material.surface.x > 0.5) {
+        let bump = textureSampleLevel(normal_texture, base_sampler, in.uv0, 0.0).xyz;
+        let tbn = mat3x3f(in.tbn0, in.tbn1, in.normal);
+        n = normalize(tbn * (bump * 2.0 - 1.0));
+    }
+    if (!front) { n = -n; }
+    var k = 1.0;
+    // Pixel shadows: look the shadow up at the middle of the world pixel cell this point is in
+    let px = c.pixel.x;
+    let cell = (floor((world - n * 0.01 * px) / max(px, 1e-4)) + 0.5) * px;
+    let pos = select(world, cell, px > 0.0);
+    let clip = c.matrix * vec4f(pos, 1.0);
+    let ndc = clip.xyz / clip.w;
+    let uv = vec2f(ndc.x * 0.5 + 0.5, 0.5 - ndc.y * 0.5);
+    let depth = ndc.z - c.params.y;
+    let step = c.params.z * c.params.w;
+    var shadow = 0.0;
+    for (var i = 0; i < 4; i++) {
+        let offset = vec2f(select(-0.5, 0.5, (i & 1) == 1), select(-0.5, 0.5, (i & 2) == 2)) * step;
+        let caster = textureSampleLevel(caster_shadow_map, caster_shadow_sampler, uv + offset, 0.0).r;
+        shadow += select(0.0, 0.25, depth > caster);
+    }
+    let inside = uv.x > 0.0 && uv.x < 1.0 && uv.y > 0.0 && uv.y < 1.0;
+    k *= 1.0 - c.params.x * select(0.0, shadow, inside);
+    if (c.sun.w > 0.0) {
+        let l = -normalize(c.sun.xyz);
+        let bumped = 0.35 + 0.65 * max(dot(n, l), 0.0) + 0.3 * n.y;
+        let flat_ = 0.35 + 0.65 * max(dot(geom, l), 0.0) + 0.3 * geom.y;
+        let relief = clamp(bumped / max(flat_, 0.05), 0.4, 1.8);
+        k *= mix(1.0, relief, c.sun.w);
+    }
+    if (c.cloud.x > 0.0) {
+        let sun = c.sun.xyz;
+        var ground = world.xz - sun.xz * (world.y / min(sun.y, -0.05));
+        if (px > 0.0) { ground = (floor(ground / px) + 0.5) * px; }
+        let q = ground * c.cloud.y + c.cloud.zw;
+        let noise = cs_noise(q) * 0.55 + cs_noise(q * 2.03 + 17.0) * 0.3 + cs_noise(q * 4.1 + 31.0) * 0.15;
+        k *= 1.0 - c.cloud.x * smoothstep(c.pixel.y, c.pixel.z, noise);
+    }
+    return k;
+}
+
+// BspReflectionPlugin (SHAG, MIT): rfHash, rfNoise and rfVolume.
+fn rf_hash(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453); }
+fn rf_noise(p: vec2f) -> f32 {
+    let i = floor(p);
+    var f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(rf_hash(i), rf_hash(i + vec2f(1.0, 0.0)), f.x), mix(rf_hash(i + vec2f(0.0, 1.0)), rf_hash(i + vec2f(1.0, 1.0)), f.x), f.y);
+}
+
+// rgb: the tinted reflection times its weight, a: the weight. v: the view
+// direction, nb: the bumped normal, ng: the surface's own. display: blend in
+// Babylon's display space (the cube holds linear light).
+fn rf_volume(cube: texture_cube<f32>, index: u32, p: vec3f, v: vec3f, nb: vec3f, ng: vec3f, display: bool) -> vec4f {
+    let mn = globals.reflect.volumes[index * 4u];
+    let mx = globals.reflect.volumes[index * 4u + 1u];
+    let tint = globals.reflect.volumes[index * 4u + 2u];
+    let probe = globals.reflect.volumes[index * 4u + 3u];
+    let lod = globals.reflect.eye.w;
+    let feather = max(vec3f(0.5), min(vec3f(16.0), (mx.xyz - mn.xyz) * 0.5));
+    let inside3 = smoothstep(mn.xyz - 0.5, mn.xyz + feather, p) * (1.0 - smoothstep(mx.xyz - feather, mx.xyz + 0.5, p));
+    let inside = inside3.x * inside3.y * inside3.z;
+    var faces = 1.0;
+    if (tint.w > 0.5 && tint.w < 1.5) { faces = smoothstep(0.55, 0.8, ng.y); }
+    if (tint.w > 1.5) { faces = 1.0 - smoothstep(0.3, 0.55, abs(ng.y)); }
+    // Puddles: flat mirrors where the noise says water stands, a faint bumped sheen around them
+    let pool = smoothstep(0.42, 0.58, rf_noise(p.xz / 56.0) * 0.65 + rf_noise(p.xz / 19.0) * 0.35 + (mx.w - 0.5) * 0.3);
+    let wet = select(0.0, pool, mx.w > 0.0);
+    let amount = select(1.0, mix(0.25, 1.6, pool), mx.w > 0.0);
+    let n = normalize(mix(nb, ng, wet));
+    let r = reflect(v, n);
+    let fres = pow(1.0 - max(dot(-v, n), 0.0), 3.0);
+    let bmin = mn.xyz - probe.w;
+    let bmax = mx.xyz + probe.w;
+    let rr = r + select(vec3f(-1e-4), vec3f(1e-4), r >= vec3f(0.0));
+    let tf = max((bmax - p) / rr, (bmin - p) / rr);
+    let d = min(min(tf.x, tf.y), tf.z);
+    var dir = p + r * d - probe.xyz;
+    dir.y *= globals.reflect.wet.y;
+    var refl = textureSampleLevel(cube, reflect_sampler, dir, lod * (1.0 - 0.7 * wet)).rgb;
+    if (display) { refl = pow(max(refl, vec3f(0.0)), vec3f(1.0 / 2.2)); }
+    let w = inside * faces * amount * mn.w * mix(0.45, 1.0, fres);
+    return vec4f(refl * tint.rgb * w, w);
+}
+
+// The reflection volumes over a shaded colour (CUSTOM_FRAGMENT_BEFORE_FOG).
+// pbr: the colour is linear, as Babylon's PBR one is; otherwise Babylon's
+// StandardMaterial holds it in display space, so the blend happens there.
+fn reflect_volumes(in: VertexOut, front: bool, color: vec3f, pbr: bool) -> vec3f {
+    let p = in.world_position;
+    // normalW as shade() bends it, and the surface's own normal
+    let geom = normalize(in.normal);
+    var n = geom;
+    if (material.surface.x > 0.5) {
+        let bump = textureSampleLevel(normal_texture, base_sampler, in.uv0, 0.0).xyz;
+        let tbn = mat3x3f(in.tbn0, in.tbn1, in.normal);
+        n = normalize(tbn * (bump * 2.0 - 1.0));
+    }
+    if (!front) { n = -n; }
+    let v = normalize(p - globals.reflect.eye.xyz);
+    let count = globals.reflect.wet.z;
+    let display = !pbr;
+    var sum = vec4f(0.0);
+    if (count > 0.5) { sum += rf_volume(reflect_cube0, 0u, p, v, n, geom, display); }
+    if (count > 1.5) { sum += rf_volume(reflect_cube1, 1u, p, v, n, geom, display); }
+    if (count > 2.5) { sum += rf_volume(reflect_cube2, 2u, p, v, n, geom, display); }
+    if (count > 3.5) { sum += rf_volume(reflect_cube3, 3u, p, v, n, geom, display); }
+    let wet = min(1.0, sum.a);
+    let keep = 1.0 - globals.reflect.wet.x * wet;
+    if (pbr) {
+        return color * keep + sum.rgb;
+    }
+    let shown = pow(max(color, vec3f(0.0)), vec3f(1.0 / 2.2));
+    return pow(max(shown * keep + sum.rgb, vec3f(0.0)), vec3f(2.2));
+}
+
+// LightmapMixPlugin and LayeredLightmapMixPlugin (SHAG, MIT): the light of
+// up to four sets, each times its tint, at a page's texel; with direction
+// pages each set lights by N.L with its own direction. Scaled by the map's
+// level as the single bake is.
+fn mixed_light(uv: vec2f, page: f32, n: vec3f) -> vec3f {
+    let m = globals.mix;
+    var sum = vec3f(0.0);
+    for (var i = 0; i < 4; i++) {
+        let layer = i32(m.layers[i] + page);
+        var light = textureSampleLevel(mix_lightmap, lightmap_sampler, uv, layer, 0.0).rgb * m.tints[i].rgb;
+        if (m.params.y > 0.5) {
+            let dir = textureSampleLevel(mix_direction, lightmap_sampler, uv, layer, 0.0).rgb - vec3f(0.5);
+            let world = normalize((material.model * vec4f(dir, 0.0)).xyz);
+            light = light * max(dot(n, world), 0.0);
+        }
+        sum += light;
+    }
+    return sum * globals.lighting.x;
 }

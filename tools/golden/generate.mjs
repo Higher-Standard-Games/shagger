@@ -318,6 +318,24 @@ execFileSync(
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
 
+// --- HD-2D lights over baked light: FlickerLights, SwitchedLights,
+// GridLitMeshes, BspCasterShadowPlugin's and the reflection volumes' numbers
+// on a NullEngine (SHAG needs its node_modules) -------------------------------
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "lights.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);
+
+// --- Day and night: DayCycle's curves, mixes and sun, the lightmap sidecar,
+// LightmapMixer's mix and mixed light grid, TileNeighbours' names and grid,
+// and Math.acos (SHAG needs its node_modules) ---------------------------------
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "day_night.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);
+
 // --- HD-2D sprites: LitSprite, LitSpriteBatch, ScatterSprites on a NullEngine
 // (imports SHAG's BspManager: SHAG needs its node_modules, jszip and pngjs too) --
 execFileSync(

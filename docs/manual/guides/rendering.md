@@ -78,6 +78,22 @@ SHAG's pixel layer is `rendering::pixel_layer`: the game draws chosen models int
 
 SHAG's see-through is `rendering::see_through`. The cut is part of the world's shader (`world.wgsl`, `WorldRenderer::set_see_through`): every world fragment inside the circle round the target, nearer the camera than the target and above its feet, is discarded with an ordered dither on the rim, or only inside the blocker boxes when the game gives them. Because cut fragments never write depth, the depth every later pass reads already has the cut taken out, which SHAG does with `cutDepth`. A ghost pass draws the same cut fragments' distance and rim into a small float target, and the ink pass outlines them over the scene. Models are not cut, and the `cap` setting (painting the insides the cut lays bare in one colour) is not drawn yet: it needs the world's back faces drawn while the cut is on.
 
+### Lights over baked light
+
+SHAG's lamps over a baked map are `lighting::flicker_lights` (fire and torch flicker) and `lighting::switched_lights` (lamps the game turns on and off, warming up and cooling down). Both give `DynamicLight`s for `WorldRenderer::set_dynamic_lights`, which light the lightmapped surfaces as SHAG's point lights do; at most `MAX_DYNAMIC_LIGHTS` (16) reach the shader.
+
+`lighting::caster_shadow_map` is the sun shadow of moving things only (sprites, props): the static shadows are in the lightmaps. Each frame it draws its casters' depth along the sun into an `R32Float` target from an orthographic view round a point, and the world's lightmapped surfaces darken where they are behind a caster (`WorldRenderer::set_caster_shadow` and `set_caster_shadow_map`, SHAG's `BspCasterShadowPlugin`), with soft edges, optional drifting cloud shadow, relief from the bump and a pixel grid. The darkening is applied after the world's own shading and before fog. Models are not receivers.
+
+`lighting::grid_lit_meshes` lights meshes that have no lightmap from the map's light grid, as vertex colours.
+
+`lighting::reflection_volumes` gives up to four boxes of a map wet, reflecting surfaces (SHAG's `ReflectionVolumes` and `BspReflectionPlugin`). Each volume captures one 256-pixel cube of the static world and sky, with mipmaps, from a point inside it, and every lightmapped surface inside the box adds the cube's reflection, box-projected round the volume, over a slightly darkened colour; puddles make flat mirror pools where world noise says water stands. The capture draws the world six times with its own camera, so call `capture` outside a frame and `prepare` the world again after it; while it runs the surfaces bind blank cubes, since a texture cannot be read while it is drawn into. The reflection is added after the caster shadows and before fog.
+
+### Day and night
+
+SHAG's mixed lightmaps are `lighting::lightmap_mixer`: a map's light baked once per light source (sky, lamps, the sun at several hours, the moon) by the block map compiler, in a sidecar next to the BSP, and mixed live. `LightmapMixer::attach` uploads every set of every page as one texture array (group 0 of the world's shader, beside the lightmap pages), and the world's shader swaps each lightmapped surface's baked light for up to four sets, each times its tint; with direction pages each set lights by N·L with its own direction. `lighting::day_cycle` gives the tints for an hour (`day_cycle_mix`, with cloud cover and lightning) and the sun's direction (`sun_direction_at`), and `sample_grid` the mixed light grid for sprites and models. A map whose sets would pass the device's `max_texture_array_layers` keeps its single bake; SHAG splits such maps into runs of pages, which one array per world cannot.
+
+`loader::bsp::tile_neighbours` draws the tiles of a world cut into maps on a grid round the loaded one, each its own `WorldRenderer` over geometry moved by its offset.
+
 ## Offscreen frames
 
 `rendering::offscreen` renders into an `Rgba8Unorm` image and reads it back, for screenshots, the visual parity harness (RUST.md 8.3) and tests. `render_to_rgba` takes a closure that records into the main pass; the `render_hdr_*` variants run the HDR target and image processing, with an overlay or a UI pass on top. `begin_main_pass`, `begin_overlay_pass` and `begin_ui_pass` give a windowed frame the same passes.

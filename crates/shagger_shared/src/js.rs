@@ -432,6 +432,12 @@ pub fn js_pow(x: f64, y: f64) -> f64 {
     x.powf(y)
 }
 
+/// `Math.acos`: V8's fdlibm port, as [`js_sin`].
+#[must_use]
+pub fn js_acos(x: f64) -> f64 {
+    crate::fdlibm::acos(x)
+}
+
 /// `Math.atan2`: V8's fdlibm port, as [`js_sin`].
 #[must_use]
 pub fn js_atan2(y: f64, x: f64) -> f64 {

@@ -34,6 +34,8 @@ Values are written as IEEE 754 bit patterns in hex, so a test compares exact bit
 | `watercolor.mjs` | `watercolor.json` | `shagger_shared/tests/watercolor_golden.rs` |
 | `diorama.mjs` | `diorama.json` | `shagger_shared/tests/diorama_golden.rs` |
 | `see_through.mjs` | `see_through.json` | `shagger/tests/see_through_golden.rs` |
+| `lights.mjs` | `lights.json` | `shagger/tests/lights_golden.rs` |
+| `day_night.mjs` | `day_night.json` | `shagger/tests/day_night_golden.rs` |
 | `sprites.mjs` | `sprites.json` (needs `jszip` and `pngjs` in SHAG's `node_modules`) | `shagger/tests/sprites_golden.rs` |
 | `player_model.mts`, `player_model_layers.mts` | `player_model_retarget.json`, `player_model_retarget_skew.json`, `player_model_layers.json` | `shagger/tests/player_model_golden.rs` |
 
