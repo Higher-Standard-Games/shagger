@@ -36,7 +36,10 @@ fn rgb(v: &Value) -> [f64; 3] {
 }
 
 fn f32s(v: &Value) -> Vec<f32> {
-    bytes(v).chunks_exact(4).map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect()
+    bytes(v)
+        .chunks_exact(4)
+        .map(|c| f32::from_le_bytes([c[0], c[1], c[2], c[3]]))
+        .collect()
 }
 
 fn le_bytes(values: &[f32]) -> Vec<u8> {
@@ -83,7 +86,10 @@ fn surface(v: &Value) -> LightmapSurface {
     LightmapSurface {
         positions: f32s(v.get("positions").unwrap()),
         uvs: f32s(v.get("uvs").unwrap()),
-        indices: arr(v.get("indices").unwrap()).iter().map(|i| i.as_f64().unwrap() as u32).collect(),
+        indices: arr(v.get("indices").unwrap())
+            .iter()
+            .map(|i| i.as_f64().unwrap() as u32)
+            .collect(),
     }
 }
 
@@ -152,7 +158,12 @@ fn painter_noise_and_charts_match() {
     for case in arr(d.get("dilate").unwrap()) {
         let size = usize_of(case.get("size").unwrap());
         let mut rgb = f32s(case.get("rgb").unwrap());
-        dilate(size, &bytes(case.get("mask").unwrap()), &mut rgb, usize_of(case.get("passes").unwrap()));
+        dilate(
+            size,
+            &bytes(case.get("mask").unwrap()),
+            &mut rgb,
+            usize_of(case.get("passes").unwrap()),
+        );
         assert_eq!(le_bytes(&rgb), bytes(case.get("out").unwrap()));
     }
 }
@@ -212,7 +223,8 @@ fn paint_lightmap_matches() {
 fn math_matches_v8() {
     let d = doc();
     let math = d.get("math").unwrap();
-    let cases: [(&str, fn(f64) -> f64); 4] = [
+    type Case = (&'static str, fn(f64) -> f64);
+    let cases: [Case; 4] = [
         ("exp", js_exp),
         ("log", js_log),
         ("cube", |x: f64| js_pow(x.abs(), 3.0)),

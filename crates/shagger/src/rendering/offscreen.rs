@@ -234,7 +234,7 @@ fn extent(width: u32, height: u32) -> wgpu::Extent3d {
     }
 }
 
-fn output_texture(gpu: &Gpu, width: u32, height: u32) -> wgpu::Texture {
+pub(crate) fn output_texture(gpu: &Gpu, width: u32, height: u32) -> wgpu::Texture {
     gpu.device.create_texture(&wgpu::TextureDescriptor {
         label: Some("offscreen colour"),
         size: extent(width, height),
@@ -248,7 +248,13 @@ fn output_texture(gpu: &Gpu, width: u32, height: u32) -> wgpu::Texture {
 }
 
 /// Copies `color` out after the encoder's passes and returns its rows.
-fn read_back(gpu: &Gpu, mut encoder: wgpu::CommandEncoder, color: &wgpu::Texture, width: u32, height: u32) -> Vec<u8> {
+pub(crate) fn read_back(
+    gpu: &Gpu,
+    mut encoder: wgpu::CommandEncoder,
+    color: &wgpu::Texture,
+    width: u32,
+    height: u32,
+) -> Vec<u8> {
     let device = &gpu.device;
     let row = (4 * width).next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
     let readback = device.create_buffer(&wgpu::BufferDescriptor {

@@ -133,8 +133,16 @@ fn noise3(x: f64, y: f64, z: f64, seed: f64) -> f64 {
     let c = |i: f64, j: f64, k: f64| hash3(xi + i, yi + j, zi + k, seed);
     let l = |a: f64, b: f64, t: f64| a + (b - a) * t;
     l(
-        l(l(c(0.0, 0.0, 0.0), c(1.0, 0.0, 0.0), fx), l(c(0.0, 1.0, 0.0), c(1.0, 1.0, 0.0), fx), fy),
-        l(l(c(0.0, 0.0, 1.0), c(1.0, 0.0, 1.0), fx), l(c(0.0, 1.0, 1.0), c(1.0, 1.0, 1.0), fx), fy),
+        l(
+            l(c(0.0, 0.0, 0.0), c(1.0, 0.0, 0.0), fx),
+            l(c(0.0, 1.0, 0.0), c(1.0, 1.0, 0.0), fx),
+            fy,
+        ),
+        l(
+            l(c(0.0, 0.0, 1.0), c(1.0, 0.0, 1.0), fx),
+            l(c(0.0, 1.0, 1.0), c(1.0, 1.0, 1.0), fx),
+            fy,
+        ),
         fz,
     )
 }
@@ -196,7 +204,12 @@ fn rd(a: &[f32], i: usize) -> f64 {
 #[must_use]
 #[allow(clippy::too_many_lines)]
 pub fn paint_layer(surface: &PaintSurface<'_>, p: &PaintParams) -> Vec<f32> {
-    let PaintSurface { size, mask, pos, target } = *surface;
+    let PaintSurface {
+        size,
+        mask,
+        pos,
+        target,
+    } = *surface;
     let n = size * size;
     let paper = paper_height(size, p.paper_scale, p.seed + 101.0);
 
@@ -227,7 +240,11 @@ pub fn paint_layer(surface: &PaintSurface<'_>, p: &PaintParams) -> Vec<f32> {
             let wid = sp * p.dab_width * (0.75 + 0.5 * hash2(gx, gy, p.seed + 4.0)) * 0.5;
             let load = 1.0 + (hash2(gx, gy, p.seed + 6.0) - 0.5) * 2.0 * p.load_jitter;
             let r = js_max(len, wid).ceil() + 2.0;
-            let t = [rd(target, ci * 3) * load, rd(target, ci * 3 + 1) * load, rd(target, ci * 3 + 2) * load];
+            let t = [
+                rd(target, ci * 3) * load,
+                rd(target, ci * 3 + 1) * load,
+                rd(target, ci * 3 + 2) * load,
+            ];
             let x0 = js_max(0.0, (cx - r).floor()) as usize;
             let x1 = js_min(last, (cx + r).ceil());
             let y0 = js_max(0.0, (cy - r).floor()) as usize;
@@ -293,11 +310,7 @@ pub fn paint_layer(surface: &PaintSurface<'_>, p: &PaintParams) -> Vec<f32> {
             let mut dry = 0;
             for (k, &offset) in nb.iter().enumerate() {
                 let j = i as isize + offset;
-                if (k == 0 && x == 0)
-                    || (k == 1 && x == size - 1)
-                    || j < 0
-                    || j >= n as isize
-                    || mask[j as usize] == 0
+                if (k == 0 && x == 0) || (k == 1 && x == size - 1) || j < 0 || j >= n as isize || mask[j as usize] == 0
                 {
                     dry += 1;
                     continue;
@@ -495,11 +508,15 @@ pub fn rasterise(src: &AtlasSource<'_>, size: usize) -> AtlasTexels {
                         out.pos[i * 3 + k] =
                             (rd(pp, a * 3 + k) * w0 + rd(pp, b * 3 + k) * w1 + rd(pp, c * 3 + k) * w2) as f32;
                         out.nrm[i * 3 + k] = match normals {
-                            Some(nn) => (rd(nn, a * 3 + k) * w0 + rd(nn, b * 3 + k) * w1 + rd(nn, c * 3 + k) * w2) as f32,
+                            Some(nn) => {
+                                (rd(nn, a * 3 + k) * w0 + rd(nn, b * 3 + k) * w1 + rd(nn, c * 3 + k) * w2) as f32
+                            }
                             None => 0.0,
                         };
                         out.col[i * 3 + k] = match colors {
-                            Some(cc) => (rd(cc, a * 4 + k) * w0 + rd(cc, b * 4 + k) * w1 + rd(cc, c * 4 + k) * w2) as f32,
+                            Some(cc) => {
+                                (rd(cc, a * 4 + k) * w0 + rd(cc, b * 4 + k) * w1 + rd(cc, c * 4 + k) * w2) as f32
+                            }
                             None => 1.0,
                         };
                     }
@@ -696,6 +713,6 @@ mod tests {
             paint: DEFAULT_PAINT,
         };
         let out = paint_lightmap(&input, &settings);
-        assert_eq!(out, vec![128, 128, 128, 255].repeat(4));
+        assert_eq!(out, [128, 128, 128, 255].repeat(4));
     }
 }

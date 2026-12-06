@@ -50,6 +50,7 @@ use super::world_materials::{
     pbr_micro_surface, should_use_generated_pbr, uses_filter_blend_material, uses_vertex_lighting_plugin,
 };
 use crate::babylon::materials::texture::get_texture_matrix;
+use crate::effects::wash_tones_plugin::WashTonesSettings;
 use crate::loader::bsp::bsp_lighting_profile::bsp_lighting_profile;
 use crate::loader::bsp::bsp_loader::BspFile;
 use crate::loader::bsp::mesh::lightmaps::bsp_lightmap_array_rgba;
@@ -81,6 +82,10 @@ struct Globals {
     /// Soft particles (`Q3SoftParticlePlugin`): near, far, the fade rate,
     /// 1 when the scene depth is bound.
     soft: [f32; 4],
+    /// The watercolour's flat tones (`WashTonesPlugin`): `washTones`,
+    /// `washShape`, and 1 / blotch, 1 when on, 1 when the lightmapped
+    /// surfaces keep their light (their lightmaps are painted).
+    wash: [[f32; 4]; 3],
 }
 
 /// `Q3_SOFT_FADE_RATE`: a soft particle fades in over 50 units of depth.
@@ -357,6 +362,13 @@ pub struct WorldRenderer {
     index_buffer: wgpu::Buffer,
     globals_buffer: wgpu::Buffer,
     globals_bind_group: wgpu::BindGroup,
+    /// Group 0's parts, to bind other lightmap layers (`set_lightmap_layers`).
+    globals_layout: wgpu::BindGroupLayout,
+    lightmap: wgpu::Texture,
+    lightmap_direction: wgpu::Texture,
+    lightmap_sampler: wgpu::Sampler,
+    /// Layers bound in place of `lightmap` (painted ones), when any.
+    lightmap_override: Option<wgpu::Texture>,
     texture_bind_groups: Vec<wgpu::BindGroup>,
     texture_count: usize,
     missing: Vec<String>,
@@ -376,6 +388,8 @@ pub struct WorldRenderer {
     dynamic: DynamicLightBlock,
     /// World fog, from the next `prepare`.
     fog: FogUniforms,
+    /// The flat tones, from the next `prepare` (`set_wash_tones`).
+    wash: [[f32; 4]; 3],
     /// Batches another renderer draws (`set_hidden_batches`).
     hidden: Vec<bool>,
     /// Each batch's `func_explosive` brush model, if any.
@@ -462,7 +476,7 @@ pub fn texture_levels(image: &Rgba8Image, max_dimension: u32) -> Vec<Rgba8Image>
     mip_chain(fitted.as_ref().unwrap_or(image))
 }
 
-pub(crate) fn upload_texture(gpu: &Gpu, label: &str, image: &Rgba8Image) -> wgpu::Texture {
+pub fn upload_texture(gpu: &Gpu, label: &str, image: &Rgba8Image) -> wgpu::Texture {
     let levels = texture_levels(image, gpu.device.limits().max_texture_dimension_2d);
     upload_levels(gpu, label, &levels)
 }
@@ -1303,6 +1317,11 @@ impl WorldRenderer {
             index_buffer,
             globals_buffer,
             globals_bind_group,
+            globals_layout,
+            lightmap,
+            lightmap_direction: direction,
+            lightmap_sampler,
+            lightmap_override: None,
             texture_bind_groups,
             texture_count,
             missing,
@@ -1322,6 +1341,7 @@ impl WorldRenderer {
             ],
             dynamic: DynamicLightBlock::default(),
             fog: FogUniforms::default(),
+            wash: [[0.0; 4]; 3],
             hidden: Vec::new(),
             brush_models: geometry.batches.iter().map(|b| b.brush_model).collect(),
             disabled: vec![false; geometry.batches.len()],
@@ -1563,6 +1583,65 @@ impl WorldRenderer {
     }
 
     /// The world fog to draw, from the next [`prepare`](Self::prepare).
+    /// Binds `layers` (RGBA, `size` × `size` each, layer after layer, as
+    /// many as the map's pages) in place of the map's lightmap pages, or the
+    /// map's own again with `None`: PaintedLightmaps' swap. A size other than
+    /// the pages' is fine; lightmap UVs are fractions of a page.
+    pub fn set_lightmap_layers(&mut self, gpu: &Gpu, layers: Option<(u32, &[u8])>) {
+        self.lightmap_override = layers.map(|(size, rgba)| {
+            let count = (rgba.len() / (size as usize * size as usize * 4)) as u32;
+            upload_layers(gpu, "lightmap_layers (painted)", size, count, rgba)
+        });
+        let lightmap = self.lightmap_override.as_ref().unwrap_or(&self.lightmap);
+        self.globals_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("world globals"),
+            layout: &self.globals_layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.globals_buffer.as_entire_binding(),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 1,
+                    resource: wgpu::BindingResource::TextureView(&array_view(lightmap)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 2,
+                    resource: wgpu::BindingResource::TextureView(&array_view(&self.lightmap_direction)),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 3,
+                    resource: wgpu::BindingResource::Sampler(&self.lightmap_sampler),
+                },
+            ],
+        });
+    }
+
+    /// The light a byte of 255 in a lightmap page gives (the map's gain).
+    #[must_use]
+    pub fn lightmap_level(&self) -> f32 {
+        self.lighting[0]
+    }
+
+    /// `setWashTones` and `setWashTonesSettings`: the watercolour's flat
+    /// tones on the world's StandardMaterial surfaces from the next
+    /// `prepare`, or off with `None`. `lightmaps_painted` leaves the
+    /// lightmapped surfaces their own light (`excludeFromWashTones`: their
+    /// lightmaps carry the tones already, painted).
+    pub fn set_wash_tones(&mut self, tones: Option<&WashTonesSettings>, lightmaps_painted: bool) {
+        self.wash = match tones {
+            None => [[0.0; 4]; 3],
+            Some(t) => {
+                let (tones, shape, scale) = t.uniforms();
+                [
+                    tones.map(|v| v as f32),
+                    shape.map(|v| v as f32),
+                    [scale as f32, 1.0, if lightmaps_painted { 1.0 } else { 0.0 }, 0.0],
+                ]
+            }
+        };
+    }
+
     pub fn set_fog(&mut self, fog: FogUniforms) {
         self.fog = fog;
     }
@@ -1578,6 +1657,7 @@ impl WorldRenderer {
             dynamic: self.dynamic,
             view: self.soft_view,
             soft: self.soft_params,
+            wash: self.wash,
         };
         gpu.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
@@ -1691,7 +1771,7 @@ pub(crate) fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 
 #[cfg(test)]
 mod tests {
-    use super::sampler_anisotropy;
+    use super::{Globals, WashTonesSettings, sampler_anisotropy};
 
     #[test]
     fn anisotropy_follows_r_anisotropy() {
@@ -1702,5 +1782,32 @@ mod tests {
         assert_eq!(sampler_anisotropy(40.0), 16);
         assert_eq!(sampler_anisotropy(0.0), 1);
         assert_eq!(sampler_anisotropy(f64::NAN), 4);
+    }
+
+    #[test]
+    fn the_world_shader_validates_and_its_globals_match() {
+        let source = concat!(include_str!("fog.wgsl"), include_str!("world.wgsl"));
+        let module = wgpu::naga::front::wgsl::parse_str(source).expect("world.wgsl parses");
+        wgpu::naga::valid::Validator::new(
+            wgpu::naga::valid::ValidationFlags::all(),
+            wgpu::naga::valid::Capabilities::all(),
+        )
+        .validate(&module)
+        .expect("world.wgsl validates");
+        let globals = module
+            .types
+            .iter()
+            .find(|(_, t)| t.name.as_deref() == Some("Globals"))
+            .map(|(_, t)| t.inner.size(module.to_ctx()))
+            .expect("Globals");
+        assert_eq!(globals as usize, std::mem::size_of::<Globals>());
+    }
+
+    #[test]
+    fn wash_tones_pack_as_the_plugin_binds_them() {
+        let (tones, shape, scale) = WashTonesSettings::default().uniforms();
+        assert_eq!(tones, [0.38, 0.6, 0.95, 1.5]);
+        assert_eq!(shape, [0.3, 0.62, 0.03, 0.35]);
+        assert_eq!(scale, 1.0 / 64.0);
     }
 }

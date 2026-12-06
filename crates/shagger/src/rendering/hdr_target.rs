@@ -51,7 +51,10 @@ impl HdrTarget {
         let depth_texture = texture(
             "hdr depth",
             DEPTH_FORMAT,
-            wgpu::TextureUsages::RENDER_ATTACHMENT | wgpu::TextureUsages::COPY_SRC,
+            // Bound for reading by effects over the scene (the watercolour).
+            wgpu::TextureUsages::RENDER_ATTACHMENT
+                | wgpu::TextureUsages::COPY_SRC
+                | wgpu::TextureUsages::TEXTURE_BINDING,
         );
         Self {
             color: color_texture.create_view(&wgpu::TextureViewDescriptor::default()),
@@ -79,5 +82,22 @@ impl HdrTarget {
         output: &wgpu::TextureView,
     ) {
         post.apply(gpu, encoder, config, &self.color, output, self.size);
+    }
+
+    /// [`HdrTarget::resolve`] from `painted` instead of this target's own
+    /// colour when given: what an effect over the scene made of it (the
+    /// watercolour's [`apply`]), the same size and format.
+    ///
+    /// [`apply`]: crate::effects::watercolor_post_process::WatercolorPostProcess::apply
+    pub fn resolve_through(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        post: &ImageProcessingPostProcess,
+        config: &ImageProcessingConfiguration,
+        painted: Option<&wgpu::TextureView>,
+        output: &wgpu::TextureView,
+    ) {
+        post.apply(gpu, encoder, config, painted.unwrap_or(&self.color), output, self.size);
     }
 }

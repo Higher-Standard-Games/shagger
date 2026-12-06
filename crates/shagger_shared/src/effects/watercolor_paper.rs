@@ -11,7 +11,7 @@
 //! What changed: [`paper_rgba`] returns the bytes; the engine uploads them
 //! (`createPaperTexture` made the Babylon texture here).
 
-use crate::js::{js_hypot, js_round, to_uint8};
+use crate::js::{js_hypot, js_max, js_min, js_round, to_uint8};
 
 const SIZE: usize = 512;
 
@@ -98,7 +98,7 @@ pub fn make_paper_height(cells: f64) -> Vec<f32> {
             let b2 = 1.0 - worley(modulo(u + 0.37, 1.0), modulo(v + 0.37, 1.0), cells2, 2);
             let mut k = b1 * b1 * 0.6 + b2 * b2 * 0.25 + tfbm(u, v, cells * 3.0, 3) * 0.1;
             k += (tfbm(u, v, 6.0, 4) - 0.5) * 0.25;
-            h[y * SIZE + x] = k.max(0.0).min(1.0) as f32;
+            h[y * SIZE + x] = js_min(js_max(k, 0.0), 1.0) as f32;
         }
     }
     h
@@ -124,7 +124,7 @@ pub fn paper_rgba() -> Vec<u8> {
             let nz = 1.0;
             let nl = js_hypot(&[nx, ny, nz]);
             let ndl = (nx * l[0] + ny * l[1] + nz * l[2]) / (nl * ll);
-            let shade = (0.5 + (ndl - l[2] / ll) * 1.6).max(0.0).min(1.0);
+            let shade = js_min(js_max(0.5 + (ndl - l[2] / ll) * 1.6, 0.0), 1.0);
             let fibre = tfbm(x as f64 / size, y as f64 / size, 48.0, 9);
             let i = ((y * n + x) * 4) as usize;
             data[i] = to_uint8(js_round(f64::from(h[(y * n + x) as usize]) * 255.0));
