@@ -31,6 +31,8 @@ The split keeps the engine's map code out of `shagger_shared`, which stays free 
 
 `movement::movement_vars` registers SHAG's movement, physics and camera cvars (`cl_speed`, `m_sensitivity`, `cl_fov` and the rest), each a float with its bounds. The browser also mirrors them under `localStorage["engine.movementVars"]`; natively the cvar file holds the same values, so one store is enough.
 
+`m_invert 1` inverts vertical mouse look (default 0, which changes nothing). SHAGGER has no pointer capture of its own, so the game's window turns its mouse motion into a turn with `camera::camera_input_handler::look_delta`, which applies `m_invert` the way SHAG's `CameraInputHandler.applyLookDelta` does, and then applies its own pitch clamp. Controller look is the game's (Washoi: `in_pad_invert`).
+
 The movement step itself is Washoi's simulation and lives in wash-fps-rust. Its parity with the TypeScript is proven there, on synthetic and shipped maps ([Golden vectors](../tools/golden-vectors.md)).
 
 ## Ragdolls

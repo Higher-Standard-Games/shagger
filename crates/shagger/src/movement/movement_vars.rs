@@ -1,5 +1,5 @@
 //! SHAG `src/engine/movement/MovementVars.ts`: the movement, physics and
-//! camera variables (`cl_speed`, `m_sensitivity`, `cl_fov`, ...), each a
+//! camera variables (`cl_speed`, `m_sensitivity`, `m_invert`, `cl_fov`, ...), each a
 //! float cvar with its bounds. The browser also mirrors them under
 //! `localStorage["engine.movementVars"]`; the cvar file holds the same
 //! values here, so one store is enough.
@@ -403,6 +403,15 @@ pub const DEFAULT_VARS: &[MovementVar] = &[
         developer_only: false,
     },
     MovementVar {
+        name: "m_invert",
+        default_value: 0.0,
+        min: 0.0,
+        max: 1.0,
+        description: "Invert vertical mouse look (1 = moving the mouse forward looks down)",
+        category: Category::Camera,
+        developer_only: false,
+    },
+    MovementVar {
         name: "cl_smoothstairs",
         default_value: 1.0,
         min: 0.0,
@@ -782,9 +791,12 @@ mod tests {
         let mut cvars = Cvars::new(None, false);
         assert_eq!(movement_var(&cvars, "cl_fov"), 90.0);
         register_movement_vars(&mut cvars);
-        assert_eq!(DEFAULT_VARS.len(), 80);
+        assert_eq!(DEFAULT_VARS.len(), 81);
         assert!(cvars.set("cl_fov", 200));
         assert_eq!(movement_var(&cvars, "cl_fov"), 110.0);
         assert_eq!(movement_var(&cvars, "m_sensitivity"), 1.0);
+        assert_eq!(movement_var(&cvars, "m_invert"), 0.0);
+        assert!(cvars.set("m_invert", 1));
+        assert!(cvars.get_bool("m_invert"));
     }
 }
