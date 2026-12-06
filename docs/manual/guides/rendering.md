@@ -33,6 +33,8 @@ The window and its event loop belong to the game (wash-fps-rust's `window.rs`), 
 
 Babylon culls dynamic lights by screen tile and depth slice. Since every light still stops at its range, each surface here loops over all of them.
 
+A lightmap byte of 255 gives the map's lightmap intensity, as SHAG's `MapLoader` sets it (`lightmap_intensity_for`): 3 for a Quake 3 (IBSP) map, the authored `_lightingintensity` (2 by default) for a Warsow (FBSP) one, times `r_lightmapscale`, read when the world is built. `WorldRenderer::lightmap_level` returns it.
+
 ## The frame
 
 As SHAG's `DefaultRenderingPipeline` with `hdr: true` does, the scene renders into `hdr_target::HdrTarget` (half floats with depth), then image processing (`babylon::post_processes::image_processing_post_process`: exposure, contrast and the vignette) writes the output, and FXAA (`fxaa_post_process`) smooths its edges. `effects::color_correction_post_process` adds the colour-blindness correction. The 2D HUD and egui draw over the result ([UI](./ui.md)).

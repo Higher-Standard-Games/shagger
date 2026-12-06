@@ -55,7 +55,9 @@ use crate::effects::wash_tones_plugin::WashTonesSettings;
 use crate::lighting::caster_shadow_map::CASTER_SHADOW_FORMAT;
 use crate::lighting::lightmap_mixer::{LIGHTMAP_MIX_ROWS, LightmapMixReceiver};
 use crate::loader::bsp::bsp_caster_shadow_plugin::{CASTER_SHADOW_ROWS, CasterShadowReceiver};
-use crate::loader::bsp::bsp_lighting_profile::bsp_lighting_profile;
+use crate::loader::bsp::bsp_lighting_profile::{
+    BspLightingProfile, bsp_lighting_profile, lightmap_intensity_for, scale_bsp_lighting,
+};
 use crate::loader::bsp::bsp_loader::BspFile;
 use crate::loader::bsp::bsp_reflection_plugin::{MAX_REFLECTION_VOLUMES, REFLECTION_ROWS, ReflectionReceiver};
 use crate::loader::bsp::mesh::lightmaps::bsp_lightmap_array_rgba;
@@ -614,7 +616,8 @@ pub struct LightmapPages {
     pub raw: bool,
     /// With deluxe (direction) pages.
     pub deluxe: bool,
-    /// The map's gain (`bspLightingProfile(bsp).gain`).
+    /// The light a byte of 255 gives: the map's lightmap intensity
+    /// (`lightmapIntensityFor`, with `r_lightmapscale`).
     pub gain: f64,
 }
 
@@ -692,7 +695,25 @@ impl WorldRenderer {
         color_format: wgpu::TextureFormat,
     ) -> Self {
         let device = &gpu.device;
-        let profile = bsp_lighting_profile(bsp);
+        // SHAG's MapLoader: the lightmap gain for the map's format with
+        // `r_lightmapscale` on top (IBSP 3, FBSP the authored gain), and an
+        // FBSP map's baked-lighting profile scaled to it
+        let authored = bsp_lighting_profile(bsp);
+        let intensity = lightmap_intensity_for(
+            bsp.common.header.is_fbsp,
+            Some(crate::core::cvar::with_cvars(|c| {
+                crate::rendering::render_vars::render_var(c, "r_lightmapscale")
+            })),
+            Some(authored.gain),
+        );
+        let profile = if bsp.common.header.is_fbsp {
+            scale_bsp_lighting(authored, intensity)
+        } else {
+            BspLightingProfile {
+                gain: intensity,
+                ..authored
+            }
+        };
 
         // Lightmap pages as layers; deluxe pages, when present, as a second array.
         let size = bsp.lightmap_size;
