@@ -1,6 +1,6 @@
 # Rendering
 
-> Behaviour: SHAG's [Render variables](https://shag.dev/guides/render-variables.html), [Lighting system](https://shag.dev/guides/lighting-system.html) and [Shader system](https://shag.dev/guides/shader-system.html). The goal is the browser's picture (RUST.md 8 and 21).
+> Behaviour: SHAG's [Render variables](https://shag.dev/manual/guides/render-variables.html), [Lighting system](https://shag.dev/manual/guides/lighting-system.html) and [Shader system](https://shag.dev/manual/guides/shader-system.html). The goal is the browser's picture (RUST.md 8 and 21).
 
 Source: `crates/shagger/src/rendering/`, `lighting/`, `effects/`, `babylon/`.
 
