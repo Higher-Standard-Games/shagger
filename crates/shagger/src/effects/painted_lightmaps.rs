@@ -70,8 +70,8 @@ impl PaintedLightmaps {
                 })
                 .collect();
             let mut surfaces: Vec<LightmapSurface> = vec![LightmapSurface::default(); inputs.len()];
-            for tri in geometry.indices.chunks_exact(3) {
-                let v = [tri[0], tri[1], tri[2]].map(|i| &geometry.vertices[i as usize]);
+            for tri in geometry.indices.as_chunks::<3>().0 {
+                let v = tri.map(|i| &geometry.vertices[i as usize]);
                 if v.iter().any(|v| v.lightmapped < 0.5) {
                     continue;
                 }

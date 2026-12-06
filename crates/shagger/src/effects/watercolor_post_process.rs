@@ -555,7 +555,7 @@ mod tests {
         );
         let rgba = read_back(gpu, encoder, &out, w, h);
         let mut sum = [0.0; 3];
-        for p in rgba.chunks_exact(4) {
+        for p in rgba.as_chunks::<4>().0 {
             for c in 0..3 {
                 sum[c] += f64::from(p[c]);
             }

@@ -474,7 +474,7 @@ pub fn rasterise(src: &AtlasSource<'_>, size: usize) -> AtlasTexels {
     } = *src;
     let fs = size as f64;
     let last = (size - 1) as f64;
-    for tri in indices.chunks_exact(3) {
+    for tri in indices.as_chunks::<3>().0 {
         let (a, b, c) = (tri[0] as usize, tri[1] as usize, tri[2] as usize);
         // texel space: x = u * size, y = v * size
         let ax = rd(u, a * 2) * fs;
