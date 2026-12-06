@@ -77,3 +77,38 @@ pub fn bsp_lighting_profile(bsp: &BspFile) -> BspLightingProfile {
                 .all(|&i| i % 2 == 0 && (i as usize) + 1 < bsp.lightmaps.len()),
     }
 }
+
+/// `LIGHTMAP_INTENSITY_FBSP` (SHAG `src/engine/loader/map/MapLoader.ts`):
+/// the baked-lighting gain for a Warsow-format map without an authored one.
+pub const LIGHTMAP_INTENSITY_FBSP: f64 = 2.0;
+
+/// `LIGHTMAP_INTENSITY_IBSP` (`MapLoader.ts`): the baked-lighting gain for a
+/// Quake 3 format map, higher than FBSP's because a Q3 map expects overbright
+/// and a gamma ramp on top.
+pub const LIGHTMAP_INTENSITY_IBSP: f64 = 3.0;
+
+/// `lightmapIntensityFor` (`MapLoader.ts`): the lightmap gain for a map, with
+/// `r_lightmapscale` applied. A missing or nonsensical scale leaves it alone.
+#[must_use]
+pub fn lightmap_intensity_for(is_fbsp: bool, scale: Option<f64>, authored_gain: Option<f64>) -> f64 {
+    let base = if is_fbsp {
+        authored_gain.unwrap_or(LIGHTMAP_INTENSITY_FBSP)
+    } else {
+        LIGHTMAP_INTENSITY_IBSP
+    };
+    base * scale.filter(|s| s.is_finite() && *s > 0.0).unwrap_or(1.0)
+}
+
+#[cfg(test)]
+mod intensity_tests {
+    use super::*;
+
+    #[test]
+    fn ibsp_maps_take_three_and_the_scale_multiplies() {
+        assert_eq!(lightmap_intensity_for(false, None, Some(2.5)), 3.0);
+        assert_eq!(lightmap_intensity_for(false, Some(2.0), None), 6.0);
+        assert_eq!(lightmap_intensity_for(true, Some(1.5), Some(2.5)), 3.75);
+        assert_eq!(lightmap_intensity_for(true, Some(f64::NAN), None), 2.0);
+        assert_eq!(lightmap_intensity_for(true, Some(0.0), Some(4.0)), 4.0);
+    }
+}
