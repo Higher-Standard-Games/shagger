@@ -40,6 +40,11 @@ struct Globals {
     view: mat4x4f,
     // Soft particles: near, far, fade rate, 1 when the scene depth is bound.
     soft: vec4f,
+    // The watercolour's flat tones (wash_tones below).
+    wash_tones: vec4f,
+    wash_shape: vec4f,
+    // x: 1 / blotch, y: 1 when on, z: 1 when lightmapped surfaces keep their light
+    wash_scale: vec4f,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -386,7 +391,11 @@ fn shade(in: VertexOut, front: bool) -> vec4f {
         }
         var emissive = vec3f(0.0);
         if (material.surface.w > 0.5) { emissive = vec3f(1.0) + glow; }
-        let color = image * in.color.rgb + image * dynamic_diffuse(in.world_position, n) + specular + emissive;
+        let diffuse = dynamic_diffuse(in.world_position, n);
+        var color = image * in.color.rgb + image * diffuse + specular + emissive;
+        if (wash_on(false)) {
+            color = wash_tones(color, in.color.rgb + diffuse + emissive, in.world_position);
+        }
         return vec4f(pow(max(color, vec3f(0.0)), vec3f(2.2)), alpha * in.fade.y);
     }
     if ((material.params.z > 0.5 && !vertex_tinted) || in.lightmapped < 0.5) {
@@ -408,6 +417,10 @@ fn shade(in: VertexOut, front: bool) -> vec4f {
             } else {
                 color = light + reflection;
             }
+        }
+        if (wash_on(false)) {
+            // Full bright lights with 1, as Babylon's diffuseBase with lighting disabled.
+            color = wash_tones(color, light, in.world_position);
         }
         return vec4f(pow(color, vec3f(2.2)), alpha * in.fade.y);
     }
@@ -460,6 +473,58 @@ fn shade(in: VertexOut, front: bool) -> vec4f {
     // With image processing as a post-process, default.fragment hands the
     // HDR target linear colour.
     var color = max(base.rgb * tint * (light + spec + diffuse_base) + final_specular + glow, vec3f(0.0));
+    if (wash_on(true)) {
+        // Babylon's StandardMaterial clips the light at 1 before the tones see it.
+        let washed = min(light + spec + diffuse_base + glow, vec3f(1.0));
+        color = wash_tones(max(base.rgb * tint * washed + final_specular, vec3f(0.0)), washed, in.world_position);
+    }
     if (sphere) { color += reflection; }
     return vec4f(pow(color, vec3f(2.2)), alpha * in.fade.y);
+}
+
+// WashTonesPlugin (SHAG, MIT): the light a StandardMaterial surface gets is
+// flattened into three tones (deep, shade, lit) while its albedo is kept,
+// as a watercolourist plans values. A 3D noise in world space moves the
+// borders between the tones, so they stay on the surface as the camera
+// moves. `color` is the lit colour before fog, albedo times `light`, the
+// light Babylon has clipped at 1: it is divided by that light and
+// multiplied by the tone.
+fn wash_hash(p_in: vec3f) -> f32 {
+    var p = fract(p_in * vec3f(0.1031, 0.1030, 0.0973));
+    p += dot(p, p.yxz + 33.33);
+    return fract((p.x + p.y) * p.z);
+}
+
+fn wash_noise(p: vec3f) -> f32 {
+    let i = floor(p);
+    var f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    let e = vec2f(1.0, 0.0);
+    return mix(mix(mix(wash_hash(i), wash_hash(i + e.xyy), f.x), mix(wash_hash(i + e.yxy), wash_hash(i + e.xxy), f.x), f.y),
+               mix(mix(wash_hash(i + e.yyx), wash_hash(i + e.xyx), f.x), mix(wash_hash(i + e.yxx), wash_hash(i + e.xxx), f.x), f.y), f.z);
+}
+
+fn wash_fbm(p_in: vec3f) -> f32 {
+    var p = p_in;
+    var v = 0.0;
+    var a = 0.5;
+    for (var i = 0; i < 3; i++) {
+        v += a * wash_noise(p);
+        p = p * 2.03 + 17.1;
+        a *= 0.5;
+    }
+    return v / 0.875;
+}
+
+fn wash_on(lightmapped: bool) -> bool {
+    return globals.wash_scale.y > 0.5 && !(lightmapped && globals.wash_scale.z > 0.5);
+}
+
+fn wash_tones(color: vec3f, light: vec3f, position: vec3f) -> vec3f {
+    let lit = dot(max(light, vec3f(0.0)), vec3f(0.299, 0.587, 0.114));
+    let x = lit / globals.wash_tones.w + (wash_fbm(position * globals.wash_scale.x) - 0.5) * globals.wash_shape.w;
+    let t1 = smoothstep(globals.wash_shape.x - globals.wash_shape.z, globals.wash_shape.x + globals.wash_shape.z, x);
+    let t2 = smoothstep(globals.wash_shape.y - globals.wash_shape.z, globals.wash_shape.y + globals.wash_shape.z, x);
+    let tone = mix(mix(globals.wash_tones.x, globals.wash_tones.y, t1), globals.wash_tones.z, t2);
+    return color * (tone / clamp(lit, 1e-3, 1.0));
 }

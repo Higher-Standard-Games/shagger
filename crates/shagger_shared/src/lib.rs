@@ -8,6 +8,7 @@ pub mod bsp;
 pub mod collision;
 pub mod core;
 pub mod demo;
+pub mod effects;
 pub mod entities;
 pub mod fdlibm;
 pub mod js;

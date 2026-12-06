@@ -15,6 +15,7 @@ In simulation and protocol code, wherever the TypeScript calls a `Math` function
 | `Math.round(x)` | `js_round(x)` | `f64::round` | ties go toward positive infinity: `Math.round(-2.5)` is `-2`, and a negative input that rounds to zero gives `-0` |
 | `Math.hypot(...xs)` | `js_hypot(&xs)` | `f64::hypot` | V8 scales by the largest value and sums with Kahan compensation; the input sanitizer and the ledge grab use it on every command |
 | `Math.sin`, `Math.cos`, `Math.atan2` | `js_sin`, `js_cos`, `js_atan2` | `f64::sin` and friends | V8 uses fdlibm; the platform's `sin` differs in the last bit for about 3% of inputs, and differs again across platforms |
+| `Math.log`, `Math.exp`, `x ** y`, `Math.pow` | `js_log`, `js_exp`, `js_pow` | `f64::ln`, `f64::exp`, `f64::powf`, the `libm` crate | V8 12 (Node 22) uses fdlibm; the `libm` crate's versions are musl's and differ in the last bit. `Math.asin` matches the `libm` crate's `asin` |
 | `Math.max`, `Math.min`, `Math.sign` | `js_max`, `js_min`, `js_sign` | `f64::max`, `f64::min`, `f64::signum` | NaN and signed zero follow JavaScript |
 | `DataView.setUint32(x)`, `x >>> 0`, `x \| 0` | `to_uint32`, `to_int32`, and the 16- and 8-bit forms | `as` casts | NaN and infinities become 0; everything else truncates toward zero and wraps |
 | `Number(s)`, `parseFloat(s)`, `parseInt(s, 10)` | `js_string_to_number`, `js_parse_float`, `js_parse_int10` | `str::parse` | JavaScript's grammar, white space and partial parses |
@@ -38,4 +39,6 @@ Where a JSON text must be byte for byte what `JSON.stringify` writes, such as th
 
 ## Proving it
 
-Each function is checked against V8's own results on thousands of inputs, including the edge cases (ties, signed zero, subnormals, NaN, the largest values): `tests/js_math_golden.rs`, `js_trig_golden.rs`, `js_atan2_golden.rs` and `js_string_number_golden.rs`. The vectors are written by `tools/golden/generate.mjs` ([Golden vectors](../tools/golden-vectors.md)).
+Each function is checked against V8's own results on thousands of inputs, including the edge cases (ties, signed zero, subnormals, NaN, the largest values): `tests/js_math_golden.rs`, `js_trig_golden.rs`, `js_atan2_golden.rs` and `js_string_number_golden.rs`; `log`, `exp`, `pow` and `asin` in `watercolor_golden.rs`. The vectors are written by `tools/golden/generate.mjs` ([Golden vectors](../tools/golden-vectors.md)).
+
+V8's main branch now takes `log`, `exp`, `pow`, `sin` and the others from LLVM's libc, which rounds correctly and can differ from fdlibm in the last bit. The golden vectors are Node 22's, as SHAG's tests run there.

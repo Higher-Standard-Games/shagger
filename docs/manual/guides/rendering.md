@@ -37,6 +37,33 @@ Babylon culls dynamic lights by screen tile and depth slice. Since every light s
 
 As SHAG's `DefaultRenderingPipeline` with `hdr: true` does, the scene renders into `hdr_target::HdrTarget` (half floats with depth), then image processing (`babylon::post_processes::image_processing_post_process`: exposure, contrast and the vignette) writes the output, and FXAA (`fxaa_post_process`) smooths its edges. `effects::color_correction_post_process` adds the colour-blindness correction. The 2D HUD and egui draw over the result ([UI](./ui.md)).
 
+## Watercolour
+
+`r_watercolor 1` paints the frame as a watercolour on paper, as SHAG's `WatercolorPostProcess`, `WashTonesPlugin` and `PaintedLightmaps` do (SHAG `staging`, synced at `563fd11`). It has three parts, all driven by the `r_watercolor_*` cvars (`effects::watercolor_cvars`, registered with the render variables):
+
+| Part | Module | What it does |
+| --- | --- | --- |
+| The pass | `effects::watercolor_post_process` | over the HDR target, before image processing: the scene's colour turned into pigment density, blurred, then edges, colour bleeding, granulation into the paper, a wobbling ink outline from depth, and the paper with its relief |
+| Flat tones | `rendering/world.wgsl`, `WorldRenderer::set_wash_tones` | the light a world surface gets flattened into three tones (deep, shade, lit), with ragged borders that stay on the surface (`r_watercolor_tones`) |
+| Painted lightmaps | `effects::painted_lightmaps` | `r_watercolor_mode 1`: a Q3 map's lightmaps painted once, on a thread, with brush dabs and a wet-paper simulation, so nothing slides over the world when the camera turns |
+
+A game owns its frame, so it wires the style with `effects::post_processing_manager::Watercolor`:
+
+```rust
+// When a map loads (and set_map(None) before it unloads):
+watercolor.set_map(Some(PaintedLightmaps::new(&bsp, &geometry, f64::from(world.lightmap_level()))));
+// Each frame, before WorldRenderer::prepare:
+with_cvars(|cvars| watercolor.update(cvars, &gpu, Some(&mut world), dt));
+// After the scene, instead of hdr.resolve:
+let config = watercolor.image_processing(&config); // no vignette on bare paper
+let painted = watercolor.apply(&gpu, &mut encoder, &hdr, &camera);
+hdr.resolve_through(&gpu, &mut encoder, &post, &config, painted, &output);
+```
+
+With `r_watercolor 0` (the default) `apply` returns `None`, the tones stay off and the frame is what it was. The paper and the painter are CPU code in `shagger_shared::effects`, checked byte for byte against SHAG's TypeScript (`tests/watercolor_golden.rs`).
+
+Differences from SHAG: the pass reads the scene's own depth buffer (Babylon renders a separate depth map that leaves out blended meshes; here those never wrote depth either). The tones are on the world's StandardMaterial surfaces; SHAGGER's models draw as PBR, which SHAG's tones leave alone too. An FBSP map keeps its layered lightmaps, as in SHAG.
+
 ## Offscreen frames
 
 `rendering::offscreen` renders into an `Rgba8Unorm` image and reads it back, for screenshots, the visual parity harness (RUST.md 8.3) and tests. `render_to_rgba` takes a closure that records into the main pass; the `render_hdr_*` variants run the HDR target and image processing, with an overlay or a UI pass on top. `begin_main_pass`, `begin_overlay_pass` and `begin_ui_pass` give a windowed frame the same passes.
