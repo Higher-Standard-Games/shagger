@@ -27,6 +27,7 @@ use glam::{Mat4, Vec3};
 use super::gpu::Gpu;
 use super::hdr_target::{HDR_FORMAT, HdrTarget};
 use super::model_renderer::{ModelDraw, ModelLight, ModelRenderer};
+use super::morph_compute::MorphInstance;
 use super::offscreen::begin_main_pass;
 use crate::babylon::post_processes::image_processing_post_process::{
     ImageProcessingConfiguration, ImageProcessingPostProcess,
@@ -60,6 +61,28 @@ pub trait StageScene: Send {
     /// handle from the old one is gone, and the next [`Self::frame`] uploads
     /// what it shows again.
     fn renderer_lost(&mut self);
+
+    /// Morph instances for the draws [`Self::frame`] just returned, one per
+    /// draw in the same order (`None` for a draw without morphs). Update
+    /// them with [`MorphCompute::update`](super::morph_compute::MorphCompute::update)
+    /// in `frame`, against the stage's renderer `models`. Empty (the
+    /// default) draws without morphs; so does a list the renderer refuses.
+    fn morphs(&self) -> Vec<Option<&MorphInstance>> {
+        Vec::new()
+    }
+}
+
+/// Prepares `view`'s draws, with `morphs` when the scene gives any and the
+/// renderer takes them, else without. Returns whether the morphs were used.
+fn prepare_view(models: &mut ModelRenderer, gpu: &Gpu, view: &StageView, morphs: &[Option<&MorphInstance>]) -> bool {
+    let morphed = !morphs.is_empty()
+        && models
+            .prepare_with_morphs(gpu, view.view_proj, view.eye, &view.draws, &view.joints, morphs)
+            .is_ok();
+    if !morphed {
+        models.prepare(gpu, view.view_proj, view.eye, &view.draws, &view.joints);
+    }
+    morphed
 }
 
 /// The stage's GPU half, made in the first paint on a device.
@@ -149,14 +172,12 @@ impl<S: StageScene + 'static> Shared<S> {
             textures.update(target.texture, &target.output_view);
         }
         let time = self.start.elapsed().as_secs_f64();
-        let Some(view) = self.scene.frame(gpu, &mut target.models, size, time) else {
+        let Some(mut view) = self.scene.frame(gpu, &mut target.models, size, time) else {
             self.shown = None;
             return;
         };
-        target.models.set_lights(view.lights);
-        target
-            .models
-            .prepare(gpu, view.view_proj, view.eye, &view.draws, &view.joints);
+        target.models.set_lights(std::mem::take(&mut view.lights));
+        prepare_view(&mut target.models, gpu, &view, &self.scene.morphs());
         {
             let mut pass = begin_main_pass(encoder, &target.hdr.color, &target.hdr.depth, wgpu::Color::TRANSPARENT);
             target.models.draw_opaque(&mut pass);
@@ -264,4 +285,74 @@ pub fn arc_rotate_eye(alpha: f32, beta: f32, radius: f32, target: Vec3) -> Vec3 
             radius * beta.cos(),
             radius * alpha.sin() * beta.sin(),
         )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::loader::model::gltf_morph::{MorphModel, tests::fixture};
+    use crate::rendering::model_renderer::ModelMaterialMode;
+    use crate::rendering::morph_compute::{MorphCompute, MorphUpdate};
+    use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+    use glam::Quat;
+
+    fn image(
+        gpu: &Gpu,
+        models: &mut ModelRenderer,
+        view: &StageView,
+        morphs: &[Option<&MorphInstance>],
+    ) -> (bool, Vec<u8>) {
+        let used = prepare_view(models, gpu, view, morphs);
+        let rgba = render_to_rgba(gpu, 64, 64, wgpu::Color::BLACK, |pass| {
+            models.draw_opaque(pass);
+            models.draw_blended(pass);
+        });
+        (used, rgba)
+    }
+
+    /// A scene's morphs are drawn; no morphs, or a list the renderer
+    /// refuses, draws the base mesh as before.
+    #[test]
+    fn stage_draws_scene_morphs_and_falls_back() {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let asset = MorphModel::from_glb(&fixture(|_| {})).unwrap();
+        let compute = MorphCompute::new(&gpu);
+        let mut models = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        let model = compute
+            .upload(&gpu, &mut models, &asset, |_| ModelMaterialMode::AddedLight)
+            .unwrap();
+        let mut instance = compute.create_instance(&gpu, &model, 0).unwrap();
+        compute
+            .update(
+                &gpu,
+                &mut [MorphUpdate {
+                    instance: &mut instance,
+                    weights: &[1., 0.],
+                }],
+            )
+            .unwrap();
+        let world = Mat4::from_scale_rotation_translation(Vec3::splat(0.25), Quat::IDENTITY, Vec3::new(0., -0.5, 0.5));
+        let mut draw = ModelDraw::new(model.model(), 0, world);
+        draw.cull = false;
+        let view = StageView {
+            view_proj: Mat4::IDENTITY,
+            eye: Vec3::new(0., 0., -2.),
+            lights: Vec::new(),
+            draws: vec![draw],
+            joints: Vec::new(),
+        };
+        let (used, plain) = image(&gpu, &mut models, &view, &[]);
+        assert!(!used);
+        assert!(plain.as_chunks::<4>().0.iter().any(|p| p[0] != 0));
+        let (used, morphed) = image(&gpu, &mut models, &view, &[Some(&instance)]);
+        assert!(used);
+        assert_ne!(morphed, plain, "the morph moves the mesh");
+        // Not one per draw: refused, drawn without morphs.
+        let (used, refused) = image(&gpu, &mut models, &view, &[Some(&instance), None]);
+        assert!(!used);
+        assert_eq!(refused, plain);
+    }
 }
