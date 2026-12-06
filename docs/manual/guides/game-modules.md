@@ -31,6 +31,9 @@ SHAGGER ports them wave by wave. This page lists what is ported, where it lives 
 | `lighting/PixelConeLight.ts` | `lighting::pixel_cone_light` (numbers: `shagger_shared::lighting::pixel_cone_light`) | `CONE_LIGHT_WGSL` is appended to the diorama shader; the diorama's `settings_mut().cone` is the lamp. Uniforms bit for bit with V8. |
 | `effects/KuwaharaPostProcess.ts` | `effects::kuwahara_post_process` | No attach and detach: `apply` returns `None` while the settings leave it off. |
 | `effects/InkPostProcess.ts` | `effects::ink_post_process` (numbers: `shagger_shared::effects::ink_post_process`) | The depths come in `InkDepths` (usually the diorama's `depth_map()`); the marked meshes' depth is a texture the game draws, not a mesh filter. Uniforms bit for bit with V8. |
+| `rendering/PixelLayer.ts` | `rendering::pixel_layer`, `pixel_layer.wgsl` (numbers: `shagger_shared::rendering::pixel_layer`) | The game draws the layer's models into `target()` (cleared by `begin`) instead of the scene: there are no `add`, `remove` or `includeIn`. `update(gpu, screen)` builds, resizes and tears down; `apply` is the composite, first in the chain. Uniforms bit for bit with V8. |
+| `rendering/SeeThrough.ts` | `rendering::see_through`, `see_through.wgsl`, the cut in `world.wgsl` (numbers: `shagger_shared::rendering::see_through`) | The cut is in the world's shader for every world surface (`WorldRenderer::set_see_through`); models are not cut. `before_render(&SeeView)` is the per-frame observer; `apply` draws the ghost (through a closure, usually `WorldRenderer::draw_geometry`) and the ink. `cutDepth` is not needed and `cap` is not drawn yet (see [Rendering](./rendering.md#hd-2d-passes)). Cut state, `cuts` and ink uniforms bit for bit with V8. |
+| `rendering/SeeThroughBlockers.ts` | `shagger_shared::rendering::see_through_blockers` | The BSP comes as a `BrushSource` (`BrushSource::from(&bsp.common)`); boxes are `[f64; 3]` pairs. Bit for bit with V8. |
 | `rendering/TextureSampling.ts` | `rendering::texture_sampling` | The world's image textures only: `WorldRenderer::set_image_sampling` swaps between two bind groups per surface. |
 
 `babylon::cameras::arc_rotate_camera` is the part of Babylon's `ArcRotateCamera` the rigs need: the angles, limits, `setTarget`, the view and a picking ray. `to_camera()` hands it to the renderer's `Camera`.
@@ -47,7 +50,10 @@ The HD-2D passes run over the HDR scene before image processing, each taking the
 
 ```rust
 let input = PassInput::scene(&hdr, &camera);
-let mut colour = diorama.apply(&gpu, &mut encoder, input, focus_distance, None);
+// The pixel layer first, so the models get mist, blur and grading too
+let layered = pixel_layer.apply(&gpu, &mut encoder, input, None);
+let input = input.with_source(layered.unwrap_or(&hdr.color));
+let mut colour = diorama.apply(&gpu, &mut encoder, input, focus_distance, pixel_layer.depth_map());
 if let Some(c) = kuwahara.apply(&gpu, &mut encoder, input.with_source(colour.unwrap_or(&hdr.color))) {
     colour = Some(c);
 }
@@ -55,8 +61,15 @@ let depths = InkDepths { depth: diorama.depth_map(), ..InkDepths::default() };
 if let Some(c) = ink.apply(&gpu, &mut encoder, input.with_source(colour.unwrap_or(&hdr.color)), depths) {
     colour = Some(c);
 }
+if let Some(c) = see_through.apply(&gpu, &mut encoder, input.with_source(colour.unwrap_or(&hdr.color)), |pass| {
+    world.draw_geometry(pass, &visible)
+}) {
+    colour = Some(c);
+}
 hdr.resolve_through(&gpu, &mut encoder, &post, &config, colour, &output);
 ```
+
+The see-through also needs, each frame before the world's `prepare`, `see_through.before_render(&view)` and `world.set_see_through(see_through.cut_uniforms().as_ref())`. With `SeeThroughBlockers`, set `see_through.blockers` from `blockers.update(eye, &points, dt)` first.
 
 Each pass owns its target, so the colours stay borrowed from the passes until the frame is encoded. The mood grade is `GradeMixer::update` each frame, put into the diorama's `settings_mut().grade`.
 
@@ -66,10 +79,12 @@ The modules that a headless simulation may run (random numbers, colours, walking
 
 `tools/golden/diorama.mjs` runs SHAG's `GradeMixer` over scripted pushes, pops, zones and fades, `blend`, `lutStrip`, and the `onApply` of the diorama (with the cone light), Kuwahara and ink passes on a NullEngine with a recording effect, and `crates/shagger_shared/tests/diorama_golden.rs` checks every grade and uniform bit for bit (and `Math.tan`, now `js_tan`). GPU tests in the three pass modules check the shaders validate and draw on a real adapter.
 
+`tools/golden/see_through.mjs` runs SHAG's `SeeThroughBlockers` over synthetic brush maps (streets, terraces, roof parts, fences, bridges, a hilly floor), its `SeeThrough` before each frame and `cuts` over random views and blocker lists, and the ink and `PixelLayer` composite `onApply`, on a NullEngine; `crates/shagger/tests/see_through_golden.rs` checks every building, blocker box, fade, cut state and uniform bit for bit. GPU tests in `rendering::see_through` and `rendering::pixel_layer` check the shaders and draw the composite on a real adapter.
+
 `tools/golden/sprites.mjs` runs SHAG's `fitSpriteLight`, `LitSprite`, `LitSpriteBatch` and `ScatterSprites` on a Babylon NullEngine, with scripted light grid, occlusion and `Math.random` answers, and `crates/shagger/tests/sprites_golden.rs` checks every light, matrix, edge value, shadow corner, glow quad and buffer, bit for bit. GPU tests in `sprites::sprite_materials` draw the sprites, shadows, glows, batches and scatter on a real adapter.
 
 `tools/golden/game_modules.mjs` runs SHAG's own `Random`, `Color`, `ArcadeCar`, `SideWalk`, `GroundPath` (over a synthetic probe) and `GroundWalker` with `TiledCollision` (over synthetic maps through `SweepCollisionBackend`), and `crates/shagger_shared/tests/game_modules_golden.rs` checks the Rust against every number, bit for bit.
 
 ## Not ported yet
 
-The rest of the HD-2D look (the pixel layer, see-through, lights over baked light), day and night lighting, the effects, sprite stacks and rig figures, the pixel UI pieces, and generated sound and music. SHAG's command-line tools (`pixelgen`, `blockmap`, `paint`) stay in TypeScript: they make assets offline.
+The rest of the HD-2D look (lights over baked light), day and night lighting, the effects, sprite stacks and rig figures, the pixel UI pieces, and generated sound and music. SHAG's command-line tools (`pixelgen`, `blockmap`, `paint`) stay in TypeScript: they make assets offline.

@@ -72,6 +72,12 @@ HD-2D pixel sprites (`sprites`) draw with their own pipelines over the scene's d
 
 SHAG's diorama (tilt-shift depth of field, mist, height haze, grade, mood grade with lookup tables, vignette, spotlight, shade field, grain and the pixel cone light), Kuwahara and ink passes are `effects::diorama_post_process`, `effects::kuwahara_post_process` and `effects::ink_post_process`. They run between the scene and image processing, as the watercolour does; [Game modules](./game-modules.md#full-screen-passes) shows the chain. Their depth is `effects::view_depth::ViewDepth`: the scene's depth buffer turned into camera-space Z (0 where nothing was drawn) in a full-float target, which stands in for the Babylon `DepthRenderer` SHAG renders. Surfaces that do not write depth are left out of it, as SHAG leaves blended meshes out.
 
+### Pixel layer and see-through
+
+SHAG's pixel layer is `rendering::pixel_layer`: the game draws chosen models into the layer's own small target (screen size over `pixel_size`) and leaves them out of the scene, and the layer's composite, first in the pass chain, puts them back as big square pixels where they are nearer than the scene, with outlines, inner edges, Kuwahara cleanup and colour levels. Its depth (`depth_map()`) goes to the diorama and ink as their extra depth.
+
+SHAG's see-through is `rendering::see_through`. The cut is part of the world's shader (`world.wgsl`, `WorldRenderer::set_see_through`): every world fragment inside the circle round the target, nearer the camera than the target and above its feet, is discarded with an ordered dither on the rim, or only inside the blocker boxes when the game gives them. Because cut fragments never write depth, the depth every later pass reads already has the cut taken out, which SHAG does with `cutDepth`. A ghost pass draws the same cut fragments' distance and rim into a small float target, and the ink pass outlines them over the scene. Models are not cut, and the `cap` setting (painting the insides the cut lays bare in one colour) is not drawn yet: it needs the world's back faces drawn while the cut is on.
+
 ## Offscreen frames
 
 `rendering::offscreen` renders into an `Rgba8Unorm` image and reads it back, for screenshots, the visual parity harness (RUST.md 8.3) and tests. `render_to_rgba` takes a closure that records into the main pass; the `render_hdr_*` variants run the HDR target and image processing, with an overlay or a UI pass on top. `begin_main_pass`, `begin_overlay_pass` and `begin_ui_pass` give a windowed frame the same passes.

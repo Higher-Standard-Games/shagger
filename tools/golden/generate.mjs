@@ -309,6 +309,15 @@ execFileSync(
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
 
+// --- HD-2D pixel layer and see-through: SeeThroughBlockers on synthetic
+// brushes, SeeThrough's cut state and ink, the PixelLayer composite on a
+// NullEngine (SHAG needs its node_modules) ------------------------------------
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "see_through.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);
+
 // --- HD-2D sprites: LitSprite, LitSpriteBatch, ScatterSprites on a NullEngine
 // (imports SHAG's BspManager: SHAG needs its node_modules, jszip and pngjs too) --
 execFileSync(

@@ -62,6 +62,7 @@ use crate::loader::shader::q3_shader_types::{
 use crate::loader::shader::q3_stage_evaluation::{TcState, create_tc_state, evaluate_wave_func, step_tc_mods_into};
 use crate::loader::texture::skybox_loader::SkyboxFaces;
 use crate::loader::texture::texture_extensions::strip_texture_extension;
+use crate::rendering::see_through::{SEE_CUT_ROWS, SeeCutUniforms};
 use crate::rendering::sky_renderer::upload_cube;
 
 /// The depth buffer format.
@@ -87,6 +88,9 @@ struct Globals {
     /// `washShape`, and 1 / blotch, 1 when on, 1 when the lightmapped
     /// surfaces keep their light (their lightmaps are painted).
     wash: [[f32; 4]; 3],
+    /// The see-through's cut (`SeeThroughPlugin`): see
+    /// [`SeeCutUniforms`](super::see_through::SeeCutUniforms).
+    see: [[f32; 4]; SEE_CUT_ROWS],
 }
 
 /// `Q3_SOFT_FADE_RATE`: a soft particle fades in over 50 units of depth.
@@ -395,6 +399,8 @@ pub struct WorldRenderer {
     fog: FogUniforms,
     /// The flat tones, from the next `prepare` (`set_wash_tones`).
     wash: [[f32; 4]; 3],
+    /// The see-through's cut, from the next `prepare` (`set_see_through`).
+    see: [[f32; 4]; SEE_CUT_ROWS],
     /// Batches another renderer draws (`set_hidden_batches`).
     hidden: Vec<bool>,
     /// Each batch's `func_explosive` brush model, if any.
@@ -1365,6 +1371,7 @@ impl WorldRenderer {
             dynamic: DynamicLightBlock::default(),
             fog: FogUniforms::default(),
             wash: [[0.0; 4]; 3],
+            see: [[0.0; 4]; SEE_CUT_ROWS],
             hidden: Vec::new(),
             brush_models: geometry.batches.iter().map(|b| b.brush_model).collect(),
             disabled: vec![false; geometry.batches.len()],
@@ -1676,6 +1683,28 @@ impl WorldRenderer {
         };
     }
 
+    /// `SeeThroughPlugin` on the world's materials: cut the see-through's
+    /// circle out of every surface from the next [`prepare`](Self::prepare),
+    /// or nothing (`None`).
+    pub fn set_see_through(&mut self, cut: Option<&SeeCutUniforms>) {
+        self.see = cut.map_or([[0.0; 4]; SEE_CUT_ROWS], SeeCutUniforms::rows);
+    }
+
+    /// Records every surface's triangles of the batches `visible` keeps
+    /// with whatever pipeline and groups the caller bound (group 0 and up),
+    /// the world's vertex and index buffers set: for passes that draw the
+    /// world with their own material (the see-through's ghost).
+    pub fn draw_geometry(&self, pass: &mut wgpu::RenderPass<'_>, visible: &[bool]) {
+        pass.set_vertex_buffer(0, self.vertex_buffer.slice(..));
+        pass.set_index_buffer(self.index_buffer.slice(..), wgpu::IndexFormat::Uint32);
+        for pass_ in &self.passes[..self.opaque_count] {
+            if !visible.get(pass_.batch).copied().unwrap_or(true) || self.is_hidden(pass_.batch) {
+                continue;
+            }
+            pass.draw_indexed(pass_.first_index..pass_.first_index + pass_.index_count, 0, 0..1);
+        }
+    }
+
     /// The world fog to draw, from the next [`prepare`](Self::prepare).
     pub fn set_fog(&mut self, fog: FogUniforms) {
         self.fog = fog;
@@ -1693,6 +1722,7 @@ impl WorldRenderer {
             view: self.soft_view,
             soft: self.soft_params,
             wash: self.wash,
+            see: self.see,
         };
         gpu.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
