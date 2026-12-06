@@ -4,7 +4,9 @@
 
 pub mod bsp_caster_shadow_plugin;
 pub mod bsp_reflection_plugin;
+pub mod day_cycle;
 pub mod flicker_lights;
+pub mod lightmap_mixer;
 pub mod pixel_cone_light;
 pub mod reflection_volumes;
 pub mod switched_lights;

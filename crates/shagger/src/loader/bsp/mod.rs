@@ -12,4 +12,5 @@ pub mod liquid_classifier;
 pub mod map_particles;
 pub mod mesh;
 pub mod pvs_culler;
+pub mod tile_neighbours;
 pub mod world_fog;

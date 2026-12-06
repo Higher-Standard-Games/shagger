@@ -51,6 +51,17 @@ struct Globals {
     caster: CasterShadow,
     // The reflection volumes (reflect_volumes below).
     reflect: Reflect,
+    // The lightmap mix (mixed_light below).
+    mix: LightmapMix,
+};
+
+// LightmapMixPlugin and LayeredLightmapMixPlugin (SHAG, MIT): each slot's
+// first layer in the mix array (its set times the pages); each slot's tint;
+// x 1 when on, y 1 when the sets have direction pages.
+struct LightmapMix {
+    layers: vec4f,
+    tints: array<vec4f, 4>,
+    params: vec4f,
 };
 
 // BspReflectionPlugin (SHAG, MIT): the eye and w the blur (mip level); x
@@ -92,6 +103,9 @@ struct SeeCut {
 @group(0) @binding(1) var lightmap: texture_2d_array<f32>;
 @group(0) @binding(2) var lightmap_direction: texture_2d_array<f32>;
 @group(0) @binding(3) var lightmap_sampler: sampler;
+// The lightmap mix's sets of every page, and their direction pages.
+@group(0) @binding(4) var mix_lightmap: texture_2d_array<f32>;
+@group(0) @binding(5) var mix_direction: texture_2d_array<f32>;
 // The scene depth behind soft particles, copied after the opaque pass.
 @group(2) @binding(0) var soft_depth: texture_depth_2d;
 // The caster shadow map (depth along the sun, 1 where nothing casts).
@@ -435,7 +449,13 @@ fn shade(in: VertexOut, front: bool) -> vec4f {
         if (in.lightmapped > 0.5) {
             let layer = floor(in.uv2.x * 0.5);
             let uv = vec2f(in.uv2.x - layer * 2.0, in.uv2.y);
-            lit = base.rgb * textureSampleLevel(lightmap, lightmap_sampler, uv, i32(layer), 0.0).rgb * globals.lighting.x;
+            var light = textureSampleLevel(lightmap, lightmap_sampler, uv, i32(layer), 0.0).rgb * globals.lighting.x;
+            if (globals.mix.params.x > 0.5) {
+                var n = normalize(in.normal);
+                if (!front) { n = -n; }
+                light = mixed_light(uv, layer, n);
+            }
+            lit = base.rgb * light;
         }
         var color = lit + glow_sample.rgb;
         if (material.gloss.x > 0.5) { color = mix(lit, glow_sample.rgb, glow_sample.a); }
@@ -517,6 +537,10 @@ fn shade(in: VertexOut, front: bool) -> vec4f {
             let half_vector = normalize(dir + view);
             spec = gloss_map * material.gloss.x * pow(max(dot(n, half_vector), 0.0), material.gloss.y);
         }
+    }
+    // The lightmap mix swaps the baked light (the gloss keeps the page's direction)
+    if (globals.mix.params.x > 0.5) {
+        light = mixed_light(uv, layer, n);
     }
 
     if (material.surface.z > 0.5) {
@@ -773,4 +797,24 @@ fn reflect_volumes(in: VertexOut, front: bool, color: vec3f, pbr: bool) -> vec3f
     }
     let shown = pow(max(color, vec3f(0.0)), vec3f(1.0 / 2.2));
     return pow(max(shown * keep + sum.rgb, vec3f(0.0)), vec3f(2.2));
+}
+
+// LightmapMixPlugin and LayeredLightmapMixPlugin (SHAG, MIT): the light of
+// up to four sets, each times its tint, at a page's texel; with direction
+// pages each set lights by N.L with its own direction. Scaled by the map's
+// level as the single bake is.
+fn mixed_light(uv: vec2f, page: f32, n: vec3f) -> vec3f {
+    let m = globals.mix;
+    var sum = vec3f(0.0);
+    for (var i = 0; i < 4; i++) {
+        let layer = i32(m.layers[i] + page);
+        var light = textureSampleLevel(mix_lightmap, lightmap_sampler, uv, layer, 0.0).rgb * m.tints[i].rgb;
+        if (m.params.y > 0.5) {
+            let dir = textureSampleLevel(mix_direction, lightmap_sampler, uv, layer, 0.0).rgb - vec3f(0.5);
+            let world = normalize((material.model * vec4f(dir, 0.0)).xyz);
+            light = light * max(dot(n, world), 0.0);
+        }
+        sum += light;
+    }
+    return sum * globals.lighting.x;
 }

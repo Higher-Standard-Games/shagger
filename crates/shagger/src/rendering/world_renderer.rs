@@ -53,6 +53,7 @@ use super::world_materials::{
 use crate::babylon::materials::texture::get_texture_matrix;
 use crate::effects::wash_tones_plugin::WashTonesSettings;
 use crate::lighting::caster_shadow_map::CASTER_SHADOW_FORMAT;
+use crate::lighting::lightmap_mixer::{LIGHTMAP_MIX_ROWS, LightmapMixReceiver};
 use crate::loader::bsp::bsp_caster_shadow_plugin::{CASTER_SHADOW_ROWS, CasterShadowReceiver};
 use crate::loader::bsp::bsp_lighting_profile::bsp_lighting_profile;
 use crate::loader::bsp::bsp_loader::BspFile;
@@ -100,6 +101,9 @@ struct Globals {
     /// The reflection volumes (`BspReflectionPlugin`): see
     /// [`ReflectionReceiver`](crate::loader::bsp::bsp_reflection_plugin::ReflectionReceiver).
     reflect: [[f32; 4]; REFLECTION_ROWS],
+    /// The lightmap mix (`LightmapMixPlugin`): see
+    /// [`LightmapMixReceiver`](crate::lighting::lightmap_mixer::LightmapMixReceiver).
+    mix: [[f32; 4]; LIGHTMAP_MIX_ROWS],
 }
 
 /// `Q3_SOFT_FADE_RATE`: a soft particle fades in over 50 units of depth.
@@ -383,6 +387,14 @@ pub struct WorldRenderer {
     lightmap_sampler: wgpu::Sampler,
     /// Layers bound in place of `lightmap` (painted ones), when any.
     lightmap_override: Option<wgpu::Texture>,
+    /// The lightmap mix's sets of every page and their direction pages
+    /// (`set_lightmap_mix_layers`; one blank layer each without a mix).
+    mix_layers: wgpu::Texture,
+    mix_directions: wgpu::Texture,
+    /// The mix, from the next `prepare` (`set_lightmap_mix`).
+    mix: [[f32; 4]; LIGHTMAP_MIX_ROWS],
+    /// The lightmap pages: size, count, whether raw (FBSP), whether deluxe.
+    pages: LightmapPages,
     texture_bind_groups: Vec<wgpu::BindGroup>,
     /// `texture_bind_groups` with the images sampled nearest.
     nearest_bind_groups: Vec<wgpu::BindGroup>,
@@ -579,6 +591,72 @@ fn upload_layers(gpu: &Gpu, label: &str, size: u32, layers: u32, rgba: &[u8]) ->
     )
 }
 
+/// The lightmap mix's arrays (`WorldRenderer::set_lightmap_mix_layers`):
+/// RGBA layers `size` × `size` each.
+#[derive(Debug, Clone, Copy)]
+pub struct LightmapMixLayers<'a> {
+    pub size: u32,
+    /// Every set of every page: set `s` of page `p` at layer `s * pages + p`.
+    pub layers: &'a [u8],
+    /// The sets' direction pages alike, when deluxe.
+    pub directions: Option<&'a [u8]>,
+}
+
+/// A map's lightmap pages (`WorldRenderer::lightmap_pages`).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct LightmapPages {
+    /// Texels across a page.
+    pub size: u32,
+    /// Pages (layers of the lightmap array).
+    pub count: u32,
+    /// FBSP pages: raw bytes (SHAG's layered surfaces); IBSP pages go
+    /// through the IBSP curve.
+    pub raw: bool,
+    /// With deluxe (direction) pages.
+    pub deluxe: bool,
+    /// The map's gain (`bspLightingProfile(bsp).gain`).
+    pub gain: f64,
+}
+
+fn globals_bind_group(
+    gpu: &Gpu,
+    layout: &wgpu::BindGroupLayout,
+    buffer: &wgpu::Buffer,
+    [lightmap, direction, mix, mix_directions]: [&wgpu::Texture; 4],
+    sampler: &wgpu::Sampler,
+) -> wgpu::BindGroup {
+    gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("world globals"),
+        layout,
+        entries: &[
+            wgpu::BindGroupEntry {
+                binding: 0,
+                resource: buffer.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 1,
+                resource: wgpu::BindingResource::TextureView(&array_view(lightmap)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&array_view(direction)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::Sampler(sampler),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&array_view(mix)),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&array_view(mix_directions)),
+            },
+        ],
+    })
+}
+
 fn array_view(texture: &wgpu::Texture) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor {
         dimension: Some(wgpu::TextureViewDimension::D2Array),
@@ -692,6 +770,8 @@ impl WorldRenderer {
                 texture_entry(1, wgpu::TextureViewDimension::D2Array),
                 texture_entry(2, wgpu::TextureViewDimension::D2Array),
                 sampler_entry(3),
+                texture_entry(4, wgpu::TextureViewDimension::D2Array),
+                texture_entry(5, wgpu::TextureViewDimension::D2Array),
             ],
         });
         let texture_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -773,28 +853,16 @@ impl WorldRenderer {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
             mapped_at_creation: false,
         });
-        let globals_bind_group = device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world globals"),
-            layout: &globals_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: globals_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&array_view(&lightmap)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&array_view(&direction)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&lightmap_sampler),
-                },
-            ],
-        });
+        let blank_layer = [255u8; 4];
+        let mix_layers = upload_layers(gpu, "lightmap_mix_layers (none)", 1, 1, &blank_layer);
+        let mix_directions = upload_layers(gpu, "lightmap_mix_directions (none)", 1, 1, &blank_layer);
+        let globals_bind_group = globals_bind_group(
+            gpu,
+            &globals_layout,
+            &globals_buffer,
+            [&lightmap, &direction, &mix_layers, &mix_directions],
+            &lightmap_sampler,
+        );
 
         // Images by candidate list, shared between passes; a bind group per
         // pass. Surfaces without companions read a flat normal and no gloss.
@@ -1409,6 +1477,16 @@ impl WorldRenderer {
             lightmap_direction: direction,
             lightmap_sampler,
             lightmap_override: None,
+            mix_layers,
+            mix_directions,
+            mix: [[0.0; 4]; LIGHTMAP_MIX_ROWS],
+            pages: LightmapPages {
+                size,
+                count: pages.len() as u32,
+                raw,
+                deluxe: stride == 2,
+                gain: profile.gain,
+            },
             texture_bind_groups,
             nearest_bind_groups,
             image_sampling: ImageSampling::Default,
@@ -1700,29 +1778,62 @@ impl WorldRenderer {
             let count = (rgba.len() / (size as usize * size as usize * 4)) as u32;
             upload_layers(gpu, "lightmap_layers (painted)", size, count, rgba)
         });
+        self.rebind_globals(gpu);
+    }
+
+    fn rebind_globals(&mut self, gpu: &Gpu) {
         let lightmap = self.lightmap_override.as_ref().unwrap_or(&self.lightmap);
-        self.globals_bind_group = gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("world globals"),
-            layout: &self.globals_layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.globals_buffer.as_entire_binding(),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 1,
-                    resource: wgpu::BindingResource::TextureView(&array_view(lightmap)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 2,
-                    resource: wgpu::BindingResource::TextureView(&array_view(&self.lightmap_direction)),
-                },
-                wgpu::BindGroupEntry {
-                    binding: 3,
-                    resource: wgpu::BindingResource::Sampler(&self.lightmap_sampler),
-                },
+        self.globals_bind_group = globals_bind_group(
+            gpu,
+            &self.globals_layout,
+            &self.globals_buffer,
+            [
+                lightmap,
+                &self.lightmap_direction,
+                &self.mix_layers,
+                &self.mix_directions,
             ],
-        });
+            &self.lightmap_sampler,
+        );
+    }
+
+    /// The map's lightmap pages, as the lightmap mixer needs them.
+    #[must_use]
+    pub fn lightmap_pages(&self) -> LightmapPages {
+        self.pages
+    }
+
+    /// Binds the lightmap mix's arrays, or blank ones with `None`. Turn the
+    /// mix on with [`Self::set_lightmap_mix`].
+    pub fn set_lightmap_mix_layers(&mut self, gpu: &Gpu, arrays: Option<LightmapMixLayers<'_>>) {
+        let blank = [255u8; 4];
+        let layer_count = |size: u32, rgba: &[u8]| (rgba.len() / (size as usize * size as usize * 4)) as u32;
+        match arrays {
+            Some(LightmapMixLayers {
+                size,
+                layers,
+                directions,
+            }) => {
+                self.mix_layers = upload_layers(gpu, "lightmap_mix_layers", size, layer_count(size, layers), layers);
+                self.mix_directions = match directions {
+                    Some(d) => upload_layers(gpu, "lightmap_mix_directions", size, layer_count(size, d), d),
+                    None => upload_layers(gpu, "lightmap_mix_directions (none)", 1, 1, &blank),
+                };
+            }
+            None => {
+                self.mix_layers = upload_layers(gpu, "lightmap_mix_layers (none)", 1, 1, &blank);
+                self.mix_directions = upload_layers(gpu, "lightmap_mix_directions (none)", 1, 1, &blank);
+                self.mix = [[0.0; 4]; LIGHTMAP_MIX_ROWS];
+            }
+        }
+        self.rebind_globals(gpu);
+    }
+
+    /// `LightmapMixPlugin` (and `LayeredLightmapMixPlugin`) on the
+    /// lightmapped surfaces: their light is the mix from the next
+    /// [`prepare`](Self::prepare), or the single bake again (`None`).
+    pub fn set_lightmap_mix(&mut self, receiver: Option<&LightmapMixReceiver>) {
+        self.mix = receiver.map_or([[0.0; 4]; LIGHTMAP_MIX_ROWS], LightmapMixReceiver::rows);
     }
 
     /// The light a byte of 255 in a lightmap page gives (the map's gain).
@@ -1824,6 +1935,7 @@ impl WorldRenderer {
             see: self.see,
             caster: self.caster,
             reflect: self.reflect,
+            mix: self.mix,
         };
         gpu.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));

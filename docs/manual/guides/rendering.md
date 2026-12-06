@@ -88,6 +88,12 @@ SHAG's lamps over a baked map are `lighting::flicker_lights` (fire and torch fli
 
 `lighting::reflection_volumes` gives up to four boxes of a map wet, reflecting surfaces (SHAG's `ReflectionVolumes` and `BspReflectionPlugin`). Each volume captures one 256-pixel cube of the static world and sky, with mipmaps, from a point inside it, and every lightmapped surface inside the box adds the cube's reflection, box-projected round the volume, over a slightly darkened colour; puddles make flat mirror pools where world noise says water stands. The capture draws the world six times with its own camera, so call `capture` outside a frame and `prepare` the world again after it; while it runs the surfaces bind blank cubes, since a texture cannot be read while it is drawn into. The reflection is added after the caster shadows and before fog.
 
+### Day and night
+
+SHAG's mixed lightmaps are `lighting::lightmap_mixer`: a map's light baked once per light source (sky, lamps, the sun at several hours, the moon) by the block map compiler, in a sidecar next to the BSP, and mixed live. `LightmapMixer::attach` uploads every set of every page as one texture array (group 0 of the world's shader, beside the lightmap pages), and the world's shader swaps each lightmapped surface's baked light for up to four sets, each times its tint; with direction pages each set lights by N·L with its own direction. `lighting::day_cycle` gives the tints for an hour (`day_cycle_mix`, with cloud cover and lightning) and the sun's direction (`sun_direction_at`), and `sample_grid` the mixed light grid for sprites and models. A map whose sets would pass the device's `max_texture_array_layers` keeps its single bake; SHAG splits such maps into runs of pages, which one array per world cannot.
+
+`loader::bsp::tile_neighbours` draws the tiles of a world cut into maps on a grid round the loaded one, each its own `WorldRenderer` over geometry moved by its offset.
+
 ## Offscreen frames
 
 `rendering::offscreen` renders into an `Rgba8Unorm` image and reads it back, for screenshots, the visual parity harness (RUST.md 8.3) and tests. `render_to_rgba` takes a closure that records into the main pass; the `render_hdr_*` variants run the HDR target and image processing, with an overlay or a UI pass on top. `begin_main_pass`, `begin_overlay_pass` and `begin_ui_pass` give a windowed frame the same passes.

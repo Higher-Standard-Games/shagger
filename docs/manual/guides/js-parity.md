@@ -14,7 +14,7 @@ In simulation and protocol code, wherever the TypeScript calls a `Math` function
 | --- | --- | --- | --- |
 | `Math.round(x)` | `js_round(x)` | `f64::round` | ties go toward positive infinity: `Math.round(-2.5)` is `-2`, and a negative input that rounds to zero gives `-0` |
 | `Math.hypot(...xs)` | `js_hypot(&xs)` | `f64::hypot` | V8 scales by the largest value and sums with Kahan compensation; the input sanitizer and the ledge grab use it on every command |
-| `Math.sin`, `Math.cos`, `Math.atan2` | `js_sin`, `js_cos`, `js_atan2` | `f64::sin` and friends | V8 uses fdlibm; the platform's `sin` differs in the last bit for about 3% of inputs, and differs again across platforms |
+| `Math.sin`, `Math.cos`, `Math.atan2`, `Math.acos` | `js_sin`, `js_cos`, `js_atan2`, `js_acos` | `f64::sin` and friends | V8 uses fdlibm; the platform's `sin` differs in the last bit for about 3% of inputs, and differs again across platforms |
 | `Math.log`, `Math.exp` | `js_log`, `js_exp` | `f64::ln`, `f64::exp`, the `libm` crate | V8 uses fdlibm; the `libm` crate's versions are musl's and differ in the last bit. `Math.asin` matches the `libm` crate's `asin` |
 | `x ** y`, `Math.pow` | `js_pow` | `f64::powf` alone | V8 13 (Node 24, Chrome) keeps the spec's special cases and calls the C library's `pow` for the rest, so the result is the platform's in V8 and here alike (glibc's on Linux, where the golden vectors are checked) |
 | `Math.max`, `Math.min`, `Math.sign` | `js_max`, `js_min`, `js_sign` | `f64::max`, `f64::min`, `f64::signum` | NaN and signed zero follow JavaScript |
@@ -40,6 +40,6 @@ Where a JSON text must be byte for byte what `JSON.stringify` writes, such as th
 
 ## Proving it
 
-Each function is checked against V8's own results on thousands of inputs, including the edge cases (ties, signed zero, subnormals, NaN, the largest values): `tests/js_math_golden.rs`, `js_trig_golden.rs`, `js_atan2_golden.rs` and `js_string_number_golden.rs`; `log`, `exp`, `pow` and `asin` in `watercolor_golden.rs`. The vectors are written by `tools/golden/generate.mjs` ([Golden vectors](../tools/golden-vectors.md)).
+Each function is checked against V8's own results on thousands of inputs, including the edge cases (ties, signed zero, subnormals, NaN, the largest values): `tests/js_math_golden.rs`, `js_trig_golden.rs`, `js_atan2_golden.rs` and `js_string_number_golden.rs`; `log`, `exp`, `pow` and `asin` in `watercolor_golden.rs`; `acos` in `day_night_golden.rs`. The vectors are written by `tools/golden/generate.mjs` ([Golden vectors](../tools/golden-vectors.md)).
 
 The golden vectors come from Node 24, the version SHAG pins (`.nvmrc`). Node 22 gives the same results except for `**`, which V8 12 computed with fdlibm (`fdlibm::pow`). V8's main branch is moving `log`, `exp`, `sin` and the others to LLVM's libc, which rounds correctly; when Node picks that up, regenerate and check.
