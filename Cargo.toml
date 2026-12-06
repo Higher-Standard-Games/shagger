@@ -3,7 +3,7 @@ resolver = "3"
 members = ["crates/shagger_shared", "crates/shagger"]
 
 [workspace.package]
-version = "0.0.1"
+version = "1.1.0"
 edition = "2024"
 rust-version = "1.95"
 repository = "https://github.com/Higher-Standard-Games/shagger"
@@ -15,4 +15,4 @@ unsafe_code = "deny"
 all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
-shagger_shared = { path = "crates/shagger_shared", version = "0.0.1" }
+shagger_shared = { path = "crates/shagger_shared", version = "1.1.0" }

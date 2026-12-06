@@ -3209,7 +3209,7 @@ dependencies = [
 
 [[package]]
 name = "shagger"
-version = "0.0.1"
+version = "1.1.0"
 dependencies = [
  "block_compression",
  "bytemuck",
@@ -3253,7 +3253,7 @@ dependencies = [
 
 [[package]]
 name = "shagger_shared"
-version = "0.0.1"
+version = "1.1.0"
 dependencies = [
  "flate2",
  "libm",
