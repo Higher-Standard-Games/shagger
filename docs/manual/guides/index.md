@@ -4,15 +4,15 @@ Each guide covers one subsystem's Rust API and where it differs from SHAG. The b
 
 | Guide | Covers | SHAG's page |
 | --- | --- | --- |
-| [Cvars and console](./cvars-and-console.md) | `core::cvar`, `console`, `debug::debug_console` | [Cvar system](https://shag.dev/guides/cvar-system.html), [Console system](https://shag.dev/guides/console-system.html) |
+| [Cvars and console](./cvars-and-console.md) | `core::cvar`, `console`, `debug::debug_console` | [Cvar system](https://shag.dev/manual/guides/cvar-system.html), [Console system](https://shag.dev/manual/guides/console-system.html) |
 | [Input](./input.md) | `input` | none yet |
-| [Packages and maps](./packages-and-maps.md) | `loader::{pk3, bsp, shader, texture}` | [PK3 filesystem](https://shag.dev/guides/pk3-filesystem.html), [BSP system](https://shag.dev/guides/bsp-system.html), [Shader system](https://shag.dev/guides/shader-system.html), [Skybox system](https://shag.dev/guides/skybox-system.html) |
-| [Models and animation](./models-and-animation.md) | `loader::model`, `animation`, `world` | [Model loading](https://shag.dev/guides/model-loading.html), [Pickup system](https://shag.dev/guides/pickup-system.html) |
-| [Rendering](./rendering.md) | `rendering`, `lighting`, `effects`, `babylon` | [Render variables](https://shag.dev/guides/render-variables.html), [Lighting system](https://shag.dev/guides/lighting-system.html) |
+| [Packages and maps](./packages-and-maps.md) | `loader::{pk3, bsp, shader, texture}` | [PK3 filesystem](https://shag.dev/manual/guides/pk3-filesystem.html), [BSP system](https://shag.dev/manual/guides/bsp-system.html), [Shader system](https://shag.dev/manual/guides/shader-system.html), [Skybox system](https://shag.dev/manual/guides/skybox-system.html) |
+| [Models and animation](./models-and-animation.md) | `loader::model`, `animation`, `world` | [Model loading](https://shag.dev/manual/guides/model-loading.html), [Pickup system](https://shag.dev/manual/guides/pickup-system.html) |
+| [Rendering](./rendering.md) | `rendering`, `lighting`, `effects`, `babylon` | [Render variables](https://shag.dev/manual/guides/render-variables.html), [Lighting system](https://shag.dev/manual/guides/lighting-system.html) |
 | [Audio](./audio.md) | `audio` | none yet |
-| [Networking and lobby](./networking-and-lobby.md) | `shagger_shared::net`, `network`, `lobby` | [Networking](https://shag.dev/guides/networking.html), [Lobby server](https://shag.dev/guides/lobby-server.html) |
-| [Collision and physics](./collision-and-physics.md) | `shagger_shared::collision`, `physics`, `movement` | [Physics system](https://shag.dev/guides/physics-system.html), [Movement system](https://shag.dev/guides/movement-system.html) |
-| [Viewport and weapons](./viewport-and-weapons.md) | `camera`, `viewport`, `weapon` | [Camera system](https://shag.dev/guides/camera-system.html), [Viewport effects](https://shag.dev/guides/viewport-effects.html), [Weapon system](https://shag.dev/guides/weapon-system.html) |
+| [Networking and lobby](./networking-and-lobby.md) | `shagger_shared::net`, `network`, `lobby` | [Networking](https://shag.dev/manual/guides/networking.html), [Lobby server](https://shag.dev/manual/guides/lobby-server.html) |
+| [Collision and physics](./collision-and-physics.md) | `shagger_shared::collision`, `physics`, `movement` | [Physics system](https://shag.dev/manual/guides/physics-system.html), [Movement system](https://shag.dev/manual/guides/movement-system.html) |
+| [Viewport and weapons](./viewport-and-weapons.md) | `camera`, `viewport`, `weapon` | [Camera system](https://shag.dev/manual/guides/camera-system.html), [Viewport effects](https://shag.dev/manual/guides/viewport-effects.html), [Weapon system](https://shag.dev/manual/guides/weapon-system.html) |
 | [UI](./ui.md) | `ui` | none yet |
 | [Demos and highlight reels](./demos-and-reels.md) | `shagger_shared::demo` | none yet |
 | [JavaScript parity](./js-parity.md) | `shagger_shared::{js, fdlibm, json, math_random}` | none: this is the port's own |

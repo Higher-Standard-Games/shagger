@@ -1,6 +1,6 @@
 # Models and animation
 
-> Behaviour: SHAG's [Model loading](https://shag.dev/guides/model-loading.html) and [Pickup system](https://shag.dev/guides/pickup-system.html), and `src/engine/animation`.
+> Behaviour: SHAG's [Model loading](https://shag.dev/manual/guides/model-loading.html) and [Pickup system](https://shag.dev/manual/guides/pickup-system.html), and `src/engine/animation`.
 
 Source: `crates/shagger/src/loader/model/`, `crates/shagger/src/animation/`, `crates/shagger/src/world/`.
 
