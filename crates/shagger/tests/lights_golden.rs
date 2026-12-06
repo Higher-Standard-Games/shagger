@@ -2,13 +2,17 @@
 //! TypeScript (`tools/golden/lights.mjs`, run on a Babylon NullEngine):
 //! FlickerLights, SwitchedLights and `warmCurve` frame by frame,
 //! GridLitMeshes over a light grid both sides compute, and the numbers
-//! BspCasterShadowPlugin binds, bit for bit.
+//! BspCasterShadowPlugin binds, and the reflection volumes
+//! `ReflectionVolumes.build` makes with the numbers BspReflectionPlugin
+//! binds, bit for bit.
 
 use shagger::babylon::maths::math_vector::Vector3;
 use shagger::lighting::flicker_lights::{FlickerLightSpec, FlickerLights};
 use shagger::lighting::grid_lit_meshes::GridLitMeshes;
+use shagger::lighting::reflection_volumes::{ReflectionVolumeSpec, volume_from_spec};
 use shagger::lighting::switched_lights::{SwitchedLightSpec, SwitchedLights, warm_curve};
 use shagger::loader::bsp::bsp_caster_shadow_plugin::{CasterShadowSettings, caster_shadow_uniforms};
+use shagger::loader::bsp::bsp_reflection_plugin::{ReflectionFaces, ReflectionGlobals, reflection_uniforms};
 use shagger::loader::bsp::light_grid_sampling::LightSample;
 use shagger_shared::json::{self, Value};
 
@@ -238,4 +242,83 @@ fn caster_shadow_numbers_match() {
         assert_eq!(bits(u.sun), bits(fs(g(out, "casterSunDirection"))), "case {i} sun");
         assert_eq!(bits(u.pixel), bits(fs(g(out, "casterShadowPixel"))), "case {i} pixel");
     }
+}
+
+fn faces(name: &str) -> ReflectionFaces {
+    match name {
+        "all" => ReflectionFaces::All,
+        "floors" => ReflectionFaces::Floors,
+        "walls" => ReflectionFaces::Walls,
+        other => panic!("faces {other}"),
+    }
+}
+
+#[test]
+fn reflection_volumes_match() {
+    let doc = doc();
+    let mut seen = 0;
+    for (i, case) in arr(g(&doc, "reflection")).iter().enumerate() {
+        let specs: Vec<ReflectionVolumeSpec> = arr(g(case, "specs"))
+            .iter()
+            .map(|v| ReflectionVolumeSpec {
+                min: fs(g(v, "min")),
+                max: fs(g(v, "max")),
+                probe: v.get("probe").map(fs),
+                probe_height: v.get("probeHeight").map(f),
+                strength: v.get("strength").map(f),
+                tint: v.get("tint").map(fs),
+                faces: v.get("faces").map(|x| faces(s(x))),
+                puddles: v.get("puddles").map(f),
+                reach: v.get("reach").map(f),
+            })
+            .collect();
+        // build: at most four volumes
+        let volumes: Vec<_> = specs.iter().take(4).map(volume_from_spec).collect();
+        let expected = arr(g(case, "volumes"));
+        assert_eq!(volumes.len(), expected.len(), "case {i} count");
+        assert_eq!(volumes.len(), n(g(case, "count")) as usize, "case {i} count");
+        for (j, (v, e)) in volumes.iter().zip(expected).enumerate() {
+            assert_eq!(bits(v.min), bits(fs(g(e, "min"))), "case {i} volume {j} min");
+            assert_eq!(bits(v.max), bits(fs(g(e, "max"))), "case {i} volume {j} max");
+            assert_eq!(bits(v.probe), bits(fs(g(e, "probe"))), "case {i} volume {j} probe");
+            assert_eq!(
+                v.strength.to_bits(),
+                f(g(e, "strength")).to_bits(),
+                "case {i} volume {j}"
+            );
+            assert_eq!(bits(v.tint), bits(fs(g(e, "tint"))), "case {i} volume {j} tint");
+            assert_eq!(v.faces, faces(s(g(e, "faces"))), "case {i} volume {j} faces");
+            assert_eq!(v.puddles.to_bits(), f(g(e, "puddles")).to_bits(), "case {i} volume {j}");
+            assert_eq!(v.reach.to_bits(), f(g(e, "reach")).to_bits(), "case {i} volume {j}");
+        }
+        let gl = g(case, "globals");
+        let globals = ReflectionGlobals {
+            strength: f(g(gl, "strength")),
+            blur: f(g(gl, "blur")),
+            darken: f(g(gl, "darken")),
+            eye: fs(g(gl, "eye")),
+            capturing: g(gl, "capturing").as_bool().expect("bool"),
+        };
+        let out = g(case, "out");
+        if volumes.is_empty() {
+            // SHAG attaches no plugin without volumes: nothing is bound
+            assert!(out.get("reflectEye").is_none(), "case {i}");
+            continue;
+        }
+        let inverted = g(case, "inverted").as_bool().expect("bool");
+        let u = reflection_uniforms(&volumes, &globals, inverted);
+        assert_eq!(bits(u.eye), bits(fs(g(out, "reflectEye"))), "case {i} eye");
+        assert_eq!(bits(u.wet), bits(fs(g(out, "reflectWet"))), "case {i} wet");
+        for (j, rows) in u.volumes.iter().enumerate() {
+            for (row, part) in rows.iter().zip(["Min", "Max", "Tint", "Probe"]) {
+                assert_eq!(
+                    bits(*row),
+                    bits(fs(g(out, &format!("reflect{part}{j}")))),
+                    "case {i} volume {j} {part}"
+                );
+            }
+        }
+        seen += 1;
+    }
+    assert!(seen > 100);
 }

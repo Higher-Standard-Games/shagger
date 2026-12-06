@@ -86,6 +86,8 @@ SHAG's lamps over a baked map are `lighting::flicker_lights` (fire and torch fli
 
 `lighting::grid_lit_meshes` lights meshes that have no lightmap from the map's light grid, as vertex colours.
 
+`lighting::reflection_volumes` gives up to four boxes of a map wet, reflecting surfaces (SHAG's `ReflectionVolumes` and `BspReflectionPlugin`). Each volume captures one 256-pixel cube of the static world and sky, with mipmaps, from a point inside it, and every lightmapped surface inside the box adds the cube's reflection, box-projected round the volume, over a slightly darkened colour; puddles make flat mirror pools where world noise says water stands. The capture draws the world six times with its own camera, so call `capture` outside a frame and `prepare` the world again after it; while it runs the surfaces bind blank cubes, since a texture cannot be read while it is drawn into. The reflection is added after the caster shadows and before fog.
+
 ## Offscreen frames
 
 `rendering::offscreen` renders into an `Rgba8Unorm` image and reads it back, for screenshots, the visual parity harness (RUST.md 8.3) and tests. `render_to_rgba` takes a closure that records into the main pass; the `render_hdr_*` variants run the HDR target and image processing, with an overlay or a UI pass on top. `begin_main_pass`, `begin_overlay_pass` and `begin_ui_pass` give a windowed frame the same passes.

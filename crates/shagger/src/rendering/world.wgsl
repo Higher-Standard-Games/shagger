@@ -49,6 +49,18 @@ struct Globals {
     see: SeeCut,
     // The caster shadows (caster_shadow below).
     caster: CasterShadow,
+    // The reflection volumes (reflect_volumes below).
+    reflect: Reflect,
+};
+
+// BspReflectionPlugin (SHAG, MIT): the eye and w the blur (mip level); x
+// darken, y 1 or -1 to flip the cubes' y, z the volume count (0 = off);
+// then each volume's min with w its strength, max with w its puddles, tint
+// with w its faces (0 all, 1 floors, 2 walls), probe with w its reach.
+struct Reflect {
+    eye: vec4f,
+    wet: vec4f,
+    volumes: array<vec4f, 16>,
 };
 
 // BspCasterShadowPlugin (SHAG, MIT): the map's view-projection; x strength,
@@ -85,6 +97,12 @@ struct SeeCut {
 // The caster shadow map (depth along the sun, 1 where nothing casts).
 @group(3) @binding(0) var caster_shadow_map: texture_2d<f32>;
 @group(3) @binding(1) var caster_shadow_sampler: sampler;
+// The reflection volumes' cubes (linear light, with mipmaps).
+@group(3) @binding(2) var reflect_cube0: texture_cube<f32>;
+@group(3) @binding(3) var reflect_cube1: texture_cube<f32>;
+@group(3) @binding(4) var reflect_cube2: texture_cube<f32>;
+@group(3) @binding(5) var reflect_cube3: texture_cube<f32>;
+@group(3) @binding(6) var reflect_sampler: sampler;
 @group(1) @binding(0) var base_texture: texture_2d<f32>;
 @group(1) @binding(1) var base_sampler: sampler;
 
@@ -324,6 +342,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // Babylon's StandardMaterial darkens its display-space colour; the PBR one its linear colour
         let k = select(pow(shadow, 2.2), shadow, material.surface.z > 0.5);
         color = vec4f(color.rgb * k, color.a);
+    }
+    // The reflection volumes, after the caster shadows so a reflection is not shadowed
+    if (globals.reflect.wet.z > 0.5 && in.lightmapped > 0.5 && !overlay) {
+        color = vec4f(reflect_volumes(in, front, color.rgb, material.surface.z > 0.5), color.a);
     }
     if (cut) {
         discard;
@@ -676,4 +698,79 @@ fn caster_shadow(in: VertexOut, front: bool) -> f32 {
         k *= 1.0 - c.cloud.x * smoothstep(c.pixel.y, c.pixel.z, noise);
     }
     return k;
+}
+
+// BspReflectionPlugin (SHAG, MIT): rfHash, rfNoise and rfVolume.
+fn rf_hash(p: vec2f) -> f32 { return fract(sin(dot(p, vec2f(127.1, 311.7))) * 43758.5453); }
+fn rf_noise(p: vec2f) -> f32 {
+    let i = floor(p);
+    var f = fract(p);
+    f = f * f * (3.0 - 2.0 * f);
+    return mix(mix(rf_hash(i), rf_hash(i + vec2f(1.0, 0.0)), f.x), mix(rf_hash(i + vec2f(0.0, 1.0)), rf_hash(i + vec2f(1.0, 1.0)), f.x), f.y);
+}
+
+// rgb: the tinted reflection times its weight, a: the weight. v: the view
+// direction, nb: the bumped normal, ng: the surface's own. display: blend in
+// Babylon's display space (the cube holds linear light).
+fn rf_volume(cube: texture_cube<f32>, index: u32, p: vec3f, v: vec3f, nb: vec3f, ng: vec3f, display: bool) -> vec4f {
+    let mn = globals.reflect.volumes[index * 4u];
+    let mx = globals.reflect.volumes[index * 4u + 1u];
+    let tint = globals.reflect.volumes[index * 4u + 2u];
+    let probe = globals.reflect.volumes[index * 4u + 3u];
+    let lod = globals.reflect.eye.w;
+    let feather = max(vec3f(0.5), min(vec3f(16.0), (mx.xyz - mn.xyz) * 0.5));
+    let inside3 = smoothstep(mn.xyz - 0.5, mn.xyz + feather, p) * (1.0 - smoothstep(mx.xyz - feather, mx.xyz + 0.5, p));
+    let inside = inside3.x * inside3.y * inside3.z;
+    var faces = 1.0;
+    if (tint.w > 0.5 && tint.w < 1.5) { faces = smoothstep(0.55, 0.8, ng.y); }
+    if (tint.w > 1.5) { faces = 1.0 - smoothstep(0.3, 0.55, abs(ng.y)); }
+    // Puddles: flat mirrors where the noise says water stands, a faint bumped sheen around them
+    let pool = smoothstep(0.42, 0.58, rf_noise(p.xz / 56.0) * 0.65 + rf_noise(p.xz / 19.0) * 0.35 + (mx.w - 0.5) * 0.3);
+    let wet = select(0.0, pool, mx.w > 0.0);
+    let amount = select(1.0, mix(0.25, 1.6, pool), mx.w > 0.0);
+    let n = normalize(mix(nb, ng, wet));
+    let r = reflect(v, n);
+    let fres = pow(1.0 - max(dot(-v, n), 0.0), 3.0);
+    let bmin = mn.xyz - probe.w;
+    let bmax = mx.xyz + probe.w;
+    let rr = r + select(vec3f(-1e-4), vec3f(1e-4), r >= vec3f(0.0));
+    let tf = max((bmax - p) / rr, (bmin - p) / rr);
+    let d = min(min(tf.x, tf.y), tf.z);
+    var dir = p + r * d - probe.xyz;
+    dir.y *= globals.reflect.wet.y;
+    var refl = textureSampleLevel(cube, reflect_sampler, dir, lod * (1.0 - 0.7 * wet)).rgb;
+    if (display) { refl = pow(max(refl, vec3f(0.0)), vec3f(1.0 / 2.2)); }
+    let w = inside * faces * amount * mn.w * mix(0.45, 1.0, fres);
+    return vec4f(refl * tint.rgb * w, w);
+}
+
+// The reflection volumes over a shaded colour (CUSTOM_FRAGMENT_BEFORE_FOG).
+// pbr: the colour is linear, as Babylon's PBR one is; otherwise Babylon's
+// StandardMaterial holds it in display space, so the blend happens there.
+fn reflect_volumes(in: VertexOut, front: bool, color: vec3f, pbr: bool) -> vec3f {
+    let p = in.world_position;
+    // normalW as shade() bends it, and the surface's own normal
+    let geom = normalize(in.normal);
+    var n = geom;
+    if (material.surface.x > 0.5) {
+        let bump = textureSampleLevel(normal_texture, base_sampler, in.uv0, 0.0).xyz;
+        let tbn = mat3x3f(in.tbn0, in.tbn1, in.normal);
+        n = normalize(tbn * (bump * 2.0 - 1.0));
+    }
+    if (!front) { n = -n; }
+    let v = normalize(p - globals.reflect.eye.xyz);
+    let count = globals.reflect.wet.z;
+    let display = !pbr;
+    var sum = vec4f(0.0);
+    if (count > 0.5) { sum += rf_volume(reflect_cube0, 0u, p, v, n, geom, display); }
+    if (count > 1.5) { sum += rf_volume(reflect_cube1, 1u, p, v, n, geom, display); }
+    if (count > 2.5) { sum += rf_volume(reflect_cube2, 2u, p, v, n, geom, display); }
+    if (count > 3.5) { sum += rf_volume(reflect_cube3, 3u, p, v, n, geom, display); }
+    let wet = min(1.0, sum.a);
+    let keep = 1.0 - globals.reflect.wet.x * wet;
+    if (pbr) {
+        return color * keep + sum.rgb;
+    }
+    let shown = pow(max(color, vec3f(0.0)), vec3f(1.0 / 2.2));
+    return pow(max(shown * keep + sum.rgb, vec3f(0.0)), vec3f(2.2));
 }

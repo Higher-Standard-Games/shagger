@@ -25,6 +25,7 @@ const { FlickerLights } = await load("src/engine/lighting/FlickerLights.ts");
 const { SwitchedLights, warmCurve } = await load("src/engine/lighting/SwitchedLights.ts");
 const { GridLitMeshes } = await load("src/engine/lighting/GridLitMeshes.ts");
 const { BspCasterShadowPlugin } = await load("src/engine/loader/bsp/BspCasterShadowPlugin.ts");
+const { ReflectionVolumes } = await load("src/engine/lighting/ReflectionVolumes.ts");
 console.log = () => {};
 console.warn = () => {};
 
@@ -247,4 +248,75 @@ for (let i = 0; i < 300; i++) {
   });
 }
 
-writeFileSync(resolve(outArg, "lights.json"), `${JSON.stringify({ shagCommit, warm, flicker, switched, gridLit, caster })}\n`);
+// --- ReflectionVolumes.build and BspReflectionPlugin's bound numbers. The
+// NullEngine cannot make SHAG's grey placeholder cube: stub it.
+engine.createRawCubeTexture = () => ({ isReady: true, dispose() {}, incrementReferences() {}, _references: 1 });
+const reflection = [];
+const FACE_NAMES = ["all", "floors", "walls"];
+for (let i = 0; i < 200; i++) {
+  const opt = (p, f) => (random() < p ? undefined : f());
+  const vec = (a, b) => new Vector3(range(a, b), range(a, b), range(a, b));
+  const specs = [];
+  for (let k = int(0, 6); k > 0; k--) {
+    specs.push({
+      min: vec(-2000, 2000),
+      max: vec(-2000, 2000),
+      probe: opt(0.7, () => vec(-2000, 2000)),
+      probeHeight: opt(0.5, () => range(-20, 200)),
+      strength: opt(0.4, () => range(-0.5, 2)),
+      tint: opt(0.5, () => [range(0, 1.5), range(0, 1.5), range(0, 1.5)]),
+      faces: opt(0.4, () => pick(FACE_NAMES)),
+      puddles: opt(0.4, () => range(-0.5, 1.5)),
+      reach: opt(0.4, () => range(-50, 600)),
+    });
+  }
+  const volumes = new ReflectionVolumes(scene);
+  volumes.globals.strength = pick([1, range(-0.5, 2)]);
+  volumes.globals.blur = pick([1.5, range(-1, 6)]);
+  volumes.globals.darken = pick([0.4, range(-0.5, 1.5)]);
+  volumes.globals.capturing = random() < 0.2;
+  volumes.update(vec(-2000, 2000));
+  const material = new StandardMaterial(`reflect${i}`, scene);
+  const count = volumes.build(specs, [material], () => false);
+  const out = {};
+  const plugin = material.pluginManager?.getPlugin("BspReflection");
+  plugin?.hardBindForSubMesh(
+    { updateFloat4: (n, a, b, c, d) => (out[n] = nums([a, b, c, d])), setTexture: () => {} },
+    scene,
+    engine,
+    null,
+  );
+  reflection.push({
+    specs: specs.map((s) =>
+      Object.fromEntries(
+        Object.entries(s)
+          .filter(([, v]) => v !== undefined)
+          .map(([k, v]) => [k, typeof v === "number" ? num(v) : typeof v === "string" ? v : v instanceof Vector3 ? nums([v.x, v.y, v.z]) : nums(v)]),
+      ),
+    ),
+    globals: {
+      strength: num(volumes.globals.strength),
+      blur: num(volumes.globals.blur),
+      darken: num(volumes.globals.darken),
+      eye: nums([volumes.globals.eye.x, volumes.globals.eye.y, volumes.globals.eye.z]),
+      capturing: volumes.globals.capturing,
+    },
+    count,
+    inverted: volumes.volumes[0]?.cube.coordinatesMode === 6,
+    volumes: volumes.volumes.map((v) => ({
+      min: nums([v.min.x, v.min.y, v.min.z]),
+      max: nums([v.max.x, v.max.y, v.max.z]),
+      probe: nums([v.probe.x, v.probe.y, v.probe.z]),
+      strength: num(v.strength),
+      tint: nums(v.tint),
+      faces: v.faces,
+      puddles: num(v.puddles),
+      reach: num(v.reach),
+    })),
+    out,
+  });
+  volumes.dispose();
+  material.dispose();
+}
+
+writeFileSync(resolve(outArg, "lights.json"), `${JSON.stringify({ shagCommit, warm, flicker, switched, gridLit, caster, reflection })}\n`);

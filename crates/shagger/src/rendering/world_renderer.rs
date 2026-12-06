@@ -56,6 +56,7 @@ use crate::lighting::caster_shadow_map::CASTER_SHADOW_FORMAT;
 use crate::loader::bsp::bsp_caster_shadow_plugin::{CASTER_SHADOW_ROWS, CasterShadowReceiver};
 use crate::loader::bsp::bsp_lighting_profile::bsp_lighting_profile;
 use crate::loader::bsp::bsp_loader::BspFile;
+use crate::loader::bsp::bsp_reflection_plugin::{MAX_REFLECTION_VOLUMES, REFLECTION_ROWS, ReflectionReceiver};
 use crate::loader::bsp::mesh::lightmaps::bsp_lightmap_array_rgba;
 use crate::loader::shader::q3_shader_types::TcGenMode;
 use crate::loader::shader::q3_shader_types::{
@@ -96,6 +97,9 @@ struct Globals {
     /// The caster shadows (`BspCasterShadowPlugin`): see
     /// [`CasterShadowReceiver`](crate::loader::bsp::bsp_caster_shadow_plugin::CasterShadowReceiver).
     caster: [[f32; 4]; CASTER_SHADOW_ROWS],
+    /// The reflection volumes (`BspReflectionPlugin`): see
+    /// [`ReflectionReceiver`](crate::loader::bsp::bsp_reflection_plugin::ReflectionReceiver).
+    reflect: [[f32; 4]; REFLECTION_ROWS],
 }
 
 /// `Q3_SOFT_FADE_RATE`: a soft particle fades in over 50 units of depth.
@@ -408,9 +412,15 @@ pub struct WorldRenderer {
     see: [[f32; 4]; SEE_CUT_ROWS],
     /// The caster shadows, from the next `prepare` (`set_caster_shadow`).
     caster: [[f32; 4]; CASTER_SHADOW_ROWS],
-    /// The caster shadow map's layout and binding (a blank texel without one).
+    /// The reflection volumes, from the next `prepare` (`set_reflections`).
+    reflect: [[f32; 4]; REFLECTION_ROWS],
+    /// Group 3: the caster shadow map (a blank texel without one) and the
+    /// reflection volumes' cubes (blank cubes without them).
     caster_layout: wgpu::BindGroupLayout,
     caster_bind_group: wgpu::BindGroup,
+    caster_view: wgpu::TextureView,
+    reflect_views: [wgpu::TextureView; MAX_REFLECTION_VOLUMES],
+    blank_cube: wgpu::TextureView,
     /// Batches another renderer draws (`set_hidden_batches`).
     hidden: Vec<bool>,
     /// Each batch's `func_explosive` brush model, if any.
@@ -740,9 +750,22 @@ impl WorldRenderer {
                     ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::NonFiltering),
                     count: None,
                 },
+                reflect_cube_entry(2),
+                reflect_cube_entry(3),
+                reflect_cube_entry(4),
+                reflect_cube_entry(5),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 6,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Sampler(wgpu::SamplerBindingType::Filtering),
+                    count: None,
+                },
             ],
         });
-        let caster_bind_group = caster_shadow_bind_group(gpu, &caster_layout, &blank_caster_shadow(gpu));
+        let caster_view = blank_caster_shadow(gpu);
+        let blank_cube = blank_reflect_cube(gpu);
+        let reflect_views: [wgpu::TextureView; MAX_REFLECTION_VOLUMES] = std::array::from_fn(|_| blank_cube.clone());
+        let caster_bind_group = caster_shadow_bind_group(gpu, &caster_layout, &caster_view, &reflect_views);
 
         let globals_buffer = device.create_buffer(&wgpu::BufferDescriptor {
             label: Some("world globals"),
@@ -1410,8 +1433,12 @@ impl WorldRenderer {
             wash: [[0.0; 4]; 3],
             see: [[0.0; 4]; SEE_CUT_ROWS],
             caster: [[0.0; 4]; CASTER_SHADOW_ROWS],
+            reflect: [[0.0; 4]; REFLECTION_ROWS],
             caster_bind_group,
             caster_layout,
+            caster_view,
+            reflect_views,
+            blank_cube,
             hidden: Vec::new(),
             brush_models: geometry.batches.iter().map(|b| b.brush_model).collect(),
             disabled: vec![false; geometry.batches.len()],
@@ -1740,14 +1767,26 @@ impl WorldRenderer {
 
     /// Binds a caster shadow map's view (`CasterShadowMap::view`), or a blank one.
     pub fn set_caster_shadow_map(&mut self, gpu: &Gpu, view: Option<&wgpu::TextureView>) {
-        let blank;
-        let view = if let Some(view) = view {
-            view
-        } else {
-            blank = blank_caster_shadow(gpu);
-            &blank
-        };
-        self.caster_bind_group = caster_shadow_bind_group(gpu, &self.caster_layout, view);
+        self.caster_view = view.cloned().unwrap_or_else(|| blank_caster_shadow(gpu));
+        self.caster_bind_group =
+            caster_shadow_bind_group(gpu, &self.caster_layout, &self.caster_view, &self.reflect_views);
+    }
+
+    /// `BspReflectionPlugin` on the lightmapped surfaces: the reflection
+    /// volumes from the next [`prepare`](Self::prepare), or none (`None`).
+    /// Bind their cubes with [`Self::set_reflection_cubes`].
+    pub fn set_reflections(&mut self, receiver: Option<&ReflectionReceiver>) {
+        self.reflect = receiver.map_or([[0.0; 4]; REFLECTION_ROWS], ReflectionReceiver::rows);
+    }
+
+    /// Binds the reflection volumes' cubes (`ReflectionVolumes::cube_views`,
+    /// in volume order, up to four), or blank ones (`None`, as while a cube
+    /// is captured: a texture cannot be read while it is drawn into).
+    pub fn set_reflection_cubes(&mut self, gpu: &Gpu, cubes: Option<&[wgpu::TextureView]>) {
+        let cubes = cubes.unwrap_or(&[]);
+        self.reflect_views = std::array::from_fn(|i| cubes.get(i).unwrap_or(&self.blank_cube).clone());
+        self.caster_bind_group =
+            caster_shadow_bind_group(gpu, &self.caster_layout, &self.caster_view, &self.reflect_views);
     }
 
     /// Records every surface's triangles of the batches `visible` keeps
@@ -1784,6 +1823,7 @@ impl WorldRenderer {
             wash: self.wash,
             see: self.see,
             caster: self.caster,
+            reflect: self.reflect,
         };
         gpu.queue
             .write_buffer(&self.globals_buffer, 0, bytemuck::bytes_of(&globals));
@@ -1883,11 +1923,92 @@ fn blank_caster_shadow(gpu: &Gpu) -> wgpu::TextureView {
     texture.create_view(&wgpu::TextureViewDescriptor::default())
 }
 
-fn caster_shadow_bind_group(gpu: &Gpu, layout: &wgpu::BindGroupLayout, view: &wgpu::TextureView) -> wgpu::BindGroup {
+fn reflect_cube_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::FRAGMENT,
+        ty: wgpu::BindingType::Texture {
+            sample_type: wgpu::TextureSampleType::Float { filterable: true },
+            view_dimension: wgpu::TextureViewDimension::Cube,
+            multisampled: false,
+        },
+        count: None,
+    }
+}
+
+/// A 1x1 cube of SHAG's placeholder grey (40 of 255, in linear light).
+fn blank_reflect_cube(gpu: &Gpu) -> wgpu::TextureView {
+    let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("world reflection blank"),
+        size: wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 6,
+        },
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::Rgba8Unorm,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let grey = [40u8, 40, 40, 255].repeat(6);
+    gpu.queue.write_texture(
+        texture.as_image_copy(),
+        &grey,
+        wgpu::TexelCopyBufferLayout {
+            offset: 0,
+            bytes_per_row: Some(4),
+            rows_per_image: Some(1),
+        },
+        wgpu::Extent3d {
+            width: 1,
+            height: 1,
+            depth_or_array_layers: 6,
+        },
+    );
+    texture.create_view(&wgpu::TextureViewDescriptor {
+        dimension: Some(wgpu::TextureViewDimension::Cube),
+        ..Default::default()
+    })
+}
+
+fn caster_shadow_bind_group(
+    gpu: &Gpu,
+    layout: &wgpu::BindGroupLayout,
+    view: &wgpu::TextureView,
+    cubes: &[wgpu::TextureView; MAX_REFLECTION_VOLUMES],
+) -> wgpu::BindGroup {
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("world caster shadow"),
         layout,
         entries: &[
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: wgpu::BindingResource::TextureView(&cubes[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: wgpu::BindingResource::TextureView(&cubes[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 4,
+                resource: wgpu::BindingResource::TextureView(&cubes[2]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 5,
+                resource: wgpu::BindingResource::TextureView(&cubes[3]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::Sampler(&gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+                    label: Some("world reflection"),
+                    mag_filter: wgpu::FilterMode::Linear,
+                    min_filter: wgpu::FilterMode::Linear,
+                    mipmap_filter: wgpu::MipmapFilterMode::Linear,
+                    ..wgpu::SamplerDescriptor::default()
+                })),
+            },
             wgpu::BindGroupEntry {
                 binding: 0,
                 resource: wgpu::BindingResource::TextureView(view),

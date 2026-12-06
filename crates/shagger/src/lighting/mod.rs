@@ -6,5 +6,6 @@ pub mod flicker_lights;
 pub mod grid_lit_meshes;
 pub mod map_emissive_surfaces;
 pub mod pixel_cone_light;
+pub mod reflection_volumes;
 pub mod sky_light_system;
 pub mod switched_lights;
