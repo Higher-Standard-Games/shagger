@@ -220,7 +220,9 @@ impl LightmapMixer {
             .iter()
             .map(|bytes| {
                 bytes
-                    .chunks_exact(8)
+                    .as_chunks::<8>()
+                    .0
+                    .iter()
                     .map(|o| BspLightVol {
                         valid: true,
                         ambient: [o[0].into(), o[1].into(), o[2].into()],
