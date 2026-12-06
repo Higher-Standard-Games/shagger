@@ -64,6 +64,10 @@ With `r_watercolor 0` (the default) `apply` returns `None`, the tones stay off a
 
 Differences from SHAG: the pass reads the scene's own depth buffer (Babylon renders a separate depth map that leaves out blended meshes; here those never wrote depth either). The tones are on the world's StandardMaterial surfaces; SHAGGER's models draw as PBR, which SHAG's tones leave alone too. An FBSP map keeps its layered lightmaps, as in SHAG.
 
+## Sprites and nearest texels
+
+HD-2D pixel sprites (`sprites`) draw with their own pipelines over the scene's depth: the cut-out sprites with the opaque world, their planar shadows and glows with the blended surfaces. [Game modules](./game-modules.md#drawing-sprites) covers the API. `WorldRenderer::set_image_sampling(ImageSampling::NearestTexels)` (`rendering::texture_sampling`, SHAG's `TextureSampling`) samples the world's image textures nearest, for the picmipped pixel look; lightmaps keep their filtering.
+
 ## Offscreen frames
 
 `rendering::offscreen` renders into an `Rgba8Unorm` image and reads it back, for screenshots, the visual parity harness (RUST.md 8.3) and tests. `render_to_rgba` takes a closure that records into the main pass; the `render_hdr_*` variants run the HDR target and image processing, with an overlay or a UI pass on top. `begin_main_pass`, `begin_overlay_pass` and `begin_ui_pass` give a windowed frame the same passes.
@@ -104,7 +108,7 @@ A software renderer decodes BC7 on every sample and has no video memory to save,
 
 ## The Babylon folder
 
-`crates/shagger/src/babylon/` holds the code ported from Babylon.js, under Apache-2.0: the `Vector3` arithmetic whose operation order the collision code must reproduce, the texture matrix, `StandardMaterial`'s lighting terms, mesh builders, image processing and FXAA, `AnimatorAvatar`'s retargeting and the ragdoll helper. Babylon code goes in that folder and nowhere else ([Contributing](../contributing/index.md#licences)).
+`crates/shagger/src/babylon/` holds the code ported from Babylon.js, under Apache-2.0: the `Vector3` arithmetic whose operation order the collision code must reproduce, `Quaternion.RotationYawPitchRoll` and `Matrix.Compose` for the sprites' matrices, the texture matrix, `StandardMaterial`'s lighting terms, mesh builders, image processing and FXAA, `AnimatorAvatar`'s retargeting and the ragdoll helper. Babylon code goes in that folder and nowhere else ([Contributing](../contributing/index.md#licences)).
 
 ## Not drawn as SHAG draws yet
 

@@ -42,6 +42,7 @@ use wgpu::util::DeviceExt;
 
 use super::dynamic_lights::{DynamicLight, DynamicLightBlock};
 use super::gpu::Gpu;
+use super::texture_sampling::ImageSampling;
 use super::world_fog_controller::FogUniforms;
 use super::world_geometry::{Mover, WorldGeometry, WorldVertex};
 use super::world_materials::{
@@ -370,6 +371,10 @@ pub struct WorldRenderer {
     /// Layers bound in place of `lightmap` (painted ones), when any.
     lightmap_override: Option<wgpu::Texture>,
     texture_bind_groups: Vec<wgpu::BindGroup>,
+    /// `texture_bind_groups` with the images sampled nearest.
+    nearest_bind_groups: Vec<wgpu::BindGroup>,
+    /// Which of the two draws.
+    image_sampling: ImageSampling,
     texture_count: usize,
     missing: Vec<String>,
     passes: Vec<DrawPass>,
@@ -622,6 +627,16 @@ impl WorldRenderer {
             min_filter: wgpu::FilterMode::Linear,
             ..Default::default()
         });
+        // TextureSampling's NEAREST_TEXELS: mag, min and mip nearest.
+        let nearest_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some("base nearest"),
+            address_mode_u: wgpu::AddressMode::Repeat,
+            address_mode_v: wgpu::AddressMode::Repeat,
+            mag_filter: wgpu::FilterMode::Nearest,
+            min_filter: wgpu::FilterMode::Nearest,
+            mipmap_filter: wgpu::MipmapFilterMode::Nearest,
+            ..Default::default()
+        });
         let base_sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("base"),
             address_mode_u: wgpu::AddressMode::Repeat,
@@ -759,6 +774,8 @@ impl WorldRenderer {
             cubes.insert(name.clone(), upload_cube(gpu, faces, name));
         }
         let mut texture_bind_groups = Vec::new();
+        // The same with the images sampled nearest (`set_image_sampling`).
+        let mut nearest_bind_groups = Vec::new();
         let mut slab = UniformSlab::new();
         let mut keys: Vec<PipelineKey> = Vec::new();
         let mut missing = Vec::new();
@@ -1126,44 +1143,48 @@ impl WorldRenderer {
                         .map_or(NO_ENVIRONMENT, |(name, _)| name.as_str());
                     let slot = slab.alloc(device);
                     let mut bind_group_for = |key: &str| {
-                        texture_bind_groups.push(device.create_bind_group(&wgpu::BindGroupDescriptor {
-                            label: Some(&batch.texture_name),
-                            layout: &texture_layout,
-                            entries: &[
-                                wgpu::BindGroupEntry {
-                                    binding: 0,
-                                    resource: wgpu::BindingResource::TextureView(&views[key]),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 1,
-                                    resource: wgpu::BindingResource::Sampler(&base_sampler),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 2,
-                                    resource: slab.binding(slot),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 3,
-                                    resource: wgpu::BindingResource::TextureView(&views[&normal_view]),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 4,
-                                    resource: wgpu::BindingResource::TextureView(&views[&gloss_view]),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 5,
-                                    resource: wgpu::BindingResource::TextureView(&views[&glow_view]),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 6,
-                                    resource: wgpu::BindingResource::TextureView(&cubes[cube]),
-                                },
-                                wgpu::BindGroupEntry {
-                                    binding: 7,
-                                    resource: wgpu::BindingResource::Sampler(&environment_sampler),
-                                },
-                            ],
-                        }));
+                        let make = |sampler: &wgpu::Sampler| {
+                            device.create_bind_group(&wgpu::BindGroupDescriptor {
+                                label: Some(&batch.texture_name),
+                                layout: &texture_layout,
+                                entries: &[
+                                    wgpu::BindGroupEntry {
+                                        binding: 0,
+                                        resource: wgpu::BindingResource::TextureView(&views[key]),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 1,
+                                        resource: wgpu::BindingResource::Sampler(sampler),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 2,
+                                        resource: slab.binding(slot),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 3,
+                                        resource: wgpu::BindingResource::TextureView(&views[&normal_view]),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 4,
+                                        resource: wgpu::BindingResource::TextureView(&views[&gloss_view]),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 5,
+                                        resource: wgpu::BindingResource::TextureView(&views[&glow_view]),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 6,
+                                        resource: wgpu::BindingResource::TextureView(&cubes[cube]),
+                                    },
+                                    wgpu::BindGroupEntry {
+                                        binding: 7,
+                                        resource: wgpu::BindingResource::Sampler(&environment_sampler),
+                                    },
+                                ],
+                            })
+                        };
+                        texture_bind_groups.push(make(&base_sampler));
+                        nearest_bind_groups.push(make(&nearest_sampler));
                         texture_bind_groups.len() - 1
                     };
                     let bind_group = bind_group_for(&layer.base_view);
@@ -1323,6 +1344,8 @@ impl WorldRenderer {
             lightmap_sampler,
             lightmap_override: None,
             texture_bind_groups,
+            nearest_bind_groups,
+            image_sampling: ImageSampling::Default,
             texture_count,
             missing,
             passes,
@@ -1582,7 +1605,18 @@ impl WorldRenderer {
         &self.index_buffer
     }
 
-    /// The world fog to draw, from the next [`prepare`](Self::prepare).
+    /// How the surfaces' image textures sample (see
+    /// [`texture_sampling`](super::texture_sampling)); lightmaps keep their
+    /// filtering.
+    pub fn set_image_sampling(&mut self, sampling: ImageSampling) {
+        self.image_sampling = sampling;
+    }
+
+    #[must_use]
+    pub fn image_sampling(&self) -> ImageSampling {
+        self.image_sampling
+    }
+
     /// Binds `layers` (RGBA, `size` × `size` each, layer after layer, as
     /// many as the map's pages) in place of the map's lightmap pages, or the
     /// map's own again with `None`: PaintedLightmaps' swap. A size other than
@@ -1642,6 +1676,7 @@ impl WorldRenderer {
         };
     }
 
+    /// The world fog to draw, from the next [`prepare`](Self::prepare).
     pub fn set_fog(&mut self, fog: FogUniforms) {
         self.fog = fog;
     }
@@ -1713,7 +1748,11 @@ impl WorldRenderer {
                 pass.set_pipeline(&self.pipelines[pass_.pipeline]);
                 current = Some(pass_.pipeline);
             }
-            pass.set_bind_group(1, &self.texture_bind_groups[pass_.bind_group], &[]);
+            let groups = match self.image_sampling {
+                ImageSampling::Default => &self.texture_bind_groups,
+                ImageSampling::NearestTexels => &self.nearest_bind_groups,
+            };
+            pass.set_bind_group(1, &groups[pass_.bind_group], &[]);
             pass.draw_indexed(pass_.first_index..pass_.first_index + pass_.index_count, 0, 0..1);
         }
     }

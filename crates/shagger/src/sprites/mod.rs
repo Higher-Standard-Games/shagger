@@ -1,0 +1,22 @@
+//! SHAG `src/engine/sprites`: pixel-art sprites for HD-2D scenes on BSP
+//! maps.
+//!
+//! - [`lit_sprite`]: one upright paper figure lit from the light grid, with
+//!   its planar shadow, outline, rim light and glow.
+//! - [`lit_sprite_batch`]: many still lit sprites (trees, bushes) in one
+//!   draw.
+//! - [`scatter_sprites`]: thousands of small ground items (grass, litter).
+//! - [`sprite_edge_plugin`], [`sprite_glow`]: the outline, rim light,
+//!   pixel-art anti-aliasing and soft glow.
+//! - [`sprite_materials`]: the sheets, and the GPU pipelines all of them
+//!   draw with ([`sprite_materials::SpritePipelines`]).
+//!
+//! Nothing here runs or draws unless a game makes it, so a game without
+//! sprites renders as before.
+
+pub mod lit_sprite;
+pub mod lit_sprite_batch;
+pub mod scatter_sprites;
+pub mod sprite_edge_plugin;
+pub mod sprite_glow;
+pub mod sprite_materials;

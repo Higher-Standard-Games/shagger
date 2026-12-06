@@ -31,6 +31,11 @@ Ported files, with the Babylon.js source each came from and its version:
     from packages/dev/core/src/Maths/math.vector.ts (Vector3), Babylon.js 9.31.2:
     the arithmetic of add, subtract, scale, dot, cross, length, normalize and
     distance, kept in Babylon's operation order.
+    Babylon.js 9.38.1 adds Quaternion.RotationYawPitchRollToRef,
+    Matrix.ComposeToRef, Matrix.FromValuesToRef and
+    Vector3.TransformCoordinatesFromFloatsToRef, with the matrix held as
+    f32 as Babylon's Float32Array holds it: the sprites' world and shadow
+    matrices.
 
   materials/texture.rs
     from packages/dev/core/src/Materials/Textures/texture.ts (Texture),

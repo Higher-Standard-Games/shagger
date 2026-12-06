@@ -28,6 +28,7 @@ pub mod render_vars;
 pub mod skin_rotation_centers;
 pub mod sky_renderer;
 pub mod texture_compression;
+pub mod texture_sampling;
 pub mod water;
 pub mod world_culling;
 pub mod world_fog_controller;
