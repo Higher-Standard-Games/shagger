@@ -3,4 +3,5 @@
 //! engine path.
 
 pub mod color;
+pub mod game_clock;
 pub mod random;

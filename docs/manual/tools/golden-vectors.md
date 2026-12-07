@@ -31,6 +31,7 @@ Values are written as IEEE 754 bit patterns in hex, so a test compares exact bit
 | `movement.mjs`, `movement_maps.mjs` | Washoi's movement vectors | wash-fps-rust |
 | `render_maps.mjs`, `shaders.mjs`, `shader_materials.mjs`, `ktx.mjs`, `stage_evaluation.mjs`, `autosprites.mjs`, `skybox.mjs`, `pvs.mjs`, `pickups.mjs` | vectors from the shipped maps | wash-fps-rust |
 | `game_modules.mjs` | `game_modules.json` | `shagger_shared/tests/game_modules_golden.rs` |
+| `game_clock.mjs` | `game_clock.json` | `shagger_shared/tests/game_clock_golden.rs` |
 | `watercolor.mjs` | `watercolor.json` | `shagger_shared/tests/watercolor_golden.rs` |
 | `diorama.mjs` | `diorama.json` | `shagger_shared/tests/diorama_golden.rs` |
 | `see_through.mjs` | `see_through.json` | `shagger/tests/see_through_golden.rs` |

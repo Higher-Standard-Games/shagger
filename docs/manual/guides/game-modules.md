@@ -10,6 +10,7 @@ SHAGGER ports them wave by wave. This page lists what is ported, where it lives 
 | --- | --- | --- |
 | `core/Random.ts` | `shagger_shared::core::random` | `SeededRandom` (Mulberry32), `hash01`, `place_hash01`. Bit for bit with V8. |
 | `core/Color.ts` | `shagger_shared::core::color` | `Rgb` is `[f64; 3]`, so a NaN carries through as in JavaScript. |
+| `core/GameClock.ts` | `shagger_shared::core::game_clock` | No singleton: a game owns its `GameClock`. Events are a `ClockEvent` (its `name()` is SHAG's string); `on` returns the id `off` takes. Days, hours and minutes are `f64`. Bit for bit with V8. |
 | `core/CvarTable.ts` | `core::cvar_table` | No `onChange`: read the values, and `Cvars::serial` says when any changed. |
 | `core/CvarConfig.ts` | `core::cvar_config` | `exec` takes the command registry and its context, and runs synchronously. |
 | `loader/bsp/EntityKeys.ts` | `loader::bsp::entity_keys` | Positions are `shagger_shared` `Vec3` in Babylon axes. |
@@ -97,6 +98,8 @@ The modules that a headless simulation may run (random numbers, colours, walking
 `tools/golden/day_night.mjs` runs SHAG's `curveAt`, `dayCycleMix` and `sunDirectionAt` over the default and random curves, sets and weather, `parseLightmapSets` over synthetic sidecars, `LightmapMixer`'s `setMix` and `sampleGrid` over synthetic set grids, `TileNeighbours`' names and grid, and `Math.acos`; `crates/shagger/tests/day_night_golden.rs` checks every tint, direction, byte, mix, sample and name bit for bit.
 
 `tools/golden/sprites.mjs` runs SHAG's `fitSpriteLight`, `LitSprite`, `LitSpriteBatch` and `ScatterSprites` on a Babylon NullEngine, with scripted light grid, occlusion and `Math.random` answers, and `crates/shagger/tests/sprites_golden.rs` checks every light, matrix, edge value, shadow corner, glow quad and buffer, bit for bit. GPU tests in `sprites::sprite_materials` draw the sprites, shadows, glows, batches and scatter on a real adapter.
+
+`tools/golden/game_clock.mjs` runs SHAG's `GameClock` through scripted runs of every call (updates, set times and days, scheduled events, pauses, speed changes, resets and saves), and `crates/shagger_shared/tests/game_clock_golden.rs` checks every event, callback and reading bit for bit.
 
 `tools/golden/game_modules.mjs` runs SHAG's own `Random`, `Color`, `ArcadeCar`, `SideWalk`, `GroundPath` (over a synthetic probe) and `GroundWalker` with `TiledCollision` (over synthetic maps through `SweepCollisionBackend`), and `crates/shagger_shared/tests/game_modules_golden.rs` checks the Rust against every number, bit for bit.
 
