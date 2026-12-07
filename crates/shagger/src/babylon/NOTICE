@@ -103,6 +103,14 @@ Ported files, with the Babylon.js source each came from and its version:
     Matrix.RotationZ), Babylon.js 9.31.2, with V8's cos and sin: the dome
     of SHAG's sky backdrop and the sky of its window views.
 
+  particles/particle_system.rs
+    from packages/dev/core/src/Particles/thinParticleSystem.ts (animate,
+    _update, updateFunction, _createNewOnes, recycleParticle, start, stop),
+    thinParticleSystem.function.ts (the creation and processing steps),
+    EmitterTypes/boxParticleEmitter.ts and Maths/math.scalar.functions.ts
+    (RandomRange), Babylon.js 9.31.2: the CPU particle system with a box
+    emitter, as SHAG's debris effect uses it.
+
   meshes/ribbon_builder.rs
     from packages/dev/core/src/Meshes/Builders/ribbonBuilder.ts
     (CreateRibbonVertexData) and mesh.vertexData.ts (_ComputeSides),

@@ -5,6 +5,7 @@
 //! `shagger_shared::effects`, re-exported here at their engine paths.
 
 pub mod color_correction_post_process;
+pub mod debris_effect;
 pub mod diorama_post_process;
 pub mod flutter;
 pub mod glow_marker;
