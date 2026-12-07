@@ -4,3 +4,4 @@
 //! Babylon's `Cameras` folder, the parts SHAGGER needs.
 
 pub mod arc_rotate_camera;
+pub mod target_camera;

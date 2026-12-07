@@ -22,5 +22,6 @@ pub mod cameras;
 pub mod materials;
 pub mod maths;
 pub mod meshes;
+pub mod particles;
 pub mod physics;
 pub mod post_processes;

@@ -4,4 +4,5 @@
 //! Babylon's `Maths` folder, the parts SHAGGER needs.
 
 pub mod math_glam;
+pub mod math_rotation;
 pub mod math_vector;

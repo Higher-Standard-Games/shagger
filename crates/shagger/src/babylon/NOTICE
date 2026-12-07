@@ -21,6 +21,13 @@ Ported files, with the Babylon.js source each came from and its version:
     Culling/ray.core.ts (Ray.intersectsPlane), Babylon.js 9.38.1: the orbit
     camera SHAG's isometric and side-view camera rigs drive.
 
+  cameras/target_camera.rs
+    from packages/dev/core/src/Cameras/targetCamera.ts (setTarget,
+    _getViewMatrix, _updateCameraRotationMatrix, _computeViewMatrix, the
+    reference point and up vector) and camera.ts (minZ, maxZ, the
+    orthographic branch of getProjectionMatrix), Babylon.js 9.31.2: the
+    FreeCamera SHAG's ModelSprite captures its model through.
+
   maths/math_glam.rs
     from packages/dev/core/src/Maths/math.vector.ts (Matrix.decompose,
     Quaternion.FromRotationMatrixToRef, FromUnitVectorsToRef,
@@ -39,6 +46,13 @@ Ported files, with the Babylon.js source each came from and its version:
     see-through's circle on screen. InvertMatrixToArray,
     Matrix.TransposeToRef and Vector3.TransformNormalFromFloatsToRef
     (9.38.1): the grid-lit meshes' world normals.
+
+  maths/math_rotation.rs
+    from packages/dev/core/src/Maths/math.vector.ts
+    (Quaternion.FromRotationMatrixToRef, Quaternion.toEulerAnglesToRef,
+    Matrix.FromQuaternionToRef, Matrix.RotationYawPitchRollToRef,
+    Matrix.OrthoOffCenterLHToRef), Babylon.js 9.31.2: the model sprite's
+    capture camera, bit for bit.
 
   materials/texture.rs
     from packages/dev/core/src/Materials/Textures/texture.ts (Texture),
@@ -71,6 +85,31 @@ Ported files, with the Babylon.js source each came from and its version:
     from packages/dev/core/src/Meshes/Builders/icoSphereBuilder.ts
     (CreateIcoSphereVertexData), Babylon.js 9.31.2: positions and indices,
     as SHAG's explosion fireball takes them.
+
+  meshes/ground_builder.rs
+    from packages/dev/core/src/Meshes/Builders/groundBuilder.ts
+    (CreateGroundVertexData), Babylon.js 9.31.2: the flat quads of SHAG's
+    low mist and glow markers.
+
+  meshes/cylinder_builder.rs
+    from packages/dev/core/src/Meshes/Builders/cylinderBuilder.ts
+    (CreateCylinderVertexData with its cap option), Babylon.js 9.31.2, with
+    V8's cos and sin: the open cones of SHAG's searchlights and glow
+    markers.
+
+  meshes/sphere_builder.rs
+    from packages/dev/core/src/Meshes/Builders/sphereBuilder.ts
+    (CreateSphereVertexData) and Maths/math.vector.ts (Matrix.RotationY,
+    Matrix.RotationZ), Babylon.js 9.31.2, with V8's cos and sin: the dome
+    of SHAG's sky backdrop and the sky of its window views.
+
+  particles/particle_system.rs
+    from packages/dev/core/src/Particles/thinParticleSystem.ts (animate,
+    _update, updateFunction, _createNewOnes, recycleParticle, start, stop),
+    thinParticleSystem.function.ts (the creation and processing steps),
+    EmitterTypes/boxParticleEmitter.ts and Maths/math.scalar.functions.ts
+    (RandomRange), Babylon.js 9.31.2: the CPU particle system with a box
+    emitter, as SHAG's debris effect uses it.
 
   meshes/ribbon_builder.rs
     from packages/dev/core/src/Meshes/Builders/ribbonBuilder.ts

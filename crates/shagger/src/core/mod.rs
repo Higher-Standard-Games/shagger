@@ -8,5 +8,6 @@ pub mod cvar;
 pub mod cvar_config;
 pub mod cvar_table;
 pub mod fixed_clock;
+pub mod game_clock;
 pub mod join;
 pub mod random;

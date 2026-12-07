@@ -31,12 +31,21 @@ Values are written as IEEE 754 bit patterns in hex, so a test compares exact bit
 | `movement.mjs`, `movement_maps.mjs` | Washoi's movement vectors | wash-fps-rust |
 | `render_maps.mjs`, `shaders.mjs`, `shader_materials.mjs`, `ktx.mjs`, `stage_evaluation.mjs`, `autosprites.mjs`, `skybox.mjs`, `pvs.mjs`, `pickups.mjs` | vectors from the shipped maps | wash-fps-rust |
 | `game_modules.mjs` | `game_modules.json` | `shagger_shared/tests/game_modules_golden.rs` |
+| `game_clock.mjs` | `game_clock.json` | `shagger_shared/tests/game_clock_golden.rs` |
 | `watercolor.mjs` | `watercolor.json` | `shagger_shared/tests/watercolor_golden.rs` |
 | `diorama.mjs` | `diorama.json` | `shagger_shared/tests/diorama_golden.rs` |
 | `see_through.mjs` | `see_through.json` | `shagger/tests/see_through_golden.rs` |
 | `lights.mjs` | `lights.json` | `shagger/tests/lights_golden.rs` |
 | `day_night.mjs` | `day_night.json` | `shagger/tests/day_night_golden.rs` |
 | `sprites.mjs` | `sprites.json` (needs `jszip` and `pngjs` in SHAG's `node_modules`) | `shagger/tests/sprites_golden.rs` |
+| `sprite_stacks.mjs` | `sprite_stacks.json` | `shagger/tests/sprite_stacks_golden.rs` |
+| `rig_figures.mjs` | `rig_figures.json` | `shagger/tests/rig_figures_golden.rs` |
+| `critter_sprites.mjs` | `critter_sprites.json` | `shagger/tests/critter_sprites_golden.rs` |
+| `model_sprite.mjs` | `model_sprite.json` | `shagger/tests/model_sprite_golden.rs` |
+| `light_effects.mjs` | `light_effects.json` | `shagger/tests/light_effects_golden.rs` |
+| `weather_effects.mjs` | `weather_effects.json` | `shagger/tests/weather_effects_golden.rs` |
+| `room_views.mjs` | `room_views.json` | `shagger/tests/room_views_golden.rs` |
+| `debris_effect.mjs` | `debris_effect.json` | `shagger/tests/debris_effect_golden.rs` |
 | `player_model.mts`, `player_model_layers.mts` | `player_model_retarget.json`, `player_model_retarget_skew.json`, `player_model_layers.json` | `shagger/tests/player_model_golden.rs` |
 
 `maps.mjs` builds the synthetic IBSP maps the collision and movement vectors run on, record by record from a seeded random source. `movement_run.mjs` is the shared runner of the movement scripts.
