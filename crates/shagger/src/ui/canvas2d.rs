@@ -313,8 +313,14 @@ impl RgbaImage {
     #[must_use]
     pub fn from_rgba(width: u32, height: u32, rgba: &[u8]) -> Self {
         let pixmap = Pixmap::new(width, height).map(|mut p| {
-            for (dst, src) in p.data_mut().chunks_exact_mut(4).zip(rgba.chunks_exact(4)) {
-                dst.copy_from_slice(&premultiply([src[0], src[1], src[2], src[3]]));
+            for (dst, src) in p
+                .data_mut()
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(rgba.as_chunks::<4>().0)
+            {
+                dst.copy_from_slice(&premultiply(*src));
             }
             p
         });
@@ -454,9 +460,7 @@ fn unpremultiply(c: [u8; 4]) -> [u8; 4] {
 }
 
 fn unpremultiply_all(data: &[u8]) -> Vec<u8> {
-    data.chunks_exact(4)
-        .flat_map(|c| unpremultiply([c[0], c[1], c[2], c[3]]))
-        .collect()
+    data.as_chunks::<4>().0.iter().flat_map(|c| unpremultiply(*c)).collect()
 }
 
 #[allow(clippy::cast_possible_truncation)]
@@ -1373,7 +1377,13 @@ impl Canvas2d {
             ..Paint::default()
         };
         layer.fill_path(path, &paint, FillRule::Winding, t, None);
-        let mut alpha: Vec<f32> = layer.data().chunks_exact(4).map(|c| f32::from(c[3]) / 255.0).collect();
+        let mut alpha: Vec<f32> = layer
+            .data()
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .map(|c| f32::from(c[3]) / 255.0)
+            .collect();
         let sigma = self.state.shadow_blur / 2.0;
         if sigma > 0.0 {
             gaussian_blur(&mut alpha, w as usize, h as usize, sigma);

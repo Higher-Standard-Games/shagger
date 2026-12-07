@@ -362,7 +362,7 @@ impl SpeechBubbles {
         }
         let mut pixels = ink.get_image_data(0, 0, ink.width(), ink.height());
         let (rgb, rgb_log) = self.css_rgb(&s.ink);
-        for d in pixels.data.chunks_exact_mut(4) {
+        for d in pixels.data.as_chunks_mut::<4>().0 {
             let on = d[3] >= 100;
             d[0] = rgb[0];
             d[1] = rgb[1];
