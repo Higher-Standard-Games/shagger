@@ -371,3 +371,10 @@ execFileSync(
   ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "critter_sprites.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
+
+// --- Model sprites: ModelSprite's camera, sprite and settings on a NullEngine ---
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "model_sprite.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);

@@ -21,6 +21,13 @@ Ported files, with the Babylon.js source each came from and its version:
     Culling/ray.core.ts (Ray.intersectsPlane), Babylon.js 9.38.1: the orbit
     camera SHAG's isometric and side-view camera rigs drive.
 
+  cameras/target_camera.rs
+    from packages/dev/core/src/Cameras/targetCamera.ts (setTarget,
+    _getViewMatrix, _updateCameraRotationMatrix, _computeViewMatrix, the
+    reference point and up vector) and camera.ts (minZ, maxZ, the
+    orthographic branch of getProjectionMatrix), Babylon.js 9.31.2: the
+    FreeCamera SHAG's ModelSprite captures its model through.
+
   maths/math_glam.rs
     from packages/dev/core/src/Maths/math.vector.ts (Matrix.decompose,
     Quaternion.FromRotationMatrixToRef, FromUnitVectorsToRef,
@@ -39,6 +46,13 @@ Ported files, with the Babylon.js source each came from and its version:
     see-through's circle on screen. InvertMatrixToArray,
     Matrix.TransposeToRef and Vector3.TransformNormalFromFloatsToRef
     (9.38.1): the grid-lit meshes' world normals.
+
+  maths/math_rotation.rs
+    from packages/dev/core/src/Maths/math.vector.ts
+    (Quaternion.FromRotationMatrixToRef, Quaternion.toEulerAnglesToRef,
+    Matrix.FromQuaternionToRef, Matrix.RotationYawPitchRollToRef,
+    Matrix.OrthoOffCenterLHToRef), Babylon.js 9.31.2: the model sprite's
+    capture camera, bit for bit.
 
   materials/texture.rs
     from packages/dev/core/src/Materials/Textures/texture.ts (Texture),

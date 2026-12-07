@@ -19,6 +19,8 @@
 //! - [`walk_mask`]: where small walkers (critters) may go.
 //! - [`critter_sprites`]: birds, strays, rats and paper that live in a map
 //!   and react to the player, in one mesh and one draw.
+//! - [`model_sprite`]: a 3D model captured small each frame through its own
+//!   orthographic camera and shown as a pixel-art lit sprite.
 //!
 //! Nothing here runs or draws unless a game makes it, so a game without
 //! sprites renders as before.
@@ -26,6 +28,7 @@
 pub mod critter_sprites;
 pub mod lit_sprite;
 pub mod lit_sprite_batch;
+pub mod model_sprite;
 pub mod rig;
 pub mod rig_sprite;
 pub mod scatter_sprites;
