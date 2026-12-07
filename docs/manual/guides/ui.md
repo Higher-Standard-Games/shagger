@@ -60,7 +60,7 @@ The pixels are tiny-skia's, not a browser's: tests draw known shapes and count p
 
 ## Pixel UI pieces
 
-The modules SHAG keeps in `src/engine/ui` for pixel-art games are ported to `ui::pixel_font`, `ui::fog_of_war`, `ui::pixel_switch`, `ui::cutscene` and `ui::parallax_backdrop` (with `effects::pixel_beams` and `effects::pixel_snow`). Where SHAG builds DOM elements, the Rust keeps their state and CSS boxes and draws them into a `Hud2d` or hands the game a `Canvas2d` to show as a texture. See [Game modules](./game-modules.md#drawing-the-pixel-ui) for what changed in each.
+The modules SHAG keeps in `src/engine/ui` for pixel-art games are ported to `ui::pixel_font`, `ui::fog_of_war`, `ui::pixel_switch`, `ui::cutscene`, `ui::parallax_backdrop` (with `effects::pixel_beams` and `effects::pixel_snow`), `ui::cursor_set`, `ui::guide_card` and `ui::speech_bubbles`. Where SHAG builds DOM elements, the Rust keeps their state and CSS boxes and draws them into a `Hud2d` or hands the game a `Canvas2d` to show as a texture. `Canvas2d::draw_to_hud` draws a canvas into a `Hud2d` as hard pixels (a rectangle per run of equal pixels), since the HUD's images are sampled linearly. `CursorSet::cursor_art` feeds `ui::cursor_theme`. See [Game modules](./game-modules.md#drawing-the-pixel-ui) for what changed in each.
 
 ## Shared components
 

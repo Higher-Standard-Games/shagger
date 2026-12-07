@@ -12,7 +12,9 @@
 // - measureText is the shared stand-in for a font's metrics: the text's
 //   length (UTF-16 units) times the font's pixel size times 0.55; the Rust
 //   tests measure with the same sum (Canvas2d::set_text_measure).
-// - getImageData returns transparent black.
+// - getImageData returns transparent black, except for one pixel after a
+//   fillRect, where it returns the fill colour (SpeechBubbles reads a CSS
+//   colour back that way; opaque colours only).
 
 export function num(x) {
   if (Number.isNaN(x)) return "nan";
@@ -35,6 +37,18 @@ export function measure(text, font) {
   const m = /(\d+(?:\.\d+)?)px/.exec(font);
   const size = m ? Number.parseFloat(m[1]) : 10;
   return text.length * size * 0.55;
+}
+
+/** An opaque CSS colour (#rgb, #rrggbb, rgb()) as RGBA bytes. */
+function cssBytes(color) {
+  const c = color.trim().toLowerCase();
+  let m = /^#([0-9a-f]{3})$/.exec(c);
+  if (m) return [...m[1]].map((d) => Number.parseInt(d + d, 16)).concat(255);
+  m = /^#([0-9a-f]{6})$/.exec(c);
+  if (m) return [0, 2, 4].map((i) => Number.parseInt(m[1].slice(i, i + 2), 16)).concat(255);
+  m = /^rgba?\(([^)]*)\)$/.exec(c);
+  if (m) return m[1].split(/[ ,]+/).slice(0, 3).map((v) => Math.round(Number(v))).concat(255);
+  return [0, 0, 0, 255];
 }
 
 function imageLabel(img) {
@@ -73,6 +87,8 @@ function arg(a) {
 export function recordingContext(canvas) {
   const calls = [];
   let font = "10px sans-serif";
+  let fill = "#000";
+  let filled = false;
   const rec = (name, args) => calls.push([name, ...args.map(arg)]);
   const target = {
     calls,
@@ -86,7 +102,13 @@ export function recordingContext(canvas) {
     createImageData: (w, h) => ({ width: w, height: h, data: new Uint8ClampedArray(w * h * 4) }),
     getImageData(x, y, w, h) {
       rec("getImageData", [x, y, w, h]);
-      return { width: w, height: h, data: new Uint8ClampedArray(w * h * 4) };
+      const data = new Uint8ClampedArray(w * h * 4);
+      if (filled && w === 1 && h === 1) data.set(cssBytes(fill));
+      return { width: w, height: h, data };
+    },
+    fillRect(...args) {
+      rec("fillRect", args);
+      filled = true;
     },
     putImageData(img, x, y) {
       calls.push(["putImageData", `data:${img.width}x${img.height}:${fnv1a(img.data)}`, num(x), num(y)]);
@@ -106,6 +128,7 @@ export function recordingContext(canvas) {
     },
     set(t, key, value) {
       if (key === "font") font = value;
+      if (key === "fillStyle" && typeof value === "string") fill = value;
       rec(key, [value]);
       return true;
     },

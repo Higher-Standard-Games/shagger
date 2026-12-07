@@ -8,8 +8,8 @@
 //! What changed (SHAG's is a DOM layer): the scene's state is kept here and
 //! the game draws it each frame with [`Cutscene::draw_hud`] (or reads
 //! [`Cutscene::layout`] and the state): the black root, the picture (the
-//! [`Canvas2d`] as a texture, sampled nearest, covering its box between the
-//! bars) and the black veil over it. The clock is the game's, in
+//! [`Canvas2d`] in hard pixels, covering its box between the bars) and the
+//! black veil over it. The clock is the game's, in
 //! milliseconds (`performance.now()`): `play(now)` starts, and `frame(now)`
 //! is SHAG's `requestAnimationFrame` tick; it returns true once the scene
 //! has faded out (SHAG's promise settling). `release(now, seconds)` and
@@ -18,7 +18,7 @@
 use shagger_shared::js::{js_max, js_min};
 
 use crate::ui::canvas2d::Canvas2d;
-use crate::ui::hud_2d::{Hud2d, HudImage};
+use crate::ui::hud_2d::Hud2d;
 
 /// `CutsceneOptions`.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -250,35 +250,29 @@ impl Cutscene {
         CutsceneLayout { picture, art }
     }
 
-    /// Draws the scene over a `width` x `height` window into a HUD batch,
-    /// with `image` the game's upload of [`Self::canvas`] (sampled
-    /// nearest). The art is cut to its box by its texture coordinates.
+    /// Draws the scene over a `width` x `height` window into a HUD batch:
+    /// the black root, the art as hard pixels covering its box (cut to it)
+    /// and the veil. A game with its own nearest-sampled texture of
+    /// [`Self::canvas`] can draw it at [`Self::layout`] instead.
     #[allow(clippy::cast_possible_truncation)]
-    pub fn draw_hud(&self, hud: &mut Hud2d, image: HudImage, width: f64, height: f64, now: f64) {
+    pub fn draw_hud(&self, hud: &mut Hud2d, width: f64, height: f64, now: f64) {
         if !self.shown {
             return;
         }
-        let black = [0.0, 0.0, 0.0, 1.0];
         if self.background_black {
-            hud.rect(0.0, 0.0, width as f32, height as f32, black);
+            hud.rect(0.0, 0.0, width as f32, height as f32, [0.0, 0.0, 0.0, 1.0]);
         }
         if !self.canvas_hidden && !self.canvas_removed {
             let CutsceneLayout { picture, art } = self.layout(width, height);
-            // The art's part inside the picture box, in texture coordinates.
-            let x0 = js_max(art[0], picture[0]);
-            let y0 = js_max(art[1], picture[1]);
-            let x1 = js_min(art[0] + art[2], picture[0] + picture[2]);
-            let y1 = js_min(art[1] + art[3], picture[1] + picture[3]);
-            let uv = |x: f64, y: f64| [((x - art[0]) / art[2]) as f32, ((y - art[1]) / art[3]) as f32];
-            hud.image(
-                image,
-                x0 as f32,
-                y0 as f32,
-                (x1 - x0) as f32,
-                (y1 - y0) as f32,
-                uv(x0, y0),
-                uv(x1, y1),
-                [1.0; 4],
+            let o = self.options;
+            self.canvas.draw_to_hud(
+                hud,
+                art[0] as f32,
+                art[1] as f32,
+                (art[2] / f64::from(o.width)) as f32,
+                (art[3] / f64::from(o.height)) as f32,
+                Some(picture.map(|v| v as f32)),
+                1.0,
             );
         }
         let veil = self.veil_alpha(now);

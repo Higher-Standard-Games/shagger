@@ -47,9 +47,10 @@ Values are written as IEEE 754 bit patterns in hex, so a test compares exact bit
 | `room_views.mjs` | `room_views.json` | `shagger/tests/room_views_golden.rs` |
 | `debris_effect.mjs` | `debris_effect.json` | `shagger/tests/debris_effect_golden.rs` |
 | `pixel_ui.mjs` | `pixel_ui.json` (needs `jsdom` in SHAG's `node_modules`) | `shagger/tests/pixel_ui_golden.rs` |
+| `ui_cards.mjs` | `ui_cards.json` (needs `jsdom`) | `shagger/tests/ui_cards_golden.rs` |
 | `player_model.mts`, `player_model_layers.mts` | `player_model_retarget.json`, `player_model_retarget_skew.json`, `player_model_layers.json` | `shagger/tests/player_model_golden.rs` |
 
-`canvas_recorder.mjs` is the recording Canvas 2D context the pixel UI scripts run SHAG's drawing code against (Node has no canvas, and jsdom's `getContext` returns null): it keeps every call and property set with numbers as bit patterns, names images by size and image data by an FNV-1a hash, and measures text as its length times the font's pixel size times 0.55. `ui::canvas2d::Canvas2d` keeps the same log when recording, and the tests measure text with the same sum, so a module's drawing is checked call for call. The pixels themselves are not compared with a browser's.
+`canvas_recorder.mjs` is the recording Canvas 2D context the pixel UI scripts run SHAG's drawing code against (Node has no canvas, and jsdom's `getContext` returns null): it keeps every call and property set with numbers as bit patterns, names images by size and image data by an FNV-1a hash, reads one pixel back as the last fill colour, and measures text as its length times the font's pixel size times 0.55. `ui::canvas2d::Canvas2d` keeps the same log when recording, and the tests measure text with the same sum, so a module's drawing is checked call for call. The pixels themselves are not compared with a browser's.
 
 `maps.mjs` builds the synthetic IBSP maps the collision and movement vectors run on, record by record from a seeded random source. `movement_run.mjs` is the shared runner of the movement scripts.
 

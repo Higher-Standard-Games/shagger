@@ -1581,6 +1581,64 @@ impl Canvas2d {
     }
 }
 
+impl Canvas2d {
+    /// Draws the canvas into a HUD batch as hard pixels, without a texture:
+    /// each run of equal pixels in a row becomes one rectangle. Its top-left
+    /// at (`x`, `y`) CSS pixels, `sx` by `sy` CSS pixels per canvas pixel,
+    /// cut to `clip` (`[x, y, w, h]`) when given, times `opacity`. For
+    /// pixel art shown scaled up (`image-rendering: pixelated`), which the
+    /// HUD's images, sampled linearly, would blur.
+    #[allow(clippy::cast_precision_loss, clippy::too_many_arguments)]
+    pub fn draw_to_hud(
+        &self,
+        hud: &mut crate::ui::hud_2d::Hud2d,
+        x: f32,
+        y: f32,
+        sx: f32,
+        sy: f32,
+        clip: Option<[f32; 4]>,
+        opacity: f32,
+    ) {
+        if opacity <= 0.0 {
+            return;
+        }
+        let [cx0, cy0, cx1, cy1] = clip.map_or(
+            [f32::NEG_INFINITY, f32::NEG_INFINITY, f32::INFINITY, f32::INFINITY],
+            |c| [c[0], c[1], c[0] + c[2], c[1] + c[3]],
+        );
+        for row in 0..self.height {
+            let top = (y + row as f32 * sy).max(cy0);
+            let bottom = (y + (row + 1) as f32 * sy).min(cy1);
+            if bottom <= top {
+                continue;
+            }
+            let mut col = 0;
+            while col < self.width {
+                let c = self.pixel(col, row);
+                let mut end = col + 1;
+                while end < self.width && self.pixel(end, row) == c {
+                    end += 1;
+                }
+                if c[3] > 0 {
+                    let left = (x + col as f32 * sx).max(cx0);
+                    let right = (x + end as f32 * sx).min(cx1);
+                    if right > left {
+                        let f = |v: u8| f32::from(v) / 255.0;
+                        hud.rect(
+                            left,
+                            top,
+                            right - left,
+                            bottom - top,
+                            [f(c[0]), f(c[1]), f(c[2]), f(c[3]) * opacity],
+                        );
+                    }
+                }
+                col = end;
+            }
+        }
+    }
+}
+
 impl CanvasImageSource for Canvas2d {
     fn pixels(&self) -> Option<PixmapRef<'_>> {
         self.pixmap.as_ref().map(Pixmap::as_ref)
