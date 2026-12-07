@@ -378,3 +378,10 @@ execFileSync(
   ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "model_sprite.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
+
+// --- Light and air effects: LowMist, SmokePlumes, LightShafts, Searchlights, GlowMarker
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "light_effects.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);

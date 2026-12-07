@@ -86,6 +86,17 @@ Ported files, with the Babylon.js source each came from and its version:
     (CreateIcoSphereVertexData), Babylon.js 9.31.2: positions and indices,
     as SHAG's explosion fireball takes them.
 
+  meshes/ground_builder.rs
+    from packages/dev/core/src/Meshes/Builders/groundBuilder.ts
+    (CreateGroundVertexData), Babylon.js 9.31.2: the flat quads of SHAG's
+    low mist and glow markers.
+
+  meshes/cylinder_builder.rs
+    from packages/dev/core/src/Meshes/Builders/cylinderBuilder.ts
+    (CreateCylinderVertexData with its cap option), Babylon.js 9.31.2, with
+    V8's cos and sin: the open cones of SHAG's searchlights and glow
+    markers.
+
   meshes/ribbon_builder.rs
     from packages/dev/core/src/Meshes/Builders/ribbonBuilder.ts
     (CreateRibbonVertexData) and mesh.vertexData.ts (_ComputeSides),
