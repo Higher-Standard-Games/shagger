@@ -15,6 +15,9 @@
 //! found or decoded is skipped (the playlists list one that the package
 //! does not hold).
 
+pub mod dsp;
+pub mod music_director;
+
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread::JoinHandle;

@@ -427,3 +427,28 @@ execFileSync(
   ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "ui_maps.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
+
+// --- Generated sound: RetroSfx, RetroAmbience (their Web Audio calls), MusicDirector
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "retro_audio.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);
+
+// --- Generated sound rendered by Chromium's OfflineAudioContext, when Playwright is
+// installed (NODE_PATH at a node_modules with `playwright`, PLAYWRIGHT_BROWSERS_PATH
+// at its browsers); otherwise the checked-in web_audio.json stays.
+let playwright = true;
+try {
+  execFileSync(process.execPath, ["-e", "require('playwright')"], { stdio: "ignore" });
+} catch {
+  playwright = false;
+  console.warn("web_audio.mjs skipped: Playwright is not installed");
+}
+if (playwright) {
+  execFileSync(
+    process.execPath,
+    ["web_audio.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+    { cwd: import.meta.dirname, stdio: "inherit" },
+  );
+}
