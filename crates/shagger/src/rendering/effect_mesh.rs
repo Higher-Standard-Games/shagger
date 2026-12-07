@@ -380,6 +380,93 @@ impl EffectMesh {
     }
 }
 
+/// A `RawTexture.CreateRGBATexture` without mipmaps: RGBA8 bytes, row 0
+/// at v 0, clamped, sampled bilinear (or nearest).
+pub struct RawRgbaTexture {
+    pub texture: wgpu::Texture,
+    pub view: wgpu::TextureView,
+    pub sampler: wgpu::Sampler,
+    pub width: u32,
+    pub height: u32,
+}
+
+impl std::fmt::Debug for RawRgbaTexture {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("RawRgbaTexture")
+            .field("width", &self.width)
+            .field("height", &self.height)
+            .finish_non_exhaustive()
+    }
+}
+
+impl RawRgbaTexture {
+    /// Uploads `bytes` (`width * height * 4`).
+    #[must_use]
+    pub fn new(gpu: &Gpu, label: &str, width: u32, height: u32, bytes: &[u8], linear: bool) -> Self {
+        let texture = gpu.device.create_texture(&wgpu::TextureDescriptor {
+            label: Some(label),
+            size: wgpu::Extent3d {
+                width,
+                height,
+                depth_or_array_layers: 1,
+            },
+            mip_level_count: 1,
+            sample_count: 1,
+            dimension: wgpu::TextureDimension::D2,
+            format: wgpu::TextureFormat::Rgba8Unorm,
+            usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+            view_formats: &[],
+        });
+        let filter = if linear {
+            wgpu::FilterMode::Linear
+        } else {
+            wgpu::FilterMode::Nearest
+        };
+        let sampler = gpu.device.create_sampler(&wgpu::SamplerDescriptor {
+            label: Some(label),
+            address_mode_u: wgpu::AddressMode::ClampToEdge,
+            address_mode_v: wgpu::AddressMode::ClampToEdge,
+            address_mode_w: wgpu::AddressMode::ClampToEdge,
+            mag_filter: filter,
+            min_filter: filter,
+            ..Default::default()
+        });
+        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
+        let raw = Self {
+            texture,
+            view,
+            sampler,
+            width,
+            height,
+        };
+        raw.update(gpu, bytes);
+        raw
+    }
+
+    /// `RawTexture.update`: rewrites every texel.
+    pub fn update(&self, gpu: &Gpu, bytes: &[u8]) {
+        gpu.queue.write_texture(
+            wgpu::TexelCopyTextureInfo {
+                texture: &self.texture,
+                mip_level: 0,
+                origin: wgpu::Origin3d::ZERO,
+                aspect: wgpu::TextureAspect::All,
+            },
+            bytes,
+            wgpu::TexelCopyBufferLayout {
+                offset: 0,
+                bytes_per_row: Some(4 * self.width),
+                rows_per_image: Some(self.height),
+            },
+            wgpu::Extent3d {
+                width: self.width,
+                height: self.height,
+                depth_or_array_layers: 1,
+            },
+        );
+    }
+}
+
 /// The 4x4 ordered dither, the noise and the GLSL `mod` the effects'
 /// shaders share, in WGSL (prepended to their shaders).
 pub const EFFECT_COMMON_WGSL: &str = r"
@@ -426,4 +513,31 @@ pub(crate) fn test_depth(gpu: &Gpu, width: u32, height: u32) -> wgpu::TextureVie
             view_formats: &[],
         })
         .create_view(&wgpu::TextureViewDescriptor::default())
+}
+
+/// Parses and validates WGSL (the effects' shaders and snippets).
+#[cfg(test)]
+pub(crate) fn validate_wgsl(source: &str) {
+    let module = wgpu::naga::front::wgsl::parse_str(source).unwrap_or_else(|e| panic!("{}", e.emit_to_string(source)));
+    wgpu::naga::valid::Validator::new(
+        wgpu::naga::valid::ValidationFlags::all(),
+        wgpu::naga::valid::Capabilities::all(),
+    )
+    .validate(&module)
+    .expect("validates");
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_effect_shaders_validate() {
+        let common = |s: &str| format!("{EFFECT_COMMON_WGSL}{s}");
+        validate_wgsl(&common(crate::effects::low_mist::LOW_MIST_WGSL));
+        validate_wgsl(&common(crate::effects::smoke_plumes::SMOKE_PLUMES_WGSL));
+        validate_wgsl(crate::effects::light_shafts::LIGHT_SHAFTS_WGSL);
+        validate_wgsl(crate::effects::searchlight::SEARCHLIGHT_WGSL);
+        validate_wgsl(&common(crate::effects::glow_marker::GLOW_MARKER_WGSL));
+    }
 }

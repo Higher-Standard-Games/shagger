@@ -43,6 +43,7 @@ Values are written as IEEE 754 bit patterns in hex, so a test compares exact bit
 | `critter_sprites.mjs` | `critter_sprites.json` | `shagger/tests/critter_sprites_golden.rs` |
 | `model_sprite.mjs` | `model_sprite.json` | `shagger/tests/model_sprite_golden.rs` |
 | `light_effects.mjs` | `light_effects.json` | `shagger/tests/light_effects_golden.rs` |
+| `weather_effects.mjs` | `weather_effects.json` | `shagger/tests/weather_effects_golden.rs` |
 | `player_model.mts`, `player_model_layers.mts` | `player_model_retarget.json`, `player_model_retarget_skew.json`, `player_model_layers.json` | `shagger/tests/player_model_golden.rs` |
 
 `maps.mjs` builds the synthetic IBSP maps the collision and movement vectors run on, record by record from a seeded random source. `movement_run.mjs` is the shared runner of the movement scripts.
