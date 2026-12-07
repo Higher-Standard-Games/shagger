@@ -1,6 +1,6 @@
 # Packages and maps
 
-> Behaviour: SHAG's [PK3 filesystem](https://shag.dev/guides/pk3-filesystem.html), [BSP system](https://shag.dev/guides/bsp-system.html), [Shader system](https://shag.dev/guides/shader-system.html) and [Skybox system](https://shag.dev/guides/skybox-system.html). Package order, path matching, the published index's rules, the BSP lumps and the shader keywords are the same.
+> Behaviour: SHAG's [PK3 filesystem](https://shag.dev/manual/guides/pk3-filesystem.html), [BSP system](https://shag.dev/manual/guides/bsp-system.html), [Shader system](https://shag.dev/manual/guides/shader-system.html) and [Skybox system](https://shag.dev/manual/guides/skybox-system.html). Package order, path matching, the published index's rules, the BSP lumps and the shader keywords are the same.
 
 Source: `crates/shagger/src/loader/`.
 
