@@ -38,6 +38,9 @@ lewton = "0.10"
 rtrb = "0.4"
 cpal = "0.18"
 swash = "0.2"
+# Canvas 2D for the pixel UI pieces (ui::canvas2d): paths, fills, strokes,
+# gradients, clips and images in pure Rust, BSD-3-Clause.
+tiny-skia = { version = "0.12", default-features = false, features = ["std", "simd"] }
 # Menus, lobby, settings and the console (RUST.md 11): egui on the game's own
 # wgpu device, fed winit's events. With the clipboard (arboard, and
 # smithay-clipboard on Wayland), so a player key can be pasted and copied;
