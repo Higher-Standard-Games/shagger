@@ -17,10 +17,13 @@
 //! - [`rig`], [`rig_sprite`]: pixel people drawn on the CPU from a
 //!   skeleton clip and shown on a lit sprite.
 //! - [`walk_mask`]: where small walkers (critters) may go.
+//! - [`critter_sprites`]: birds, strays, rats and paper that live in a map
+//!   and react to the player, in one mesh and one draw.
 //!
 //! Nothing here runs or draws unless a game makes it, so a game without
 //! sprites renders as before.
 
+pub mod critter_sprites;
 pub mod lit_sprite;
 pub mod lit_sprite_batch;
 pub mod rig;
