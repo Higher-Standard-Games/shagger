@@ -392,3 +392,10 @@ execFileSync(
   ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "weather_effects.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
+
+// --- Rooms and views: CreateSphere, GroundLight, SkyBackdrop, InteriorRooms, WindowViews
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "room_views.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);

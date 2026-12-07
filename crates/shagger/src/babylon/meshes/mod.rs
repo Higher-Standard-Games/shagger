@@ -8,5 +8,6 @@ pub mod ground_builder;
 pub mod ico_sphere_builder;
 pub mod mesh_builder;
 pub mod ribbon_builder;
+pub mod sphere_builder;
 pub mod trail_mesh;
 pub mod vertex_data;

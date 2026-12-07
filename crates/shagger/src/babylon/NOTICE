@@ -97,6 +97,12 @@ Ported files, with the Babylon.js source each came from and its version:
     V8's cos and sin: the open cones of SHAG's searchlights and glow
     markers.
 
+  meshes/sphere_builder.rs
+    from packages/dev/core/src/Meshes/Builders/sphereBuilder.ts
+    (CreateSphereVertexData) and Maths/math.vector.ts (Matrix.RotationY,
+    Matrix.RotationZ), Babylon.js 9.31.2, with V8's cos and sin: the dome
+    of SHAG's sky backdrop and the sky of its window views.
+
   meshes/ribbon_builder.rs
     from packages/dev/core/src/Meshes/Builders/ribbonBuilder.ts
     (CreateRibbonVertexData) and mesh.vertexData.ts (_ComputeSides),
