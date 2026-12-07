@@ -350,3 +350,10 @@ execFileSync(
   ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "game_clock.mjs", shag, resolve(root, "crates/shagger_shared/tests/golden"), shagCommit],
   { cwd: import.meta.dirname, stdio: "inherit" },
 );
+
+// --- Sprite stacks: VoxelGrid, bakeStack, StackedSprite, StackBatch on a NullEngine
+execFileSync(
+  process.execPath,
+  ["--experimental-transform-types", "--no-warnings", "--import", "./ts-register.mjs", "sprite_stacks.mjs", shag, resolve(root, "crates/shagger/tests/golden"), shagCommit],
+  { cwd: import.meta.dirname, stdio: "inherit" },
+);

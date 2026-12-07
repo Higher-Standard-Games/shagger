@@ -10,6 +10,10 @@
 //!   pixel-art anti-aliasing and soft glow.
 //! - [`sprite_materials`]: the sheets, and the GPU pipelines all of them
 //!   draw with ([`sprite_materials::SpritePipelines`]).
+//! - [`stacked_sprite`], [`stack_batch`], [`voxel_grid`]: sprite stacks,
+//!   solid-looking objects drawn as piles of pixel slices (cars, trams,
+//!   aircraft, lamps), one at a time or many still ones in one draw, and
+//!   the voxel models baked into their sheets.
 //!
 //! Nothing here runs or draws unless a game makes it, so a game without
 //! sprites renders as before.
@@ -20,3 +24,6 @@ pub mod scatter_sprites;
 pub mod sprite_edge_plugin;
 pub mod sprite_glow;
 pub mod sprite_materials;
+pub mod stack_batch;
+pub mod stacked_sprite;
+pub mod voxel_grid;

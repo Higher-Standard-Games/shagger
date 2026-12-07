@@ -23,3 +23,4 @@ pub mod rendering;
 pub mod server;
 pub mod settings;
 pub mod spread_utils;
+pub mod sprites;
