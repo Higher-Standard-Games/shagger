@@ -16,6 +16,8 @@ pub mod glyph_atlas;
 pub mod guide_card;
 pub mod hud;
 pub mod hud_2d;
+pub mod map_overlay;
+pub mod minimap;
 pub mod parallax_backdrop;
 pub mod pixel_font;
 pub mod pixel_switch;
