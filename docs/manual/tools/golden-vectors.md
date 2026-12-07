@@ -39,6 +39,7 @@ Values are written as IEEE 754 bit patterns in hex, so a test compares exact bit
 | `day_night.mjs` | `day_night.json` | `shagger/tests/day_night_golden.rs` |
 | `sprites.mjs` | `sprites.json` (needs `jszip` and `pngjs` in SHAG's `node_modules`) | `shagger/tests/sprites_golden.rs` |
 | `sprite_stacks.mjs` | `sprite_stacks.json` | `shagger/tests/sprite_stacks_golden.rs` |
+| `rig_figures.mjs` | `rig_figures.json` | `shagger/tests/rig_figures_golden.rs` |
 | `player_model.mts`, `player_model_layers.mts` | `player_model_retarget.json`, `player_model_retarget_skew.json`, `player_model_layers.json` | `shagger/tests/player_model_golden.rs` |
 
 `maps.mjs` builds the synthetic IBSP maps the collision and movement vectors run on, record by record from a seeded random source. `movement_run.mjs` is the shared runner of the movement scripts.
