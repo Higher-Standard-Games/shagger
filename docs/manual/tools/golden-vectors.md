@@ -46,7 +46,14 @@ Values are written as IEEE 754 bit patterns in hex, so a test compares exact bit
 | `weather_effects.mjs` | `weather_effects.json` | `shagger/tests/weather_effects_golden.rs` |
 | `room_views.mjs` | `room_views.json` | `shagger/tests/room_views_golden.rs` |
 | `debris_effect.mjs` | `debris_effect.json` | `shagger/tests/debris_effect_golden.rs` |
+| `pixel_ui.mjs` | `pixel_ui.json` (needs `jsdom` in SHAG's `node_modules`) | `shagger/tests/pixel_ui_golden.rs` |
+| `ui_cards.mjs` | `ui_cards.json` (needs `jsdom`) | `shagger/tests/ui_cards_golden.rs` |
+| `ui_maps.mjs` | `ui_maps.json` (needs `jsdom`) | `shagger/tests/ui_maps_golden.rs` |
+| `retro_audio.mjs` | `retro_audio.json` | `shagger/tests/retro_audio_golden.rs` |
+| `web_audio.mjs` (needs Playwright) | `web_audio.json` (reference renders, compared within tolerances) | `shagger/tests/web_audio_reference.rs` |
 | `player_model.mts`, `player_model_layers.mts` | `player_model_retarget.json`, `player_model_retarget_skew.json`, `player_model_layers.json` | `shagger/tests/player_model_golden.rs` |
+
+`canvas_recorder.mjs` is the recording Canvas 2D context the pixel UI scripts run SHAG's drawing code against (Node has no canvas, and jsdom's `getContext` returns null): it keeps every call and property set with numbers as bit patterns, names images by size and image data by an FNV-1a hash, reads one pixel back as the last fill colour, and measures text as its length times the font's pixel size times 0.55. `ui::canvas2d::Canvas2d` keeps the same log when recording, and the tests measure text with the same sum, so a module's drawing is checked call for call. The pixels themselves are not compared with a browser's.
 
 `maps.mjs` builds the synthetic IBSP maps the collision and movement vectors run on, record by record from a seeded random source. `movement_run.mjs` is the shared runner of the movement scripts.
 
@@ -56,6 +63,26 @@ The two player model scripts are not run by `generate.mjs`. They need the player
 cd tools/golden
 node --experimental-transform-types --no-warnings --import ./ts-register.mjs \
     player_model.mts <shag> <washoi_player_model.pk3 unpacked> ../../crates/shagger/tests/golden
+```
+
+## Sound: reference renders
+
+Audio rendered by a browser is not bit for bit with anything, so the generated sound is checked twice. `retro_audio.mjs` runs SHAG's `RetroSfx` and `RetroAmbience` on a fake `AudioContext` that records every call, and the Rust replays the same calls bit for bit. `web_audio.mjs` renders the sound itself in Chromium's `OfflineAudioContext`, driven headless through Playwright: small node graphs written as op lists both sides replay (every oscillator type and pitch range, ramps, a param driven by a node, gain automation, every biquad type, looping buffers at another rate, panning, the quantiser, channel mixing), SHAG's own sounds (bundled from the TypeScript with SHAG's esbuild, `Math.random` scripted), and two ambience scenes ticked at suspend points. Samples are stored as base64 float32.
+
+`web_audio_reference.rs` compares per render, on the largest difference of any sample and the RMS of the difference over the reference's RMS:
+
+| Renders | Largest difference | Relative RMS | Seen (Chromium 158) |
+| --- | --- | --- | --- |
+| Node graphs | 5e-4 | 2e-4 | up to 2.7e-4 and 1.4e-4 (a fast sweep's phase drifting by float32 roundings); filters, buffers and panners 1e-5 or less, many exact |
+| `RetroSfx` sounds | 2e-4 | 2e-3 | up to 5.6e-5 and 1.1e-3 |
+| `RetroAmbience` scenes | 4.5/64 | 3e-2 | 1/16 and 2.3e-2: the ambience ends in a 1/64-step quantiser, so a difference of 1e-6 at a step's edge is a whole step; at most 2% (seen 0.9%) of samples may be more than 1e-3 apart |
+
+`generate.mjs` runs `web_audio.mjs` when Playwright loads (`NODE_PATH` at a `node_modules` that has `playwright`, `PLAYWRIGHT_BROWSERS_PATH` at its browsers) and keeps the checked-in file otherwise.
+
+```sh
+cd tools/golden
+NODE_PATH=/opt/node22/lib/node_modules PLAYWRIGHT_BROWSERS_PATH=/opt/pw-browsers \
+    node web_audio.mjs <shag> ../../crates/shagger/tests/golden "$(git -C <shag> rev-parse HEAD)"
 ```
 
 ## Running one script

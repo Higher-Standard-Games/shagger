@@ -1,6 +1,6 @@
 # Audio
 
-> Behaviour: SHAG's `src/engine/AudioManager.ts` (music, playlists, the `s_*` cvars) and `src/engine/audio` (`AudioV2Sfx.ts`, `LoopOverlap.ts`). Sound names, channels, attenuation presets, voice limits and fades are the same.
+> Behaviour: SHAG's `src/engine/AudioManager.ts` (music, playlists, the `s_*` cvars) and `src/engine/audio` (`AudioV2Sfx.ts`, `LoopOverlap.ts`, `RetroSfx.ts`, `RetroAmbience.ts`, `music/MusicDirector.ts`). Sound names, channels, attenuation presets, voice limits and fades are the same.
 
 Source: `crates/shagger/src/audio/`.
 
@@ -55,6 +55,45 @@ After construction the mixer does not allocate. `audio::device::DeviceOutput` gi
 `audio::music::MusicPlayer` ports `AudioManager.ts`'s playlists: `start_playlist`, `switch_playlist`, `stop_playlist`, fades, volume, enabling and per-playlist muting. Tracks are MP3s decoded with `rmp3` and streamed into the music bus through a ring buffer. On a sound card a thread decodes ahead; offline, `update` decodes on the caller's thread, so a render to a file is the same every run.
 
 Fades step the volume by 0.02 every 50 ms, as the TypeScript's `setInterval`s do, counted from `update`'s `dt`. A track that cannot be found or decoded is skipped.
+
+## Generated sound
+
+SHAG's research modules make some sounds in code with the Web Audio API instead of playing recordings: `RetroSfx.ts` (a falling hum, a noise burst, a click, a whistle, a cranked siren, a horn) and `RetroAmbience.ts` (a city's wind, rain, hum, birds, crickets, far-off sounds, bells and sirens, and placed generators, fires and water summed per kind). SHAGGER runs the same code on a small Web Audio stand-in, `audio::synth`:
+
+| Web Audio | `audio::synth` |
+| --- | --- |
+| `OscillatorNode` (sine, square, sawtooth, triangle; frequency, detune) | `AudioContext::create_oscillator`; band-limited wave tables built as Chromium builds them (`periodic_wave`) |
+| `BiquadFilterNode` (every type; frequency, detune, Q, gain) | `create_biquad_filter`; the specification's coefficients, worked out per frame while a param moves |
+| `GainNode`, `StereoPannerNode` (equal power), `WaveShaperNode` (no oversampling) | `create_gain`, `create_stereo_panner`, `create_wave_shaper` |
+| `AudioBufferSourceNode` (loop, playbackRate, detune) | `create_buffer_source`; linear interpolation, a buffer at another rate resampled as it plays |
+| `AudioParam` (`value`, `setValueAtTime`, `linearRampToValueAtTime`, `exponentialRampToValueAtTime`, `setTargetAtTime`, a node connected into it) | `audio_param` |
+
+The graph renders in 128-frame quanta into interleaved stereo, pulling each node once per quantum as Web Audio does: a node nobody pulls does not run, and the nodes driving a param run only while its node works the param out (an LFO on an oscillator that has not started does not advance). Nodes are handles; where JavaScript drops a node, the port calls `release`, and the node goes once it can make no more sound. A few of Chromium's habits are kept so the sound matches a browser's: an event or start lands on the frame `ceil(time × rate)` after rounding to 1/1024 frame, an oscillator started between frames begins that far into its wave (except in the context's first quantum), and an oscillator started inside a quantum reads that quantum's frequency from its first frame on.
+
+```rust
+use shagger::audio::retro_ambience::{AmbienceStatePatch, RetroAmbience, SpotKind};
+use shagger::audio::synth::synth_stream::{DEFAULT_AHEAD_FRAMES, SynthOutput};
+
+let mut output = SynthOutput::open(None, DEFAULT_AHEAD_FRAMES)?;
+let mut ambience = RetroAmbience::new(output.sample_rate() as f32, Box::new(random));
+ambience.start();
+ambience.add_spot(SpotKind::Fire, x, y, z);
+
+// Once a frame:
+ambience.set(AmbienceStatePatch { hour: Some(Some(hour)), rain: Some(rain), ..Default::default() });
+ambience.set_listener(x, y, z, right_x, right_z, scale);
+ambience.advance(dt); // SHAG's setInterval(tick, 100)
+output.pump(|quantum| ambience.render_quantum(quantum));
+```
+
+- **Output.** In SHAG each generated sound owns an `AudioContext` apart from Babylon's, so neither `s_sfxvolume` nor the music volume touches it (the game passes its loudness in: `set_retro_sfx_level`, the ambience's `volume`). `synth_stream::SynthOutput` is that: a second `DeviceOutput` whose mixer plays only a ring buffer that `pump` keeps a little ahead (2048 frames by default). To share the main mixer instead, give `SynthStream::new`'s consumer to `AudioV2Sfx::play_stream`; it then plays on the music bus, as the mixer has no bus for generated streams.
+- **Time.** `currentTime` is the render position, ahead of what is heard by the ring's fill, as a browser's is ahead by its output latency.
+- **Randomness.** `RetroSfx::new` and `RetroAmbience::new` take `Math.random`. `RetroSfx` is one value a game owns, where SHAG shares a module-level context.
+- **Proof.** Every Web Audio call the two modules make is checked bit for bit against SHAG's code on a recording fake (`retro_audio.mjs`), and the sound against Chromium's `OfflineAudioContext` within tolerances (`web_audio.mjs`); see [Golden vectors](../tools/golden-vectors.md).
+
+## Choosing music: `MusicDirector`
+
+`audio::music::music_director` ports `MusicDirector.ts`: a catalog of tracks tagged by mood (named songs and generators of numbered songs with generated titles), playlists that draw tracks by mood, style and city, and ordered rules that pick a playlist from the view, city, zone, hour, mission and place. `MusicDirector::next` shuffles from the playlist that fits, never the same song twice in a row and not again until most of the list has played. `MusicCatalog::from_json` reads a catalog as the game writes it. The songs play from their shipped MP3s through `MusicPlayer`; SHAG's composer, renderer and worker (the browser's fallback when no MP3 ships) are not ported.
 
 ## Cvars
 
