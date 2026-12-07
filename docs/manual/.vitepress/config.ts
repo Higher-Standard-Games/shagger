@@ -6,8 +6,9 @@ export default defineConfig({
 
   srcDir: '.',
 
-  // Published at https://shagger.shag.dev/, beside SHAG's manual at https://shag.dev/
-  sitemap: { hostname: 'https://shagger.shag.dev/' },
+  // Published at https://shagger.shag.dev/manual/, beside SHAG's manual at https://shag.dev/manual/.
+  // The deploy builds with --base /manual/; the sitemap needs the base in its hostname.
+  sitemap: { hostname: 'https://shagger.shag.dev/manual/' },
   outDir: '../../dist-docs',
 
   // localhost URLs are dev-server instructions, not links to verify
@@ -24,7 +25,7 @@ export default defineConfig({
       { text: 'Getting Started', link: '/getting-started/' },
       { text: 'Guides', link: '/guides/' },
       { text: 'Tools', link: '/tools/' },
-      { text: 'SHAG manual', link: 'https://shag.dev/' }
+      { text: 'SHAG manual', link: 'https://shag.dev/manual/' }
     ],
 
     sidebar: {

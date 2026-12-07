@@ -1,6 +1,6 @@
 # Collision and physics
 
-> Behaviour: SHAG's [Physics system](https://shag.dev/guides/physics-system.html) and [Movement system](https://shag.dev/guides/movement-system.html). The sweep, the slide and step moves, contents and triggers are the same, bit for bit (RUST.md 6 and 19).
+> Behaviour: SHAG's [Physics system](https://shag.dev/manual/guides/physics-system.html) and [Movement system](https://shag.dev/manual/guides/movement-system.html). The sweep, the slide and step moves, contents and triggers are the same, bit for bit (RUST.md 6 and 19).
 
 Source: `crates/shagger_shared/src/collision/`, `crates/shagger_shared/src/bsp/`, `crates/shagger/src/physics/`, `crates/shagger/src/movement/`.
 
