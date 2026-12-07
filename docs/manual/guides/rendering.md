@@ -12,7 +12,10 @@ SHAG draws with Babylon.js on WebGL2 or WebGPU. SHAGGER draws with wgpu, which r
 
 - `Gpu::new(instance, Some(&surface))` makes a device that can present to a window's surface.
 - `Gpu::headless()` makes one with no surface, for tests, screenshots and machines without a display. It finds a software adapter (llvmpipe, WARP) when there is no GPU.
+- `Gpu::with_options(instance, surface, &options)` and `Gpu::headless_with_options(&options)` take a `GpuOptions`: the power preference, wgpu's memory hints, and whether to ask for timestamps and BC textures. `GpuOptions::default()` is what `Gpu::new` asks for (the fast GPU, `MemoryHints::Performance`, both features where the GPU has them). `GpuOptions::lean()` is for programs that only draw 2D: `MemoryHints::MemoryUsage` allocates GPU memory in 4 and 8 MB blocks instead of 64 and 128 MB, and neither feature is asked for.
 - `Gpu::describe()` names the adapter and backend, for logs.
+
+wgpu's backends are `shagger`'s features `dx12`, `vulkan`, `metal`, `gles` and `webgpu`, all on by default. A program that needs fewer turns `default-features` off and names the ones it wants; a backend left out costs no binary size (its driver bindings, its shader language in naga) and is never tried.
 
 The window and its event loop belong to the game (wash-fps-rust's `window.rs`), which owns winit and the surface.
 

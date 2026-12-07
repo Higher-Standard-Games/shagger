@@ -29,7 +29,11 @@ renderer.prepare(&gpu, &mut hud);
 renderer.draw(&mut pass);
 ```
 
-`ui::font` reads TrueType and OpenType fonts with `swash`. The game ships its own (Orbitron, Rajdhani), as the browser loads them with `@font-face`.
+`Hud2d::with_atlas(size)` makes the batch with a glyph atlas of another size (`Hud2d::new` uses 1024). A vertex is 20 bytes: position as `f32`s, uv as 16-bit normalized, colour as half floats (`HudVertex::new`, `uv()`, `color()`).
+
+The renderer uploads only the atlas rows that changed since its last upload (shelves only grow down, `GlyphAtlas::rows_since`). Code that writes `GlyphAtlas::pixels` itself calls `touch_all()` so the next upload is whole. A frame drawn in pieces (layers, images between runs of shapes) can use `draw_range(pass, indices)` instead of `draw`, and a second renderer for another batch from the same `Hud2d` can sample the first one's atlas texture instead of a copy of its own: `Hud2dRenderer::sharing_atlas(&gpu, format, &first)`.
+
+`ui::font` reads TrueType and OpenType fonts with `swash`. The game ships its own (Orbitron, Rajdhani), as the browser loads them with `@font-face`. `Font::from_bytes` takes a `Vec<u8>` or an `Arc<[u8]>`, and `Font::bytes()` hands the shared bytes on, so several fonts from one file keep one copy.
 
 ## The egui layer
 

@@ -24,6 +24,51 @@ pub struct Gpu {
     serial: u64,
 }
 
+/// What [`Gpu::with_options`] asks of the adapter and device. The default
+/// is what a game wants (and what [`Gpu::new`] uses): the fast GPU, big
+/// memory blocks, timestamps and BC textures where the GPU has them. A
+/// program that only draws 2D, such as a browser, asks for less. Not SHAG's.
+#[derive(Debug, Clone)]
+pub struct GpuOptions {
+    pub power_preference: wgpu::PowerPreference,
+    /// How wgpu sizes its memory blocks. `Performance` (the default)
+    /// allocates 64 MB of system memory at a time for uploads and 128 MB for
+    /// device memory, which is system memory too on an integrated GPU;
+    /// `MemoryUsage` allocates 4 and 8 MB.
+    pub memory_hints: wgpu::MemoryHints,
+    /// `TIMESTAMP_QUERY` where the GPU has it, for timing passes (`washoi bench`).
+    pub timestamps: bool,
+    /// `TEXTURE_COMPRESSION_BC` where the GPU has it, for `texture_compression`.
+    pub compressed_textures: bool,
+}
+
+impl Default for GpuOptions {
+    fn default() -> Self {
+        Self {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            memory_hints: wgpu::MemoryHints::Performance,
+            timestamps: true,
+            compressed_textures: true,
+        }
+    }
+}
+
+impl GpuOptions {
+    /// For a 2D program that keeps its memory small: small memory blocks, no
+    /// timestamps or BC textures. Still the fast GPU, whose driver costs
+    /// less memory than an integrated one's on the machines measured; set
+    /// `power_preference` for laptops.
+    #[must_use]
+    pub fn lean() -> Self {
+        Self {
+            power_preference: wgpu::PowerPreference::HighPerformance,
+            memory_hints: wgpu::MemoryHints::MemoryUsage,
+            timestamps: false,
+            compressed_textures: false,
+        }
+    }
+}
+
 /// The next [`Gpu::serial`].
 static NEXT_SERIAL: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
@@ -43,9 +88,33 @@ impl Gpu {
     /// # Errors
     /// When no adapter or device is available.
     pub async fn new_async(instance: wgpu::Instance, surface: Option<&wgpu::Surface<'_>>) -> Result<Self, GpuError> {
+        Self::with_options_async(instance, surface, &GpuOptions::default()).await
+    }
+
+    /// [`Gpu::new`] with [`GpuOptions`] other than the game's. Not SHAG's.
+    ///
+    /// # Errors
+    /// When no adapter or device is available.
+    pub fn with_options(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        options: &GpuOptions,
+    ) -> Result<Self, GpuError> {
+        pollster::block_on(Self::with_options_async(instance, surface, options))
+    }
+
+    /// [`Gpu::with_options`] without blocking.
+    ///
+    /// # Errors
+    /// When no adapter or device is available.
+    pub async fn with_options_async(
+        instance: wgpu::Instance,
+        surface: Option<&wgpu::Surface<'_>>,
+        options: &GpuOptions,
+    ) -> Result<Self, GpuError> {
         let adapter = instance
             .request_adapter(&wgpu::RequestAdapterOptions {
-                power_preference: wgpu::PowerPreference::HighPerformance,
+                power_preference: options.power_preference,
                 force_fallback_adapter: false,
                 compatible_surface: surface,
                 apply_limit_buckets: false,
@@ -54,15 +123,21 @@ impl Gpu {
             .map_err(|e| GpuError(format!("no GPU adapter: {e}")))?;
         // Timestamps where the GPU has them, for measuring its passes
         // (`washoi bench`); nothing else asks for them.
-        let timing = wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        let mut wanted = wgpu::Features::empty();
+        if options.timestamps {
+            wanted |= wgpu::Features::TIMESTAMP_QUERY | wgpu::Features::TIMESTAMP_QUERY_INSIDE_ENCODERS;
+        }
         // BC textures where the GPU samples them (every desktop GPU, Apple
         // silicon included), for `texture_compression`.
-        let wanted = timing | wgpu::Features::TEXTURE_COMPRESSION_BC;
+        if options.compressed_textures {
+            wanted |= wgpu::Features::TEXTURE_COMPRESSION_BC;
+        }
         let (device, queue) = adapter
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("shagger"),
                 required_features: adapter.features() & wanted,
                 required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                memory_hints: options.memory_hints.clone(),
                 ..Default::default()
             })
             .await
@@ -104,9 +179,18 @@ impl Gpu {
     /// # Errors
     /// When no adapter or device is available.
     pub fn headless() -> Result<Self, GpuError> {
-        Self::new(
+        Self::headless_with_options(&GpuOptions::default())
+    }
+
+    /// [`Gpu::headless`] with [`GpuOptions`] other than the game's. Not SHAG's.
+    ///
+    /// # Errors
+    /// When no adapter or device is available.
+    pub fn headless_with_options(options: &GpuOptions) -> Result<Self, GpuError> {
+        Self::with_options(
             wgpu::Instance::new(wgpu::InstanceDescriptor::new_without_display_handle_from_env()),
             None,
+            options,
         )
     }
 
