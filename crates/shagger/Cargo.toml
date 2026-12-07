@@ -20,7 +20,9 @@ zip = { version = "9", default-features = false, features = ["deflate"] }
 image = { version = "0.25", default-features = false, features = ["webp", "tga", "png", "jpeg"] }
 # The renderer (RUST.md 8.2, 21). wgpu 30 is the release egui 0.37 builds on,
 # so the HUD can share the device later (RUST.md 12 asks the versions agree).
-wgpu = "30"
+# The backends are this crate's features (below), all on by default; a
+# program that wants fewer turns `default-features` off and names them.
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 # Map and model textures compressed to BC7 on the GPU as they load (RUST.md
 # 20.6): Intel's ISPC compressor as WGSL compute shaders, no C++.
 block_compression = { version = "0.11", default-features = false, features = ["bc7", "wgpu"] }
@@ -89,7 +91,7 @@ egui-winit = { version = "0.37", default-features = false, features = ["clipboar
 # (rendering/model_stage) must be, so without threads wgpu marks them Send
 # and Sync, which is sound on a single thread.
 [target.'cfg(target_arch = "wasm32")'.dependencies]
-wgpu = { version = "30", features = ["fragile-send-sync-non-atomic-wasm"] }
+wgpu = { version = "30", default-features = false, features = ["fragile-send-sync-non-atomic-wasm"] }
 # The browser side of `host`: the canvas in the page, the device requested
 # without blocking, and the tab's visibility.
 wasm-bindgen = "0.2"
@@ -98,7 +100,15 @@ web-sys = { version = "0.3", features = ["console", "Document", "Element", "Even
 
 # Standard output and error into a file (core/console_log).
 [features]
-default = ["network"]
+default = ["network", "dx12", "vulkan", "metal", "gles", "webgpu"]
+# wgpu's backends, as wgpu's own default turns them all on. Each one compiled
+# in costs binary size (its driver bindings and a shader language in naga);
+# a backend not compiled in is never tried at run time either.
+dx12 = ["wgpu/dx12"]
+vulkan = ["wgpu/vulkan"]
+metal = ["wgpu/metal"]
+gles = ["wgpu/gles"]
+webgpu = ["wgpu/webgpu"]
 # The game server, lobby and package/demo downloads. Off, the engine has no
 # networking crates at all (tools that must stay offline, such as asset
 # viewers); the lobby client, network session, HTTP fetch, settings sync

@@ -2,6 +2,11 @@
 //! with a white corner for filled shapes.
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicU64, Ordering};
+
+/// The next [`GlyphAtlas::sync_point`] epoch: each new or cleared atlas
+/// gets one, so a renderer can tell its texture holds another atlas's texels.
+static NEXT_EPOCH: AtomicU64 = AtomicU64::new(1);
 
 /// Where a glyph is in the atlas and how it sits against the pen.
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -21,6 +26,9 @@ pub struct GlyphAtlas {
     pub pixels: Vec<u8>,
     /// Texels changed since the renderer last uploaded.
     pub dirty: bool,
+    /// Which atlas this is: bumped by [`GlyphAtlas::clear`] and
+    /// [`GlyphAtlas::touch_all`].
+    epoch: u64,
     glyphs: HashMap<GlyphKey, Option<AtlasGlyph>>,
     shelf_x: u32,
     shelf_y: u32,
@@ -44,6 +52,7 @@ impl GlyphAtlas {
             size,
             pixels,
             dirty: true,
+            epoch: NEXT_EPOCH.fetch_add(1, Ordering::Relaxed),
             glyphs: HashMap::new(),
             shelf_x: WHITE_TEXELS + PADDING,
             shelf_y: 0,
@@ -106,6 +115,37 @@ impl GlyphAtlas {
         Some(glyph)
     }
 
+    /// Where a renderer that has just uploaded every texel stands: the epoch
+    /// and the first row a later glyph can land in. Shelves only grow down,
+    /// so what changes after this is in the rows from there on (see
+    /// [`GlyphAtlas::rows_since`]). Not SHAG's.
+    #[must_use]
+    pub fn sync_point(&self) -> (u64, u32) {
+        (self.epoch, self.shelf_y)
+    }
+
+    /// The rows to upload to a texture last synced at `synced`
+    /// ([`GlyphAtlas::sync_point`]): all of them when it holds another
+    /// epoch or nothing yet, otherwise from its shelf to the bottom of the
+    /// current one. Not SHAG's.
+    #[must_use]
+    pub fn rows_since(&self, synced: Option<(u64, u32)>) -> std::ops::Range<u32> {
+        match synced {
+            Some((epoch, row)) if epoch == self.epoch => {
+                let end = (self.shelf_y + self.shelf_height).min(self.size);
+                row.min(end)..end
+            }
+            _ => 0..self.size,
+        }
+    }
+
+    /// Marks every texel changed, for code that writes [`GlyphAtlas::pixels`]
+    /// directly: renderers upload the whole atlas again. Not SHAG's.
+    pub fn touch_all(&mut self) {
+        self.epoch = NEXT_EPOCH.fetch_add(1, Ordering::Relaxed);
+        self.dirty = true;
+    }
+
     /// Empties the atlas (when it fills: sizes come and go).
     pub fn clear(&mut self) {
         *self = Self::new(self.size);
@@ -128,5 +168,31 @@ mod tests {
         assert!(atlas.insert((0, 3, 10), 0, 0, 8, 12, &[1; 96]).is_none());
         assert_eq!(atlas.insert((0, 4, 10), 0, 0, 0, 0, &[]), None);
         assert_eq!(atlas.get((0, 4, 10)), Some(None));
+    }
+
+    #[test]
+    fn rows_since_covers_every_later_glyph() {
+        let mut atlas = GlyphAtlas::new(32);
+        assert_eq!(atlas.rows_since(None), 0..32);
+        let synced = atlas.sync_point();
+        assert_eq!(atlas.rows_since(Some(synced)), 0..4);
+        // A glyph on the first shelf, then one that opens a second.
+        atlas.insert((0, 1, 10), 0, 0, 20, 6, &[1; 120]).unwrap();
+        let mid = atlas.sync_point();
+        let b = atlas.insert((0, 2, 10), 0, 0, 20, 3, &[2; 60]).unwrap();
+        assert_eq!(b.rect[1], 7);
+        assert_eq!(atlas.rows_since(Some(synced)), 0..10);
+        assert_eq!(atlas.rows_since(Some(mid)), 0..10);
+        let late = atlas.sync_point();
+        assert_eq!(atlas.rows_since(Some(late)), 7..10);
+        // Another epoch: everything.
+        atlas.touch_all();
+        assert_eq!(atlas.rows_since(Some(late)), 0..32);
+        let cleared = {
+            let mut a = GlyphAtlas::new(32);
+            a.clear();
+            a
+        };
+        assert_eq!(cleared.rows_since(Some(late)), 0..32);
     }
 }

@@ -1,5 +1,10 @@
 //! Puts a [`Hud2d`] frame on the output after image processing: one
 //! pipeline, the glyph atlas as an R8 texture, straight alpha blending.
+//!
+//! Renderers can share one atlas texture ([`Hud2dRenderer::sharing_atlas`])
+//! and draw part of a frame ([`Hud2dRenderer::draw_range`]), so a program
+//! that draws its batch in layers keeps one copy of the atlas on the GPU.
+//! Only the atlas rows that changed are uploaded.
 
 use wgpu::util::DeviceExt;
 
@@ -20,6 +25,10 @@ pub struct Hud2dRenderer {
     screen: wgpu::Buffer,
     atlas: wgpu::Texture,
     atlas_size: u32,
+    /// What this renderer last uploaded into `atlas`
+    /// ([`crate::ui::glyph_atlas::GlyphAtlas::sync_point`]); none before
+    /// the first upload.
+    atlas_synced: Option<(u64, u32)>,
     bind_group: wgpu::BindGroup,
     /// The frame's vertices, then its indices, in one buffer: one upload a
     /// frame instead of two (each upload stages through a buffer of its
@@ -31,8 +40,6 @@ pub struct Hud2dRenderer {
     index_count: u32,
     /// The screen size last uploaded.
     screen_size: [f32; 2],
-    /// The frame's bytes, kept for their storage.
-    bytes: Vec<u8>,
 }
 
 fn buffer(gpu: &Gpu, usage: wgpu::BufferUsages, bytes: u64) -> wgpu::Buffer {
@@ -47,13 +54,7 @@ fn buffer(gpu: &Gpu, usage: wgpu::BufferUsages, bytes: u64) -> wgpu::Buffer {
 impl Hud2dRenderer {
     #[must_use]
     pub fn new(gpu: &Gpu, color_format: wgpu::TextureFormat, atlas_size: u32) -> Self {
-        let device = &gpu.device;
-        let screen = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
-            label: Some("hud 2d screen"),
-            contents: bytemuck::cast_slice(&[1.0f32, 1.0, 0.0, 0.0]),
-            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
-        });
-        let atlas = device.create_texture(&wgpu::TextureDescriptor {
+        let atlas = gpu.device.create_texture(&wgpu::TextureDescriptor {
             label: Some("hud 2d atlas"),
             size: wgpu::Extent3d {
                 width: atlas_size,
@@ -66,6 +67,27 @@ impl Hud2dRenderer {
             format: wgpu::TextureFormat::R8Unorm,
             usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
             view_formats: &[],
+        });
+        Self::with_atlas_texture(gpu, color_format, atlas, atlas_size)
+    }
+
+    /// A renderer drawing with `other`'s atlas texture instead of a copy of
+    /// its own: for a second batch from the same [`Hud2d`] (a layer, the
+    /// chrome over a page). Whichever renderer prepares after the atlas
+    /// changed uploads the new rows. Not SHAG's.
+    #[must_use]
+    pub fn sharing_atlas(gpu: &Gpu, color_format: wgpu::TextureFormat, other: &Self) -> Self {
+        let mut renderer = Self::with_atlas_texture(gpu, color_format, other.atlas.clone(), other.atlas_size);
+        renderer.atlas_synced = other.atlas_synced;
+        renderer
+    }
+
+    fn with_atlas_texture(gpu: &Gpu, color_format: wgpu::TextureFormat, atlas: wgpu::Texture, atlas_size: u32) -> Self {
+        let device = &gpu.device;
+        let screen = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
+            label: Some("hud 2d screen"),
+            contents: bytemuck::cast_slice(&[1.0f32, 1.0, 0.0, 0.0]),
+            usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         let view = atlas.create_view(&wgpu::TextureViewDescriptor::default());
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
@@ -132,7 +154,7 @@ impl Hud2dRenderer {
             label: Some("hud 2d"),
             source: wgpu::ShaderSource::Wgsl(include_str!("hud_2d.wgsl").into()),
         });
-        let attributes = wgpu::vertex_attr_array![0 => Float32x2, 1 => Float32x2, 2 => Float32x4];
+        let attributes = HudVertex::ATTRIBUTES;
         let buffers = [Some(wgpu::VertexBufferLayout {
             array_stride: std::mem::size_of::<HudVertex>() as u64,
             step_mode: wgpu::VertexStepMode::Vertex,
@@ -181,13 +203,13 @@ impl Hud2dRenderer {
             screen,
             atlas,
             atlas_size,
+            atlas_synced: None,
             bind_group,
             geometry: buffer(gpu, wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX, 0),
             geometry_capacity: 0,
             index_offset: 0,
             index_count: 0,
             screen_size: [1.0, 1.0],
-            bytes: Vec::new(),
         }
     }
 
@@ -255,41 +277,67 @@ impl Hud2dRenderer {
             );
         }
         if hud.atlas.dirty && hud.atlas.size == self.atlas_size {
-            gpu.queue.write_texture(
-                self.atlas.as_image_copy(),
-                &hud.atlas.pixels,
-                wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(self.atlas_size),
-                    rows_per_image: Some(self.atlas_size),
-                },
-                wgpu::Extent3d {
-                    width: self.atlas_size,
-                    height: self.atlas_size,
-                    depth_or_array_layers: 1,
-                },
-            );
+            // Only the rows that changed since this renderer's last upload:
+            // a new glyph costs its shelf, not the whole atlas.
+            let rows = hud.atlas.rows_since(self.atlas_synced);
+            if !rows.is_empty() {
+                let size = self.atlas_size;
+                let from = (rows.start * size) as usize;
+                let to = (rows.end * size) as usize;
+                gpu.queue.write_texture(
+                    wgpu::TexelCopyTextureInfo {
+                        texture: &self.atlas,
+                        mip_level: 0,
+                        origin: wgpu::Origin3d {
+                            x: 0,
+                            y: rows.start,
+                            z: 0,
+                        },
+                        aspect: wgpu::TextureAspect::All,
+                    },
+                    &hud.atlas.pixels[from..to],
+                    wgpu::TexelCopyBufferLayout {
+                        offset: 0,
+                        bytes_per_row: Some(size),
+                        rows_per_image: Some(rows.len() as u32),
+                    },
+                    wgpu::Extent3d {
+                        width: size,
+                        height: rows.len() as u32,
+                        depth_or_array_layers: 1,
+                    },
+                );
+            }
+            self.atlas_synced = Some(hud.atlas.sync_point());
             hud.atlas.dirty = false;
         }
-        // Vertices, then the indices at a 4-byte boundary.
+        // Vertices, then the indices at a 4-byte boundary, written straight
+        // into the upload's staging memory (no copy of the frame here).
         let vertex_bytes: &[u8] = bytemuck::cast_slice(&hud.vertices);
+        let index_bytes: &[u8] = bytemuck::cast_slice(&hud.indices);
         let index_offset = vertex_bytes.len().next_multiple_of(4);
-        self.bytes.clear();
-        self.bytes.extend_from_slice(vertex_bytes);
-        self.bytes.resize(index_offset, 0);
-        self.bytes.extend_from_slice(bytemuck::cast_slice(&hud.indices));
         // `write_buffer` takes whole multiples of 4 bytes.
-        self.bytes.resize(self.bytes.len().next_multiple_of(4), 0);
-        if self.bytes.len() > self.geometry_capacity {
-            self.geometry_capacity = self.bytes.len().next_power_of_two();
+        let total = (index_offset + index_bytes.len()).next_multiple_of(4);
+        // Grow to the next power of two; shrink when a frame needs under a
+        // quarter, so one heavy frame does not keep its buffer forever.
+        let wanted = total.next_power_of_two().max(1024);
+        if total > self.geometry_capacity || wanted * 4 <= self.geometry_capacity {
+            self.geometry_capacity = wanted;
             self.geometry = buffer(
                 gpu,
                 wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::INDEX,
                 self.geometry_capacity as u64,
             );
         }
-        if !hud.indices.is_empty() {
-            gpu.queue.write_buffer(&self.geometry, 0, &self.bytes);
+        if !hud.indices.is_empty()
+            && let Some(size) = wgpu::BufferSize::new(total as u64)
+            && let Some(mut view) = gpu.queue.write_buffer_with(&self.geometry, 0, size)
+        {
+            view.slice(..vertex_bytes.len()).copy_from_slice(vertex_bytes);
+            view.slice(vertex_bytes.len()..index_offset).fill(0);
+            view.slice(index_offset..index_offset + index_bytes.len())
+                .copy_from_slice(index_bytes);
+            view.slice(index_offset + index_bytes.len()..).fill(0);
         }
         self.index_offset = index_offset as u64;
         self.index_count = hud.indices.len() as u32;
@@ -298,7 +346,22 @@ impl Hud2dRenderer {
     }
 
     pub fn draw(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if self.index_count == 0 {
+        self.draw_range(pass, 0..self.index_count);
+    }
+
+    /// How many indices the prepared frame has. Not SHAG's.
+    #[must_use]
+    pub fn index_count(&self) -> u32 {
+        self.index_count
+    }
+
+    /// Draws indices `range` of the prepared frame (the whole frame is
+    /// `0..index_count()`), for a batch drawn in pieces with other things
+    /// between them. Not SHAG's.
+    pub fn draw_range(&self, pass: &mut wgpu::RenderPass<'_>, range: std::ops::Range<u32>) {
+        let first = range.start.min(self.index_count);
+        let last = range.end.min(self.index_count);
+        if first >= last {
             return;
         }
         pass.set_vertex_buffer(0, self.geometry.slice(..self.index_offset));
@@ -311,8 +374,9 @@ impl Hud2dRenderer {
             first_index: self.index_count,
             image: None,
         })) {
-            let end = batch.first_index.min(self.index_count);
-            if end > start {
+            let end = batch.first_index.min(last);
+            let begin = start.max(first);
+            if end > begin {
                 let group = image.and_then(|HudImage(i)| self.images.get(i));
                 if image.is_none() || group.is_some() {
                     if bound != Some(image) {
@@ -324,7 +388,7 @@ impl Hud2dRenderer {
                         pass.set_bind_group(0, group.unwrap_or(&self.bind_group), &[]);
                         bound = Some(image);
                     }
-                    pass.draw_indexed(start..end, 0, 0..1);
+                    pass.draw_indexed(begin..end, 0, 0..1);
                 }
             }
             start = start.max(end);
@@ -369,5 +433,58 @@ mod tests {
         let red = px(11);
         assert!(red[0].abs_diff(128) <= 2 && red[1] == 0 && red[2] == 0, "{red:?}");
         assert_eq!(px(14), [255, 255, 255]);
+    }
+
+    /// A glyph added after the first upload reaches a renderer sharing the
+    /// atlas texture, through a partial upload, and a range draws only its
+    /// own quads.
+    #[test]
+    fn shared_atlas_takes_new_rows_and_ranges_draw_parts() {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let format = crate::rendering::offscreen::OFFSCREEN_FORMAT;
+        let mut first = Hud2dRenderer::new(&gpu, format, 64);
+        let mut hud = Hud2d::with_atlas(64);
+        hud.begin(16.0, 4.0, 1.0);
+        first.prepare(&gpu, &mut hud);
+        let mut second = Hud2dRenderer::sharing_atlas(&gpu, format, &first);
+        // A solid 8 by 8 "glyph" lands on a new shelf, below the white block.
+        let glyph = hud.atlas.insert((0, 1, 8), 0, 0, 60, 8, &[255; 480]).unwrap();
+        let glyph = hud.atlas.insert((0, 2, 8), 0, 0, 8, 8, &[255; 64]).unwrap_or(glyph);
+        assert!(glyph.rect[1] > 0);
+        let uv = [(glyph.rect[0] as f32 + 4.0) / 64.0, (glyph.rect[1] as f32 + 4.0) / 64.0];
+        hud.begin(16.0, 4.0, 1.0);
+        let quad = |hud: &mut Hud2d, x: f32, color: [f32; 4]| {
+            let base = hud.vertices.len() as u32;
+            for (px, py) in [(x, 0.0), (x + 4.0, 0.0), (x, 4.0), (x + 4.0, 4.0)] {
+                hud.vertices.push(HudVertex::new([px, py], uv, color));
+            }
+            hud.indices
+                .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
+        };
+        quad(&mut hud, 0.0, [1.0, 0.0, 0.0, 1.0]);
+        quad(&mut hud, 8.0, [0.0, 0.0, 1.0, 1.0]);
+        second.prepare(&gpu, &mut hud);
+        assert!(!hud.atlas.dirty);
+        let rgba =
+            crate::rendering::offscreen::render_encoded_to_rgba(&gpu, 16, 4, wgpu::Color::BLACK, |encoder, view| {
+                let mut pass = crate::rendering::offscreen::begin_ui_pass(encoder, view);
+                second.draw_range(&mut pass, 6..12);
+            });
+        let px = |x: usize| [rgba[(16 + x) * 4], rgba[(16 + x) * 4 + 1], rgba[(16 + x) * 4 + 2]];
+        assert_eq!(px(1), [0, 0, 0], "outside the range");
+        assert_eq!(px(9), [0, 0, 255], "the new rows reached the shared texture");
+        assert_eq!(second.index_count(), 12);
+    }
+
+    #[test]
+    fn vertices_pack_to_20_bytes() {
+        assert_eq!(std::mem::size_of::<HudVertex>(), 20);
+        let v = HudVertex::new([1.5, -2.0], [0.25, 1.0], [1.0, 0.5, 0.0, 2.0]);
+        assert_eq!(v.position, [1.5, -2.0]);
+        assert!((v.uv()[0] - 0.25).abs() < 1e-4 && v.uv()[1] == 1.0);
+        assert_eq!(v.color(), [1.0, 0.5, 0.0, 2.0]);
     }
 }

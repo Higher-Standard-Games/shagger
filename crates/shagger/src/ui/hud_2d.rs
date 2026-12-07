@@ -22,8 +22,43 @@ pub const MAX_GLYPH_PX: f32 = 256.0;
 #[derive(Debug, Clone, Copy, PartialEq, Pod, Zeroable)]
 pub struct HudVertex {
     pub position: [f32; 2],
-    pub uv: [f32; 2],
-    pub color: [f32; 4],
+    /// Texture coordinates as unsigned normalized 16-bit (0 to 65535 for 0
+    /// to 1): [`HudVertex::uv`] reads them.
+    pub uv_unorm: [u16; 2],
+    /// Straight colour as half floats, which keep values over 1 and under 0
+    /// that 8-bit colour would clamp: [`HudVertex::color`] reads them.
+    pub color_half: [u16; 4],
+}
+
+impl HudVertex {
+    /// 20 bytes on the GPU instead of the 32 that `f32`s took. Not SHAG's.
+    pub const ATTRIBUTES: [wgpu::VertexAttribute; 3] =
+        wgpu::vertex_attr_array![0 => Float32x2, 1 => Unorm16x2, 2 => Float16x4];
+
+    #[must_use]
+    pub fn new(position: [f32; 2], uv: [f32; 2], color: [f32; 4]) -> Self {
+        let unorm = |v: f32| (v.clamp(0.0, 1.0) * 65535.0).round() as u16;
+        Self {
+            position,
+            uv_unorm: [unorm(uv[0]), unorm(uv[1])],
+            color_half: color.map(|c| half::f16::from_f32(c).to_bits()),
+        }
+    }
+
+    #[must_use]
+    pub fn uv(&self) -> [f32; 2] {
+        self.uv_unorm.map(|v| f32::from(v) / 65535.0)
+    }
+
+    #[must_use]
+    pub fn color(&self) -> [f32; 4] {
+        self.color_half.map(|c| half::f16::from_bits(c).to_f32())
+    }
+
+    /// Sets the colour, as [`HudVertex::new`] stores it.
+    pub fn set_color(&mut self, color: [f32; 4]) {
+        self.color_half = color.map(|c| half::f16::from_f32(c).to_bits());
+    }
 }
 
 /// A font loaded into a [`Hud2d`].
@@ -138,9 +173,17 @@ impl Default for Hud2d {
 impl Hud2d {
     #[must_use]
     pub fn new() -> Self {
+        Self::with_atlas(1024)
+    }
+
+    /// A batch whose glyph atlas is `atlas_size` texels square, made once
+    /// (setting [`Hud2d::atlas`] after [`Hud2d::new`] makes the default one
+    /// first). Not SHAG's.
+    #[must_use]
+    pub fn with_atlas(atlas_size: u32) -> Self {
         Self {
             fonts: Vec::new(),
-            atlas: GlyphAtlas::new(1024),
+            atlas: GlyphAtlas::new(atlas_size),
             context: ScaleContext::new(),
             vertices: Vec::new(),
             indices: Vec::new(),
@@ -178,7 +221,7 @@ impl Hud2d {
             ([p0[0], p1[1]], [uv0[0], uv1[1]]),
             ([p1[0], p1[1]], [uv1[0], uv1[1]]),
         ] {
-            self.vertices.push(HudVertex { position, uv, color });
+            self.vertices.push(HudVertex::new(position, uv, color));
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
@@ -193,7 +236,7 @@ impl Hud2d {
                 .into_iter()
                 .zip([[uv0[0], uv0[1]], [uv1[0], uv0[1]], [uv0[0], uv1[1]], [uv1[0], uv1[1]]])
         {
-            self.vertices.push(HudVertex { position, uv, color });
+            self.vertices.push(HudVertex::new(position, uv, color));
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
@@ -299,18 +342,10 @@ impl Hud2d {
                 p[0].clamp(inner_box[0], inner_box[2]),
                 p[1].clamp(inner_box[1], inner_box[3]),
             ];
-            self.vertices.push(HudVertex {
-                position: [p[0] * s, p[1] * s],
-                uv,
-                color,
-            });
+            self.vertices.push(HudVertex::new([p[0] * s, p[1] * s], uv, color));
         }
         for p in &outer {
-            self.vertices.push(HudVertex {
-                position: [p[0] * s, p[1] * s],
-                uv,
-                color: clear,
-            });
+            self.vertices.push(HudVertex::new([p[0] * s, p[1] * s], uv, clear));
         }
         for i in 1..n - 1 {
             self.indices.extend_from_slice(&[base, base + i, base + i + 1]);
@@ -394,7 +429,7 @@ impl Hud2d {
             ([x * s, (y + h) * s], from),
             ([(x + w) * s, (y + h) * s], to),
         ] {
-            self.vertices.push(HudVertex { position, uv, color });
+            self.vertices.push(HudVertex::new(position, uv, color));
         }
         self.indices
             .extend_from_slice(&[base, base + 1, base + 2, base + 2, base + 1, base + 3]);
@@ -416,11 +451,7 @@ impl Hud2d {
         let uv = self.atlas.white_uv();
         let base = self.vertices.len() as u32;
         for (p, &color) in points.iter().zip(colors) {
-            self.vertices.push(HudVertex {
-                position: [p[0] * s, p[1] * s],
-                uv,
-                color,
-            });
+            self.vertices.push(HudVertex::new([p[0] * s, p[1] * s], uv, color));
         }
         for i in 1..points.len() as u32 - 1 {
             self.indices.extend_from_slice(&[base, base + i, base + i + 1]);
@@ -519,28 +550,21 @@ impl Hud2d {
         let base = self.vertices.len() as u32;
         for (i, &(p, color, _)) in points.iter().enumerate() {
             let o = offsets[i];
-            self.vertices.push(HudVertex {
-                position: [p[0] - o[0], p[1] - o[1]],
-                uv,
-                color,
-            });
+            self.vertices
+                .push(HudVertex::new([p[0] - o[0], p[1] - o[1]], uv, color));
         }
         for (i, &(p, color, _)) in points.iter().enumerate() {
             let o = offsets[i];
-            self.vertices.push(HudVertex {
-                position: [p[0] + o[0], p[1] + o[1]],
+            self.vertices.push(HudVertex::new(
+                [p[0] + o[0], p[1] + o[1]],
                 uv,
-                color: [color[0], color[1], color[2], 0.0],
-            });
+                [color[0], color[1], color[2], 0.0],
+            ));
         }
         let n32 = n as u32;
         if let Some((c, color)) = centre {
             let middle = base + 2 * n32;
-            self.vertices.push(HudVertex {
-                position: [c[0] * s, c[1] * s],
-                uv,
-                color,
-            });
+            self.vertices.push(HudVertex::new([c[0] * s, c[1] * s], uv, color));
             for i in 0..n32 {
                 self.indices
                     .extend_from_slice(&[middle, base + i, base + (i + 1) % n32]);
@@ -797,14 +821,14 @@ mod tests {
         };
         // Solid points sit on the outline; the fade reaches half a pixel out.
         assert!(hud.vertices.iter().all(|v| inside(v, 0.5, 2.0)));
-        assert!(hud.vertices.iter().any(|v| v.color[3] == 0.0));
-        let corner = hud.vertices.iter().filter(|v| v.color[3] > 0.0).map(|v| v.position);
+        assert!(hud.vertices.iter().any(|v| v.color()[3] == 0.0));
+        let corner = hud.vertices.iter().filter(|v| v.color()[3] > 0.0).map(|v| v.position);
         // No solid point in the rounded-off corner.
         assert!(corner.clone().all(|[x, y]| !(x < 22.0 && y < 42.0)));
         hud.begin(200.0, 200.0, 1.0);
         hud.rounded_shadow(10.0, 20.0, 40.0, 30.0, 8.0, 12.0, [0.0, 0.0, 0.0, 0.5]);
         assert!(hud.vertices.iter().all(|v| inside(v, 6.0, 1.0)));
-        let solid: Vec<_> = hud.vertices.iter().filter(|v| v.color[3] > 0.0).collect();
+        let solid: Vec<_> = hud.vertices.iter().filter(|v| v.color()[3] > 0.0).collect();
         assert!(solid.iter().all(|v| inside(v, -6.0 + 1e-3, 1.0)));
         assert_eq!(hud.indices.len() % 3, 0);
         assert!(hud.indices.iter().all(|&i| (i as usize) < hud.vertices.len()));
@@ -836,7 +860,7 @@ mod tests {
         // Two triangles and a fading band of a quad along each edge.
         assert_eq!(hud.indices.len(), 6 * 5 + 6 + 4 * 6);
         assert_eq!(hud.vertices.last().unwrap().position, [-0.5, 8.5]);
-        assert_eq!(hud.vertices.last().unwrap().color[3], 0.0);
+        assert_eq!(hud.vertices.last().unwrap().color()[3], 0.0);
         hud.polygon_hard(&[[0.0, 0.0], [4.0, 0.0], [4.0, 4.0], [0.0, 4.0]], &[[1.0; 4]; 4]);
         assert_eq!(hud.vertices.last().unwrap().position, [0.0, 8.0]);
         // Text without a font draws nothing and measures nothing.
@@ -938,7 +962,7 @@ mod with_a_font {
         assert_eq!(plain, outlined);
         // Two rings of sixteen stamps, then the fill, last.
         assert_eq!(hud.indices.len() / 6 - quads, 33 * quads);
-        assert_eq!(hud.vertices.last().unwrap().color, [1.0; 4]);
+        assert_eq!(hud.vertices.last().unwrap().color(), [1.0; 4]);
     }
 
     #[test]

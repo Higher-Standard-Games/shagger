@@ -6,9 +6,13 @@ use swash::scale::{Render, ScaleContext, Source};
 use swash::zeno::Format;
 use swash::{CacheKey, FontRef, NormalizedCoord};
 
-/// A font's bytes and where its table directory is.
+use std::sync::Arc;
+
+/// A font's bytes and where its table directory is. The bytes are shared,
+/// so one file can back several fonts (styles, variation instances) without
+/// a copy each.
 pub struct Font {
-    data: Vec<u8>,
+    data: Arc<[u8]>,
     offset: u32,
     key: CacheKey,
     /// The glyph of each ASCII character, and every glyph's advance in
@@ -35,8 +39,10 @@ pub struct GlyphBitmap {
 }
 
 impl Font {
-    /// The first font in a file.
-    pub fn from_bytes(data: Vec<u8>) -> Result<Self, String> {
+    /// The first font in a file: its bytes as a `Vec<u8>`, or already
+    /// shared as an `Arc<[u8]>`.
+    pub fn from_bytes(data: impl Into<Arc<[u8]>>) -> Result<Self, String> {
+        let data: Arc<[u8]> = data.into();
         let font = FontRef::from_index(&data, 0).ok_or("not a font")?;
         let (offset, key) = (font.offset, font.key);
         let charmap = font.charmap();
@@ -67,6 +73,13 @@ impl Font {
         self.advances = (0..metrics.glyph_count()).map(|g| metrics.advance_width(g)).collect();
         self.coords = coords;
         self
+    }
+
+    /// The font file's bytes, to share with another [`Font`] of the same
+    /// file without a copy. Not SHAG's.
+    #[must_use]
+    pub fn bytes(&self) -> &Arc<[u8]> {
+        &self.data
     }
 
     fn font(&self) -> FontRef<'_> {
