@@ -51,6 +51,7 @@ use crate::rendering::world_fog_controller::FogUniforms;
 
 /// The world fog evaluation every fogged shader starts with.
 const FOG_WGSL: &str = include_str!("fog.wgsl");
+use super::environment::EnvironmentLighting;
 use super::reflection_probe::SpecularProbe;
 use crate::babylon::materials::standard_material::StandardAlphaMode;
 use crate::babylon::materials::standard_material::StandardMaterialParams;
@@ -102,6 +103,11 @@ pub struct ModelShadow {
     pub resolution: u32,
     /// How far the filter reaches, in texels: soft edges grow with it.
     pub softness: f32,
+    /// Opt-in contact-hardening penumbrae: the light's angular radius
+    /// (radians). Each pixel's filter widens with its distance past the
+    /// nearest casters (a blocker search, as in percentage-closer soft
+    /// shadows) and its disc turns per pixel; 0 keeps the fixed filter.
+    pub light_angle: f32,
 }
 
 impl Default for ModelShadow {
@@ -112,6 +118,7 @@ impl Default for ModelShadow {
             radius: 2.0,
             resolution: 2048,
             softness: 1.5,
+            light_angle: 0.0,
         }
     }
 }
@@ -607,6 +614,17 @@ struct Globals {
     screen: [f32; 4],
     /// x: 1 to drop what lies below the plane at height y.
     clip: [f32; 4],
+    /// The opt-in environment ([`ModelRenderer::set_environment`]): x 1
+    /// with its irradiance, y its diffuse intensity, z its light through
+    /// skin.
+    environment: [f32; 4],
+    /// The environment's irradiance over pi, nine spherical-harmonic
+    /// coefficients (rgb).
+    irradiance: [[f32; 4]; 9],
+    /// Contact-hardening shadows: x the light's angular radius's tangent
+    /// (0 off), y the map's depth range in world units, z one texel in
+    /// world units.
+    shadow_soft: [f32; 4],
 }
 
 #[repr(C)]
@@ -964,6 +982,9 @@ pub struct ModelRenderer {
     material_filtering: bool,
     material_inspection: ModelMaterialInspection,
     probe_max_lod: f32,
+    /// The environment's irradiance and its x..z (see `Globals`).
+    environment: [f32; 4],
+    irradiance: [[f32; 4]; 9],
     /// The last `prepare`'s globals, and a second set for another view of
     /// the same frame (the water's actor reflection).
     globals: Globals,
@@ -1389,6 +1410,8 @@ impl ModelRenderer {
             material_filtering: anisotropy > 1,
             material_inspection: ModelMaterialInspection::Shaded,
             probe_max_lod: 0.0,
+            environment: [0.0; 4],
+            irradiance: [[0.0; 4]; 9],
             globals: Globals::zeroed(),
             view_buffer,
             view_bind_group,
@@ -1503,6 +1526,37 @@ impl ModelRenderer {
         self.probe_intensity = probe.map_or(0.0, |p| p.intensity);
         self.probe_max_lod = probe.map_or(0.0, |p| (p.levels.len() - 1) as f32);
         self.probe_box = None;
+        Ok(())
+    }
+
+    /// Sets optional image-based lighting ([`EnvironmentLighting`]): its
+    /// specular probe as [`Self::set_specular_probe`] would, and its
+    /// diffuse irradiance on every lit material (skin per channel, with
+    /// its wrap, and through thin skin from behind). `None` restores the
+    /// original lighting. Call when the environment changes, not every
+    /// frame.
+    pub fn set_environment(
+        &mut self,
+        gpu: &Gpu,
+        environment: Option<&EnvironmentLighting>,
+    ) -> Result<(), &'static str> {
+        self.set_specular_probe(gpu, environment.map(|e| &e.probe))?;
+        match environment {
+            Some(e) => {
+                if !e.diffuse_intensity.is_finite()
+                    || !e.transmission.is_finite()
+                    || e.irradiance.iter().flatten().any(|c| !c.is_finite())
+                {
+                    return Err("invalid environment irradiance");
+                }
+                self.environment = [1.0, e.diffuse_intensity.max(0.0), e.transmission.max(0.0), 0.0];
+                self.irradiance = e.irradiance.map(|c| [c[0], c[1], c[2], 0.0]);
+            }
+            None => {
+                self.environment = [0.0; 4];
+                self.irradiance = [[0.0; 4]; 9];
+            }
+        }
         Ok(())
     }
 
@@ -2781,6 +2835,9 @@ impl ModelRenderer {
                 0.0,
             ],
             clip: [0.0; 4],
+            environment: self.environment,
+            irradiance: self.irradiance,
+            shadow_soft: [0.0; 4],
         };
         // The shadow, when its light is a directional one.
         let shadow = self.shadow.and_then(|shadow| match self.lights.get(shadow.light) {
@@ -2799,6 +2856,12 @@ impl ModelRenderer {
                         1.0 / shadow.resolution as f32,
                         texel * 1.5,
                         shadow.softness.max(0.0),
+                    ],
+                    shadow_soft: [
+                        shadow.light_angle.clamp(0.0, 0.5).tan(),
+                        4.0 * shadow.radius.max(1e-3),
+                        texel,
+                        0.0,
                     ],
                     ..globals
                 }
