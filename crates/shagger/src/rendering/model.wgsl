@@ -71,6 +71,15 @@ struct Globals {
     screen: vec4f,
     // x: 1 to drop what lies below the plane at height y (a mirror view).
     clip: vec4f,
+    // The opt-in environment (ModelRenderer::set_environment): x 1 on, y its
+    // diffuse intensity, z its light through skin.
+    environment: vec4f,
+    // Its irradiance over pi: nine spherical-harmonic coefficients (rgb).
+    irradiance: array<vec4f, 9>,
+    // Contact-hardening shadows (ModelShadow::light_angle): x the light's
+    // angular radius's tangent (0 off), y the map's depth range and z one
+    // texel, in world units.
+    shadow_soft: vec4f,
 };
 
 struct Draw {
@@ -132,14 +141,15 @@ struct Material {
 
 // How much of the shadowed light reaches `p` (1 lit, 0 shadowed): the map
 // compared over a disc of taps, each filtered bilinearly. Outside the map,
-// lit.
-fn shadow_visibility(p: vec3f, n: vec3f) -> f32 {
+// lit. With contact hardening on (globals.shadow_soft.x), the disc turns
+// per pixel and widens with the receiver's distance past the casters the
+// first taps find.
+fn shadow_visibility(p: vec3f, n: vec3f, pixel: vec2f) -> f32 {
     let clip = globals.shadow_view_proj * vec4f(p + n * globals.shadow.z, 1.0);
     let uv = vec2f(clip.x * 0.5 + 0.5, 0.5 - clip.y * 0.5);
     let depth = clip.z;
     let texel = globals.shadow.y;
-    let reach = globals.shadow.w;
-    var lit = 0.0;
+    var reach = globals.shadow.w;
     // A 12-tap Poisson disc.
     var taps = array<vec2f, 12>(
         vec2f(-0.326, -0.406), vec2f(-0.840, -0.074), vec2f(-0.696, 0.457),
@@ -147,11 +157,54 @@ fn shadow_visibility(p: vec3f, n: vec3f) -> f32 {
         vec2f(0.519, 0.767), vec2f(0.185, -0.893), vec2f(0.507, 0.064),
         vec2f(0.896, 0.412), vec2f(-0.322, -0.933), vec2f(-0.792, -0.598),
     );
-    for (var i = 0; i < 12; i++) {
-        lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + taps[i] * texel * reach, depth);
-    }
+    var turn = mat2x2f(1.0, 0.0, 0.0, 1.0);
     let inside = all(uv > vec2f(0.0)) && all(uv < vec2f(1.0)) && depth < 1.0;
+    if globals.shadow_soft.x > 0.0 && inside {
+        // Interleaved gradient noise (Jimenez 2014) turns the disc.
+        let angle = 6.2831853 * fract(52.9829189 * fract(dot(pixel, vec2f(0.06711056, 0.00583715))));
+        turn = mat2x2f(cos(angle), sin(angle), -sin(angle), cos(angle));
+        // The casters' mean depth over a wide disc (up to 32 texels).
+        let size = vec2f(textureDimensions(shadow_map));
+        let search = 32.0;
+        var blockers = 0.0;
+        var sum = 0.0;
+        for (var i = 0; i < 12; i++) {
+            let at = vec2i((uv + turn * taps[i] * texel * search) * size);
+            let d = textureLoad(shadow_map, clamp(at, vec2i(0), vec2i(size) - 1), 0);
+            if d < depth {
+                sum += d;
+                blockers += 1.0;
+            }
+        }
+        if blockers < 0.5 {
+            return 1.0;
+        }
+        let gap = (depth - sum / blockers) * globals.shadow_soft.y;
+        let penumbra = gap * globals.shadow_soft.x / max(globals.shadow_soft.z, 1e-6);
+        reach = clamp(max(reach, penumbra), 1.0, search);
+    }
+    var lit = 0.0;
+    for (var i = 0; i < 12; i++) {
+        lit += textureSampleCompareLevel(shadow_map, shadow_sampler, uv + turn * taps[i] * texel * reach, depth);
+    }
     return select(1.0, lit / 12.0, inside);
+}
+
+// The environment's irradiance over pi along `d` (bands 0 to 2).
+fn environment_irradiance(d: vec3f) -> vec3f {
+    let c = globals.irradiance;
+    return max(
+        c[0].rgb * 0.282095
+            + c[1].rgb * (0.488603 * d.y)
+            + c[2].rgb * (0.488603 * d.z)
+            + c[3].rgb * (0.488603 * d.x)
+            + c[4].rgb * (1.092548 * d.x * d.y)
+            + c[5].rgb * (1.092548 * d.y * d.z)
+            + c[6].rgb * (0.315392 * (3.0 * d.z * d.z - 1.0))
+            + c[7].rgb * (1.092548 * d.x * d.z)
+            + c[8].rgb * (0.546274 * (d.x * d.x - d.y * d.y)),
+        vec3f(0.0),
+    );
 }
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var<storage, read> joints: array<mat4x4f>;
@@ -740,7 +793,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 let vdh = clamp(dot(v, h), 0.0, 1.0);
                 var visible = 1.0;
                 if globals.shadow.x == f32(i + 1) {
-                    visible = shadow_visibility(in.world_position, geometric_normal);
+                    visible = shadow_visibility(in.world_position, geometric_normal, in.clip.xy);
                 }
                 if skin {
                     // Scattered light reaches a little way into the shadow:
@@ -790,6 +843,28 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 diffuse += light_color * ndl * diffuse_brdf(ndl, n_dot_v, vdh, roughness);
                 specular += specular_brdf(n, v, l, ndl, n_dot_v, roughness, f0) * light_color;
             }
+        }
+        // The opt-in environment's diffuse light: skin per channel along
+        // its blurred normals, wrapped toward the mean as its lights wrap
+        // past the terminator, plus the light behind coming through where
+        // the flesh is thin.
+        if globals.environment.x > 0.5 {
+            var ambient: vec3f;
+            if skin {
+                let w = material.skin_wrap.rgb;
+                let along = vec3f(
+                    environment_irradiance(skin_normals[0]).r,
+                    environment_irradiance(skin_normals[1]).g,
+                    environment_irradiance(skin_normals[2]).b,
+                );
+                ambient = (along + w * globals.irradiance[0].rgb * 0.282095) / (vec3f(1.0) + w);
+                let edge = 1.0 - clamp(dot(skin_smooth, v), 0.0, 1.0);
+                ambient += environment_irradiance(-skin_smooth) * material.skin_transmission.rgb
+                    * (0.25 + 0.75 * edge) * globals.environment.z;
+            } else {
+                ambient = environment_irradiance(n);
+            }
+            diffuse += ambient * globals.environment.y * occlusion;
         }
         // MS_BRDF_ENERGY_CONSERVATION: the default BRDF lookup is always
         // bound, so direct specular and radiance gain back the energy a
