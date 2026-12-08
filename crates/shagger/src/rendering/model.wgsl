@@ -223,11 +223,15 @@ fn environment_irradiance(d: vec3f) -> vec3f {
 var<private> skin_normals: mat3x3f;
 var<private> skin_smooth: vec3f;
 
-// Each channel's diffuse cosine to `l`, wrapped past the terminator.
+// Each channel's diffuse cosine to `l`, wrapped past the terminator and
+// normalized so the channel takes no more light in all than Lambert's
+// (Green's (c + w) / (1 + w)^2): a wide wrap moves red light from the lit
+// side into the terminator rather than adding it everywhere, which tinted
+// broad lit skin orange against an offline render of the same light.
 fn skin_cosines(l: vec3f) -> vec3f {
     let c = vec3f(dot(skin_normals[0], l), dot(skin_normals[1], l), dot(skin_normals[2], l));
     let w = material.skin_wrap.rgb;
-    return clamp((c + w) / (vec3f(1.0) + w), vec3f(1e-6), vec3f(1.0));
+    return clamp((c + w) / ((vec3f(1.0) + w) * (vec3f(1.0) + w)), vec3f(1e-6), vec3f(1.0));
 }
 
 // A hemispheric light's half-Lambert blend, per channel.
@@ -847,7 +851,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // The opt-in environment's diffuse light: skin per channel along
         // its blurred normals, wrapped toward the mean as its lights wrap
         // past the terminator, plus the light behind coming through where
-        // the flesh is thin.
+        // the flesh is thin. With no thickness to go by, that is only near
+        // the silhouette: a broad surface seen face on (a thigh, a back)
+        // lets none through, as an offline random walk with skin's few
+        // millimetres of scattering shows.
         if globals.environment.x > 0.5 {
             var ambient: vec3f;
             if skin {
@@ -860,7 +867,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 ambient = (along + w * globals.irradiance[0].rgb * 0.282095) / (vec3f(1.0) + w);
                 let edge = 1.0 - clamp(dot(skin_smooth, v), 0.0, 1.0);
                 ambient += environment_irradiance(-skin_smooth) * material.skin_transmission.rgb
-                    * (0.25 + 0.75 * edge) * globals.environment.z;
+                    * pow(edge, 4.0) * globals.environment.z;
             } else {
                 ambient = environment_irradiance(n);
             }
