@@ -612,7 +612,7 @@ struct Globals {
     /// x, y: one target pixel's share of the target (0 unset); z: 1 when a
     /// mirror view is bound.
     screen: [f32; 4],
-    /// x: 1 to drop what lies below the plane at height y.
+    /// Oriented world plane (normal, offset). Zero disables clipping.
     clip: [f32; 4],
     /// The opt-in environment ([`ModelRenderer::set_environment`]): x 1
     /// with its irradiance, y its diffuse intensity, z its light through
@@ -1167,10 +1167,51 @@ fn mirror_stand_in(gpu: &Gpu, format: wgpu::TextureFormat) -> wgpu::TextureView 
 /// reads the view back.
 #[must_use]
 pub fn mirror_view_projection(view_proj: Mat4, height: f32) -> Mat4 {
-    let reflect = Mat4::from_translation(Vec3::new(0.0, height, 0.0))
-        * Mat4::from_scale(Vec3::new(1.0, -1.0, 1.0))
-        * Mat4::from_translation(Vec3::new(0.0, -height, 0.0));
-    Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) * view_proj * reflect
+    MirrorPlane::horizontal(height).view_projection(view_proj)
+}
+
+/// An oriented world-space mirror. Its normal points toward the side to keep.
+#[derive(Clone, Copy, Debug)]
+pub struct MirrorPlane {
+    normal: Vec3,
+    offset: f32,
+}
+
+impl MirrorPlane {
+    /// Returns None for an unusable normal or a non-finite plane.
+    #[must_use]
+    pub fn new(point: Vec3, normal: Vec3) -> Option<Self> {
+        let normal = normal.try_normalize()?;
+        let offset = -normal.dot(point);
+        offset.is_finite().then_some(Self { normal, offset })
+    }
+
+    fn horizontal(height: f32) -> Self {
+        Self {
+            normal: Vec3::Y,
+            offset: -height,
+        }
+    }
+
+    /// Reflect a world-space position, including the camera eye.
+    #[must_use]
+    pub fn reflect_point(self, point: Vec3) -> Vec3 {
+        point - 2.0 * (self.normal.dot(point) + self.offset) * self.normal
+    }
+
+    /// The reflected camera with a clip-space X flip to preserve winding.
+    /// The mirror sampler in the model shader undoes this flip.
+    #[must_use]
+    pub fn view_projection(self, view_proj: Mat4) -> Mat4 {
+        let n = self.normal;
+        let reflect = Mat4::from_cols(
+            (Vec3::X - 2.0 * n.x * n).extend(0.0),
+            (Vec3::Y - 2.0 * n.y * n).extend(0.0),
+            (Vec3::Z - 2.0 * n.z * n).extend(0.0),
+            self.reflect_point(Vec3::ZERO).extend(1.0),
+        );
+        Mat4::from_scale(Vec3::new(-1.0, 1.0, 1.0)) * view_proj * reflect
+    }
 }
 
 /// A depth texture for the shadow map (or the 1x1 stand-in).
@@ -3062,6 +3103,10 @@ impl ModelRenderer {
     /// draws inside its frustum (as the main view culls its own). Call
     /// after [`Self::prepare`].
     pub fn set_second_view(&mut self, gpu: &Gpu, view_proj: Mat4, eye: Vec3) {
+        self.prepare_second_view(gpu, view_proj, eye, None);
+    }
+
+    fn prepare_second_view(&mut self, gpu: &Gpu, view_proj: Mat4, eye: Vec3, mirror: Option<MirrorPlane>) {
         let frustum = Frustum::from_view_projection(view_proj);
         self.second_visible.clear();
         for (i, (draw, _)) in self.frame.iter().enumerate() {
@@ -3073,11 +3118,15 @@ impl ModelRenderer {
                     || draw_visible(&frustum, draw, bounds, primitive.skin.is_some()),
             );
         }
-        let globals = Globals {
+        let mut globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             eye: [eye.x, eye.y, eye.z, self.globals.eye[3]],
             ..self.globals
         };
+        if let Some(plane) = mirror {
+            globals.screen[2] = 0.0;
+            globals.clip = plane.normal.extend(plane.offset).to_array();
+        }
         gpu.queue
             .write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&globals));
     }
@@ -3113,17 +3162,20 @@ impl ModelRenderer {
     /// lies below the plane. Call after [`Self::prepare`], then record with
     /// [`Self::draw_opaque_view`].
     pub fn set_mirror_view(&mut self, gpu: &Gpu, view_proj: Mat4, eye: Vec3, height: f32) {
-        let reflected_eye = Vec3::new(eye.x, 2.0 * height - eye.y, eye.z);
-        self.set_second_view(gpu, mirror_view_projection(view_proj, height), reflected_eye);
-        let globals = Globals {
-            view_proj: mirror_view_projection(view_proj, height).to_cols_array_2d(),
-            eye: [reflected_eye.x, reflected_eye.y, reflected_eye.z, self.globals.eye[3]],
-            screen: [self.globals.screen[0], self.globals.screen[1], 0.0, 0.0],
-            clip: [1.0, height, 0.0, 0.0],
-            ..self.globals
-        };
-        gpu.queue
-            .write_buffer(&self.view_buffer, 0, bytemuck::bytes_of(&globals));
+        self.set_mirror_plane_view(gpu, view_proj, eye, MirrorPlane::horizontal(height));
+    }
+
+    /// Sets the second view for a mirror of any orientation. Point the plane
+    /// normal into the room. Geometry behind the plane is clipped, and the
+    /// reflected view does not sample itself. Call after [`Self::prepare`]
+    /// and record with [`Self::draw_opaque_view`].
+    pub fn set_mirror_plane_view(&mut self, gpu: &Gpu, view_proj: Mat4, eye: Vec3, plane: MirrorPlane) {
+        self.prepare_second_view(
+            gpu,
+            plane.view_projection(view_proj),
+            plane.reflect_point(eye),
+            Some(plane),
+        );
     }
 
     /// Records the opaque draws `keep` accepts through the second view,
@@ -3432,6 +3484,21 @@ mod tests {
     }
 
     #[test]
+    fn oriented_mirrors_reflect_the_eye_and_preserve_winding() {
+        let wall = MirrorPlane::new(Vec3::X * 3.0, Vec3::X * 5.0).unwrap();
+        let eye = Vec3::new(4.0, 2.0, 1.0);
+        assert_eq!(wall.reflect_point(eye), Vec3::new(2.0, 2.0, 1.0));
+        let tilted = MirrorPlane::new(Vec3::X, Vec3::X + Vec3::Y).unwrap();
+        let m = tilted.view_projection(Mat4::IDENTITY);
+        let reflected = Vec3::new(-1.0, -3.0, 1.0);
+        assert!(tilted.reflect_point(eye).abs_diff_eq(reflected, 1e-5));
+        assert!(m.transform_point3(eye).abs_diff_eq(reflected.with_x(1.0), 1e-5));
+        assert!(m.determinant() > 0.0);
+        assert!(MirrorPlane::new(Vec3::ZERO, Vec3::ZERO).is_none());
+        assert!(MirrorPlane::new(Vec3::NAN, Vec3::Y).is_none());
+    }
+
+    #[test]
     fn the_mirror_view_reflects_in_its_plane_and_keeps_winding() {
         let camera = glam::camera::rh::proj::directx::perspective(1.0, 1.5, 0.1, 50.0)
             * glam::camera::rh::view::look_at_mat4(Vec3::new(0.0, 3.0, 6.0), Vec3::ZERO, Vec3::Y);
@@ -3538,6 +3605,18 @@ mod tests {
         assert_eq!(px(16, 16), [0, 0, 0]);
         assert!(px(12, 13)[2] > 200, "{:?}", px(12, 13));
         assert!(px(9, 16)[2] < 200, "{:?}", px(9, 16));
+        // A wall through x=0 and the clip-space X flip cancel out.
+        // The black quad should replace white only in the retained half.
+        for normal in [Vec3::X, -Vec3::X] {
+            let plane = MirrorPlane::new(Vec3::ZERO, normal).unwrap();
+            renderer.set_mirror_plane_view(&gpu, Mat4::IDENTITY, normal, plane);
+            let wall = crate::rendering::offscreen::render_to_rgba(&gpu, 32, 32, wgpu::Color::WHITE, |pass| {
+                renderer.draw_opaque_view(pass, &|_| true);
+            });
+            let left = wall[(4 * 32 + 2) * 4];
+            let right = wall[(4 * 32 + 29) * 4];
+            assert_eq!((left, right), if normal.x > 0.0 { (255, 0) } else { (0, 255) });
+        }
         // Unbound, the floor is its own black again.
         renderer.set_mirror_texture(&gpu, None);
         renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws[..1], &[]);

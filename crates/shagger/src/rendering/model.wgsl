@@ -69,7 +69,7 @@ struct Globals {
     // The opt-in target size (ModelRenderer::set_target_size): x, y one
     // pixel's share of it (0 unset); z: 1 when a mirror view is bound.
     screen: vec4f,
-    // x: 1 to drop what lies below the plane at height y (a mirror view).
+    // World plane (normal, offset), zero outside a mirror view.
     clip: vec4f,
     // The opt-in environment (ModelRenderer::set_environment): x 1 on, y its
     // diffuse intensity, z its light through skin.
@@ -944,8 +944,8 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     }
     color += material_emissive;
     color += ripple;
-    // Below a mirror view's plane: not part of the reflection.
-    if globals.clip.x > 0.5 && in.world_position.y < globals.clip.y {
+    // Keep the half-space facing the mirror normal.
+    if dot(globals.clip, vec4f(in.world_position, 1.0)) < 0.0 {
         discard;
     }
     // A draw's emissive (a powerup glow), added as PBR adds its own.
