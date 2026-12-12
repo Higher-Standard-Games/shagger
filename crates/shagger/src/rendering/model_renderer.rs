@@ -787,6 +787,31 @@ struct GpuPrimitive {
     creation_order: usize,
 }
 
+// A bundle owns bindings and draw ranges, never a snapshot of uniform contents.
+// Partition by draw slot so a visibility change need not evict distant groups.
+const BUNDLE_SLOTS: usize = 128;
+
+#[derive(PartialEq)]
+struct Command {
+    run: std::ops::Range<usize>,
+    pipeline: PipelineKey,
+    model: ModelHandle,
+    primitive: usize,
+    material: usize,
+}
+
+#[derive(Default)]
+struct Group {
+    commands: Vec<Command>,
+    bundle: Option<wgpu::RenderBundle>,
+    stable: u8,
+}
+
+enum Encoder<'p, 'a, 'e> {
+    Pass(&'p mut wgpu::RenderPass<'e>),
+    Bundle(&'p mut wgpu::RenderBundleEncoder<'a>),
+}
+
 /// What a pass has bound, so a run of draws sets each once.
 #[derive(Default)]
 struct Bound {
@@ -1026,6 +1051,7 @@ pub struct ModelRenderer {
     /// Whether each of `frame` is in the main view (the second view draws
     /// them all).
     frame_visible: Vec<bool>,
+    opaque_groups: Option<Vec<Group>>,
     /// Which of this frame's draws the second view can see
     /// ([`Self::set_second_view`]'s frustum).
     second_visible: Vec<bool>,
@@ -1482,6 +1508,7 @@ impl ModelRenderer {
             frame: Vec::new(),
             frame_morphs: Vec::new(),
             frame_visible: Vec::new(),
+            opaque_groups: None,
             second_visible: Vec::new(),
             opaque_scratch: Vec::new(),
             blended_scratch: Vec::new(),
@@ -1611,6 +1638,7 @@ impl ModelRenderer {
     /// Remakes the main and second view's globals bind groups after their
     /// probe or shadow map changed.
     fn rebind_globals(&mut self, gpu: &Gpu) {
+        self.invalidate_bundles();
         let views = GlobalsViews {
             probe: &self.probe_view,
             sampler: &self.probe_sampler,
@@ -3063,6 +3091,7 @@ impl ModelRenderer {
             rebind = true;
         }
         if rebind {
+            self.invalidate_bundles();
             self.draw_bind_group =
                 create_draw_bind_group(gpu, &self.draw_layout, &self.draw_buffer, &self.joint_buffer);
         }
@@ -3127,14 +3156,128 @@ impl ModelRenderer {
             gpu.queue
                 .write_buffer(&self.joint_buffer, 0, bytemuck::cast_slice(joints));
         }
+        if let Some(mut groups) = self.opaque_groups.take() {
+            self.prepare_groups(gpu, &mut groups);
+            self.opaque_groups = Some(groups);
+        }
         if let Some((shadow, _)) = shadow {
             self.render_shadow(gpu, &shadow);
         }
     }
 
+    /// Reuse recorded commands for stable groups of main opaque draws.
+    /// Off by default. Enable before preparing a frame. Bundles clear the
+    /// pass's bindings, so subsequent drawing must set its own state.
+    pub fn set_opaque_bundles(&mut self, enabled: bool) {
+        if enabled {
+            self.opaque_groups.get_or_insert_with(Vec::new);
+        } else {
+            self.opaque_groups = None;
+        }
+    }
+
+    fn invalidate_bundles(&mut self) {
+        if let Some(groups) = &mut self.opaque_groups {
+            groups.clear();
+        }
+    }
+
+    /// Main opaque indexed calls currently recorded in reusable bundles.
+    #[must_use]
+    pub fn bundled_draw_count(&self) -> usize {
+        self.opaque_groups
+            .iter()
+            .flatten()
+            .filter(|g| g.bundle.is_some())
+            .map(|g| g.commands.len())
+            .sum()
+    }
+
+    fn prepare_groups(&self, gpu: &Gpu, groups: &mut Vec<Group>) {
+        groups.resize_with(self.opaque_scratch.len().div_ceil(BUNDLE_SLOTS), Group::default);
+        let mut runs = self.main_runs(true).peekable();
+        for (slot, group) in groups.iter_mut().enumerate() {
+            let mut count = 0;
+            let mut eligible = true;
+            while let Some(run) = runs.next_if(|r| r.start / BUNDLE_SLOTS == slot) {
+                let i = run.start;
+                let (d, pipeline) = &self.frame[i];
+                let model = &self.models[d.model.0];
+                // Mutable mesh streams and per-frame morph buffers stay inline.
+                eligible &=
+                    !pipeline.skinned && !pipeline.colored && !self.frame_morphs.get(i).is_some_and(Option::is_some);
+                let cmd = Command {
+                    run,
+                    pipeline: *pipeline,
+                    model: d.model,
+                    primitive: d.primitive,
+                    material: model.material_index(d, &model.primitives[d.primitive]),
+                };
+                if group.commands.get(count) != Some(&cmd) {
+                    group.commands.truncate(count);
+                    group.commands.push(cmd);
+                    group.stable = 0;
+                }
+                count += 1;
+            }
+            if group.commands.len() != count {
+                group.commands.truncate(count);
+                group.stable = 0;
+            }
+            if !eligible || count < 4 || group.stable == 0 {
+                group.bundle = None;
+                group.stable = u8::from(eligible && count >= 4);
+                continue;
+            }
+            if group.bundle.is_some() {
+                continue;
+            }
+            group.stable += 1;
+            if group.stable < 3 {
+                continue;
+            }
+            let mut encoder = gpu
+                .device
+                .create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                    label: Some("opaque models"),
+                    color_formats: &[Some(self.color_format)],
+                    depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                        format: DEPTH_FORMAT,
+                        depth_read_only: false,
+                        stencil_read_only: true,
+                    }),
+                    sample_count: 1,
+                    multiview: None,
+                });
+            encoder.set_bind_group(0, &self.globals_bind_group, &[]);
+            let mut bound = Bound::default();
+            for cmd in &group.commands {
+                self.record(Encoder::Bundle(&mut encoder), &mut bound, cmd.run.clone());
+            }
+            group.bundle = Some(encoder.finish(&Default::default()));
+        }
+    }
+
     /// Records this frame's opaque draws.
     pub fn draw_opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
-        self.draw_range(pass, true);
+        let Some(groups) = self.opaque_groups.as_ref().filter(|g| !g.is_empty()) else {
+            return self.draw_range(pass, true);
+        };
+        let mut bound = None;
+        for group in groups {
+            if let Some(bundle) = &group.bundle {
+                pass.execute_bundles(std::iter::once(bundle));
+                bound = None;
+            } else {
+                for cmd in &group.commands {
+                    let state = bound.get_or_insert_with(|| {
+                        pass.set_bind_group(0, &self.globals_bind_group, &[]);
+                        Bound::default()
+                    });
+                    self.record(Encoder::Pass(pass), state, cmd.run.clone());
+                }
+            }
+        }
     }
 
     /// Records this frame's blended draws.
@@ -3248,29 +3391,42 @@ impl ModelRenderer {
             .then_some(i)
         });
         for run in instance_runs(visible, &self.continues_instance) {
-            self.record(pass, &mut bound, run);
+            self.record(Encoder::Pass(pass), &mut bound, run);
         }
     }
 
     /// Records one draw, setting only what differs from the one before (an
     /// outlined primitive's three passes share its buffers and material).
-    fn record(&self, pass: &mut wgpu::RenderPass<'_>, bound: &mut Bound, run: std::ops::Range<usize>) {
+    fn record<'a>(&'a self, mut target: Encoder<'_, 'a, '_>, bound: &mut Bound, run: std::ops::Range<usize>) {
+        // RenderPass and RenderBundleEncoder have different resource lifetimes.
+        macro_rules! emit {
+            ($method:ident($($arg:expr),*)) => {
+                match &mut target {
+                    Encoder::Pass(pass) => pass.$method($($arg),*),
+                    Encoder::Bundle(bundle) => bundle.$method($($arg),*),
+                }
+            };
+        }
         let i = run.start;
         let (draw, key) = &self.frame[i];
         let model = &self.models[draw.model.0];
         let primitive = &model.primitives[draw.primitive];
         if bound.pipeline != Some(*key) {
-            pass.set_pipeline(&self.pipelines[key]);
+            emit!(set_pipeline(&self.pipelines[key]));
             bound.pipeline = Some(*key);
             if key.instanced {
-                pass.set_vertex_buffer(1, self.draw_buffer.slice(..));
+                emit!(set_vertex_buffer(1, self.draw_buffer.slice(..)));
             }
         }
-        pass.set_bind_group(1, &self.draw_bind_group, &[(i as u64 * DRAW_STRIDE) as u32]);
+        emit!(set_bind_group(
+            1,
+            &self.draw_bind_group,
+            &[(i as u64 * DRAW_STRIDE) as u32]
+        ));
         let index = model.material_index(draw, primitive);
         let material = (draw.model.0, index);
         if bound.material != Some(material) {
-            pass.set_bind_group(2, &model.materials[index].bind_group, &[]);
+            emit!(set_bind_group(2, &model.materials[index].bind_group, &[]));
             bound.material = Some(material);
         }
         let outline = key.pass != PassKind::Color && primitive.outline_vertex.is_some();
@@ -3289,20 +3445,20 @@ impl ModelRenderer {
                     _ => &primitive.vertex,
                 }
             };
-            pass.set_vertex_buffer(0, vertex.slice(..));
+            emit!(set_vertex_buffer(0, vertex.slice(..)));
             if let Some(skin) = &primitive.skin {
-                pass.set_vertex_buffer(1, skin.slice(..));
+                emit!(set_vertex_buffer(1, skin.slice(..)));
             }
             if let Some(skin) = &primitive.secondary_skin {
-                pass.set_vertex_buffer(2, skin.slice(..));
+                emit!(set_vertex_buffer(2, skin.slice(..)));
             }
             if let Some(centers) = &primitive.rotation_centers {
-                pass.set_vertex_buffer(3, centers.slice(..));
+                emit!(set_vertex_buffer(3, centers.slice(..)));
             }
             if let Some(colors) = &primitive.colors {
-                pass.set_vertex_buffer(1, colors.slice(..));
+                emit!(set_vertex_buffer(1, colors.slice(..)));
             }
-            pass.set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32);
+            emit!(set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32));
             bound.buffers = Some(buffers);
         }
         let instances = if key.instanced {
@@ -3310,7 +3466,7 @@ impl ModelRenderer {
         } else {
             0..1
         };
-        pass.draw_indexed(0..primitive.count, 0, instances);
+        emit!(draw_indexed(0..primitive.count, 0, instances));
     }
 
     fn main_runs(&self, opaque: bool) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
@@ -3324,7 +3480,7 @@ impl ModelRenderer {
         pass.set_bind_group(0, &self.globals_bind_group, &[]);
         let mut bound = Bound::default();
         for run in self.main_runs(opaque) {
-            self.record(pass, &mut bound, run);
+            self.record(Encoder::Pass(pass), &mut bound, run);
         }
     }
 
@@ -3418,6 +3574,64 @@ mod tests {
         renderer.set_opaque_instancing(false);
         assert_eq!(render(&mut renderer), original);
         assert_eq!(renderer.opaque_draw_count(), 5);
+    }
+
+    #[test]
+    fn opaque_bundles_refresh_bindings_visibility_and_uniforms() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -0.15, 0.15, [1.; 4]);
+        let mat = ModelMaterial {
+            double_sided: true,
+            emissive: [0.8; 3],
+            ..Default::default()
+        };
+        let handle = renderer
+            .upload_mesh(&gpu, &mesh, &mat, MeshTextures::default(), ModelMaterialMode::Lit)
+            .unwrap();
+        renderer.models[handle.0].primitives[0].colors = None;
+        let mut draws: Vec<_> = (0..BUNDLE_SLOTS + 4)
+            .map(|i| {
+                let x = [-0.8, -0.4, 0., 0.4, 0.8][i % 5];
+                ModelDraw::new(handle, 0, Mat4::from_translation(Vec3::X * x))
+            })
+            .collect();
+        let render = |renderer: &mut ModelRenderer, draws: &[ModelDraw]| {
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, draws, &[]);
+            render_to_rgba(&gpu, 50, 2, wgpu::Color::BLACK, |pass| renderer.draw_opaque(pass))
+        };
+        let original = render(&mut renderer, &draws);
+        renderer.set_opaque_bundles(true);
+        for _ in 0..3 {
+            assert_eq!(render(&mut renderer, &draws), original);
+        }
+        assert_eq!(renderer.bundled_draw_count(), draws.len());
+        // Uniform updates do not need new commands.
+        draws.last_mut().unwrap().emissive = Some(Vec3::X);
+        let changed = render(&mut renderer, &draws);
+        assert_ne!(original, changed);
+        assert_eq!(renderer.bundled_draw_count(), draws.len());
+        // Only the tail falls back inline after a visibility change.
+        draws.last_mut().unwrap().world = Mat4::from_translation(Vec3::X * 100.);
+        assert_eq!(render(&mut renderer, &draws), original);
+        assert_eq!(renderer.bundled_draw_count(), BUNDLE_SLOTS);
+        renderer.rebind_globals(&gpu);
+        assert_eq!(renderer.bundled_draw_count(), 0);
+        renderer.set_opaque_instancing(true);
+        for (i, d) in draws.iter_mut().enumerate() {
+            d.tint = Some(if i % 2 == 0 { Vec3::Y } else { Vec3::X });
+        }
+        for _ in 0..3 {
+            render(&mut renderer, &draws);
+        }
+        assert_eq!(renderer.bundled_draw_count(), BUNDLE_SLOTS);
+        draws.resize(renderer.draw_capacity + 1, draws[0]);
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[]);
+        assert_eq!(renderer.bundled_draw_count(), 0);
+        renderer.set_opaque_bundles(false);
+        assert_eq!(renderer.bundled_draw_count(), 0);
     }
 
     fn image_model() -> GltfModel {
