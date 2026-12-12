@@ -165,6 +165,8 @@ fn compute_fresnel_term(view_direction: vec3f, world_normal: vec3f, bias: f32, p
     return clamp(term, 0.0, 1.0);
 }
 
+override SKIP_UNUSED_SHADING: bool = false;
+
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4f {
     let view_direction = normalize(globals.eye.xyz - in.world_position);
@@ -222,6 +224,9 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
             let data = globals.dynamic.lights[3u * i];
             let direction = data.xyz - in.world_position;
             let attenuation = max(0.0, 1.0 - length(direction) / data.w);
+            if SKIP_UNUSED_SHADING && attenuation == 0.0 {
+                continue;
+            }
             let l = normalize(direction);
             let ndl = max(0.0, dot(normal, l));
             diffuse_base += ndl * globals.dynamic.lights[3u * i + 1u].rgb * attenuation;

@@ -552,6 +552,9 @@ fn environment_brdf(n_dot_v: f32, roughness: f32) -> vec2f {
 // any branch (uniform control flow); a draw without one adds nothing.
 fn pole_ripple(in: VertexOut) -> vec3f {
     let shape = draw.ripple_shape;
+    if SKIP_UNUSED_SHADING && (shape.z <= 0.0 || shape.x <= 0.0) {
+        return vec3f(0.0);
+    }
     let p = in.model_position;
     let r = length(p.xy);
     // smoothstep is undefined with equal edges, as an unset shape has.
@@ -661,6 +664,8 @@ fn eye_iris_uv(in: VertexOut, uv: vec2f) -> vec3f {
     return vec3f(uv + shift * inside, d);
 }
 
+override SKIP_UNUSED_SHADING: bool = false;
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let mapped_uv = in.uv.x * draw.uv_rows.xy + in.uv.y * draw.uv_rows.zw + draw.uv_origin.xy;
@@ -678,11 +683,21 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         catchlight = eye_catchlight(in, mapped_uv);
     }
     let texel = textureSample(base_texture, base_sampler, uv);
-    // Sampled before any branch: derivatives need uniform control flow.
-    let bump = textureSample(normal_texture, base_sampler, uv).xyz * 2.0 - 1.0;
+    // Material uniforms keep implicit derivatives in uniform control flow.
+    let skin = material.skin.x > 0.5 && material.skin.x < 1.5 && material.params.z < 0.5;
+    var bump = vec3f(0.0, 0.0, 1.0);
+    if !SKIP_UNUSED_SHADING || material.maps.x > 0.5 {
+        bump = textureSample(normal_texture, base_sampler, uv).xyz * 2.0 - 1.0;
+    }
     let metal_rough = textureSample(metallic_roughness_texture, base_sampler, uv);
-    let emissive_texel = textureSample(emissive_texture, base_sampler, uv).rgb;
-    let skin_detail = textureSample(skin_detail_texture, base_sampler, uv * material.skin.y).xyz * 2.0 - 1.0;
+    var emissive_texel = vec3f(1.0);
+    if !SKIP_UNUSED_SHADING || material.emissive.w > 0.5 {
+        emissive_texel = textureSample(emissive_texture, base_sampler, uv).rgb;
+    }
+    var skin_detail = vec3f(0.0, 0.0, 1.0);
+    if !SKIP_UNUSED_SHADING || skin {
+        skin_detail = textureSample(skin_detail_texture, base_sampler, uv * material.skin.y).xyz * 2.0 - 1.0;
+    }
     let lm_dx = dpdx(in.lightmap_uv);
     let lm_dy = dpdy(in.lightmap_uv);
     let ripple = pole_ripple(in);
@@ -710,7 +725,6 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let face_sign = select(1.0, -1.0, !front && material.maps.y > 0.5);
     let geometric_normal = normalize(in.normal) * face_sign;
     var n = geometric_normal;
-    let skin = material.skin.x > 0.5 && material.skin.x < 1.5 && material.params.z < 0.5;
     if material.maps.x > 0.5 && inspection != 6u && inspection != 8u {
         n = normalize(frame * bump) * face_sign;
     }

@@ -1007,6 +1007,7 @@ pub struct ModelRenderer {
     probe_intensity: f32,
     probe_box: Option<[Vec3; 3]>,
     material_filtering: bool,
+    skip_unused_shading: bool,
     material_inspection: ModelMaterialInspection,
     probe_max_lod: f32,
     /// The environment's irradiance and its x..z (see `Globals`).
@@ -1276,6 +1277,18 @@ impl ModelRenderer {
 
     /// Opt in to anisotropy and normal-variance filtering for PBR materials.
     pub fn with_material_filtering(gpu: &Gpu, color_format: wgpu::TextureFormat, anisotropy: u16) -> Self {
+        Self::with_shading_options(gpu, color_format, anisotropy, false)
+    }
+
+    /// As with material filtering, optionally skip unused texture reads,
+    /// inactive pole ripples and zero-attenuation standard lights. Fixed
+    /// at creation so existing pipeline caches need no invalidation.
+    pub fn with_shading_options(
+        gpu: &Gpu,
+        color_format: wgpu::TextureFormat,
+        anisotropy: u16,
+        skip_unused_shading: bool,
+    ) -> Self {
         let anisotropy = super::world_renderer::sampler_anisotropy(f64::from(anisotropy));
         let device = &gpu.device;
         let globals_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1480,6 +1493,7 @@ impl ModelRenderer {
             probe_intensity: 0.0,
             probe_box: None,
             material_filtering: anisotropy > 1,
+            skip_unused_shading,
             material_inspection: ModelMaterialInspection::Shaded,
             probe_max_lod: 0.0,
             environment: [0.0; 4],
@@ -2749,7 +2763,10 @@ impl ModelRenderer {
                 },
                 entry_point: Some(if outline { "fs_outline" } else { "fs_main" }),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[("FOG_KIND", fog_kind)],
+                    constants: &[
+                        ("FOG_KIND", fog_kind),
+                        ("SKIP_UNUSED_SHADING", f64::from(self.skip_unused_shading)),
+                    ],
                     ..Default::default()
                 },
                 targets: &[Some(wgpu::ColorTargetState {
@@ -3766,6 +3783,68 @@ mod tests {
             mesh.colors.push(color);
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+    }
+
+    #[test]
+    fn unused_shading_preserves_active_ripples_and_point_lights() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 1.0, [1.; 4]);
+        mesh.normals = vec![[0., 0., 1.]; 4];
+        let mat = ModelMaterial {
+            double_sided: true,
+            ..Default::default()
+        };
+        let render = |skip| {
+            let mut renderer = ModelRenderer::with_shading_options(&gpu, OFFSCREEN_FORMAT, 1, skip);
+            renderer.set_lights(Vec::new());
+            let mut images = Vec::new();
+            for standard in [false, true] {
+                let mode = if standard {
+                    ModelMaterialMode::Standard(StandardMaterialParams {
+                        back_face_culling: false,
+                        ..Default::default()
+                    })
+                } else {
+                    ModelMaterialMode::Lit
+                };
+                let handle = renderer
+                    .upload_mesh(&gpu, &mesh, &mat, MeshTextures::default(), mode)
+                    .unwrap();
+                for active in [false, true] {
+                    let mut draw = ModelDraw::new(handle, 0, Mat4::IDENTITY);
+                    let mut lights = vec![DynamicLight::pooled(Vec3::Z * 10., Vec3::ONE, 1., 1.)];
+                    if active && standard {
+                        lights.push(DynamicLight::pooled(Vec3::Z, Vec3::Y, 0.75, 1.));
+                    } else if active {
+                        draw.pole_ripple = Some(PoleRipple {
+                            radius: 0.8,
+                            pole_z: 0.1,
+                            strength: 1.,
+                            time: 0.25,
+                            tint: Vec3::X,
+                            warp: 0.1,
+                            ring_frequency: 3.,
+                            ring_speed: 1.,
+                        });
+                    }
+                    renderer.set_dynamic_lights(&lights);
+                    renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::Z * 2., &[draw], &[]);
+                    images.push(render_to_rgba(&gpu, 16, 16, wgpu::Color::BLACK, |pass| {
+                        renderer.draw_opaque(pass)
+                    }));
+                }
+            }
+            images
+        };
+        let reference = render(false);
+        assert!(reference[0] != reference[1]);
+        assert!(reference[2] != reference[3]);
+        assert!(reference == render(true));
     }
 
     #[test]
