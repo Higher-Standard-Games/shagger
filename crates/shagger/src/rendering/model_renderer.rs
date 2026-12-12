@@ -648,6 +648,7 @@ const DRAW_STRIDE: u64 = 256;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 struct PipelineKey {
+    instanced: bool,
     blend: BlendKind,
     cull: Cull,
     depth_write: bool,
@@ -680,6 +681,7 @@ fn pipeline_keys(
     colored: bool,
 ) -> impl Iterator<Item = PipelineKey> + use<> {
     let key = PipelineKey {
+        instanced: false,
         blend: material.blend,
         cull: if material.two_sided { Cull::None } else { Cull::Back },
         depth_write: material.depth_write,
@@ -993,6 +995,9 @@ pub struct ModelRenderer {
     draw_layout: wgpu::BindGroupLayout,
     draw_buffer: wgpu::Buffer,
     draw_capacity: usize,
+    instancing: bool,
+    // True when this frame slot can share the previous slot's draw call.
+    continues_instance: Vec<bool>,
     joint_buffer: wgpu::Buffer,
     joint_capacity: usize,
     draw_bind_group: wgpu::BindGroup,
@@ -1459,6 +1464,8 @@ impl ModelRenderer {
             draw_layout,
             draw_buffer,
             draw_capacity,
+            instancing: false,
+            continues_instance: Vec::new(),
             joint_buffer,
             joint_capacity,
             draw_bind_group,
@@ -2591,6 +2598,7 @@ impl ModelRenderer {
             BlendKind::Add | BlendKind::OneOne => 1.0,
         };
         let vertex_entry = match (outline, key.skinned, key.extended_skin) {
+            (false, false, _) if key.instanced => "vs_instanced",
             (false, false, _) if key.colored => "vs_colored",
             (false, true, true) if key.rotation_centers => "vs_skinned_centers",
             (false, true, true) => "vs_skinned_extended",
@@ -2625,7 +2633,14 @@ impl ModelRenderer {
             step_mode: wgpu::VertexStepMode::Vertex,
             attributes: &wgpu::vertex_attr_array![9 => Float32x4],
         };
-        let buffers = if key.colored {
+        let instance_layout = wgpu::VertexBufferLayout {
+            array_stride: DRAW_STRIDE,
+            step_mode: wgpu::VertexStepMode::Instance,
+            attributes: &wgpu::vertex_attr_array![3 => Float32x4, 4 => Float32x4, 6 => Float32x4, 7 => Float32x4],
+        };
+        let buffers = if key.instanced {
+            [Some(mesh_layout), Some(instance_layout), None, None]
+        } else if key.colored {
             [Some(mesh_layout), Some(color_layout), None, None]
         } else {
             [
@@ -2650,7 +2665,7 @@ impl ModelRenderer {
                     4
                 } else if key.extended_skin {
                     3
-                } else if key.skinned || key.colored {
+                } else if key.skinned || key.colored || key.instanced {
                     2
                 } else {
                     1
@@ -2983,6 +2998,36 @@ impl ModelRenderer {
         }
         self.opaque_scratch = opaque;
         self.blended_scratch = blended;
+        self.continues_instance.clear();
+        if self.instancing {
+            self.continues_instance.resize(self.frame.len(), false);
+            // Only world may differ: the first slot supplies every other
+            // uniform, including the fragment stage's per-draw parameters.
+            for i in 1..self.opaque_scratch.len() {
+                let (draw, key) = self.frame[i];
+                let (prev, prev_key) = self.frame[i - 1];
+                if key.pass == PassKind::Color
+                    && !key.skinned
+                    && !key.standard
+                    && !key.colored
+                    && draw.outline.is_none()
+                    && (PipelineKey {
+                        instanced: false,
+                        ..prev_key
+                    }) == key
+                    && (ModelDraw {
+                        world: draw.world,
+                        ..prev
+                    }) == draw
+                    && !self.frame_morphs.get(i).is_some_and(Option::is_some)
+                    && !self.frame_morphs.get(i - 1).is_some_and(Option::is_some)
+                {
+                    self.continues_instance[i] = true;
+                    self.frame[i - 1].1.instanced = true;
+                    self.frame[i].1.instanced = true;
+                }
+            }
+        }
         self.frame_visible.clear();
         for i in 0..self.frame.len() {
             let (draw, key) = self.frame[i];
@@ -2998,14 +3043,13 @@ impl ModelRenderer {
             );
         }
         let mut rebind = false;
-        if self.frame.len() > self.draw_capacity {
-            self.draw_capacity = self.frame.len().next_power_of_two();
-            self.draw_buffer = create_buffer(
-                gpu,
-                "model draws",
-                DRAW_STRIDE * self.draw_capacity as u64,
-                wgpu::BufferUsages::UNIFORM,
-            );
+        let mut usage = wgpu::BufferUsages::UNIFORM;
+        if self.instancing {
+            usage |= wgpu::BufferUsages::VERTEX;
+        }
+        if self.frame.len() > self.draw_capacity || !self.draw_buffer.usage().contains(usage) {
+            self.draw_capacity = self.draw_capacity.max(self.frame.len().next_power_of_two());
+            self.draw_buffer = create_buffer(gpu, "model draws", DRAW_STRIDE * self.draw_capacity as u64, usage);
             rebind = true;
         }
         if joints.len() > self.joint_capacity {
@@ -3098,6 +3142,18 @@ impl ModelRenderer {
         self.draw_range(pass, false);
     }
 
+    /// Enable adjacent opaque lit mesh instancing from the next prepare.
+    /// Off by default. Visibility, per-view filters and draw order are preserved.
+    pub fn set_opaque_instancing(&mut self, enabled: bool) {
+        self.instancing = enabled;
+    }
+
+    /// Main-view opaque draw calls after visibility and instancing, excluding shadows.
+    #[must_use]
+    pub fn opaque_draw_count(&self) -> usize {
+        self.main_runs(true).count()
+    }
+
     /// Sets the second view [`Self::draw_opaque_view`] draws from: this
     /// frame's lights and fog seen through `view_proj` from `eye`, and the
     /// draws inside its frustum (as the main view culls its own). Call
@@ -3184,33 +3240,31 @@ impl ModelRenderer {
     pub fn draw_opaque_view(&self, pass: &mut wgpu::RenderPass<'_>, keep: &dyn Fn(&ModelDraw) -> bool) {
         pass.set_bind_group(0, &self.view_bind_group, &[]);
         let mut bound = Bound::default();
-        for (i, (draw, key)) in self.frame.iter().enumerate() {
-            if key.blend != BlendKind::Opaque
-                || key.pass != PassKind::Color
-                || !self.second_visible.get(i).copied().unwrap_or(true)
-                || !keep(draw)
-            {
-                continue;
-            }
-            self.record(pass, &mut bound, i, draw, key);
+        let visible = self.frame.iter().enumerate().filter_map(|(i, (draw, key))| {
+            (key.blend == BlendKind::Opaque
+                && key.pass == PassKind::Color
+                && self.second_visible.get(i).copied().unwrap_or(true)
+                && keep(draw))
+            .then_some(i)
+        });
+        for run in instance_runs(visible, &self.continues_instance) {
+            self.record(pass, &mut bound, run);
         }
     }
 
     /// Records one draw, setting only what differs from the one before (an
     /// outlined primitive's three passes share its buffers and material).
-    fn record(
-        &self,
-        pass: &mut wgpu::RenderPass<'_>,
-        bound: &mut Bound,
-        i: usize,
-        draw: &ModelDraw,
-        key: &PipelineKey,
-    ) {
+    fn record(&self, pass: &mut wgpu::RenderPass<'_>, bound: &mut Bound, run: std::ops::Range<usize>) {
+        let i = run.start;
+        let (draw, key) = &self.frame[i];
         let model = &self.models[draw.model.0];
         let primitive = &model.primitives[draw.primitive];
         if bound.pipeline != Some(*key) {
             pass.set_pipeline(&self.pipelines[key]);
             bound.pipeline = Some(*key);
+            if key.instanced {
+                pass.set_vertex_buffer(1, self.draw_buffer.slice(..));
+            }
         }
         pass.set_bind_group(1, &self.draw_bind_group, &[(i as u64 * DRAW_STRIDE) as u32]);
         let index = model.material_index(draw, primitive);
@@ -3251,17 +3305,26 @@ impl ModelRenderer {
             pass.set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32);
             bound.buffers = Some(buffers);
         }
-        pass.draw_indexed(0..primitive.count, 0, 0..1);
+        let instances = if key.instanced {
+            run.start as u32..run.end as u32
+        } else {
+            0..1
+        };
+        pass.draw_indexed(0..primitive.count, 0, instances);
+    }
+
+    fn main_runs(&self, opaque: bool) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
+        let visible = self.frame.iter().enumerate().filter_map(move |(i, (_, key))| {
+            ((key.blend == BlendKind::Opaque) == opaque && self.frame_visible[i]).then_some(i)
+        });
+        instance_runs(visible, &self.continues_instance)
     }
 
     fn draw_range(&self, pass: &mut wgpu::RenderPass<'_>, opaque: bool) {
         pass.set_bind_group(0, &self.globals_bind_group, &[]);
         let mut bound = Bound::default();
-        for (i, (draw, key)) in self.frame.iter().enumerate() {
-            if (key.blend == BlendKind::Opaque) != opaque || !self.frame_visible[i] {
-                continue;
-            }
-            self.record(pass, &mut bound, i, draw, key);
+        for run in self.main_runs(opaque) {
+            self.record(pass, &mut bound, run);
         }
     }
 
@@ -3270,6 +3333,21 @@ impl ModelRenderer {
     pub fn primitive_count(&self, model: ModelHandle) -> usize {
         self.models.get(model.0).map_or(0, |m| m.primitives.len())
     }
+}
+
+// A culled or filtered slot breaks a run even if its neighbors match.
+// The instance index addresses the original 256-byte uniform slots.
+fn instance_runs(indices: impl Iterator<Item = usize>, joins: &[bool]) -> impl Iterator<Item = std::ops::Range<usize>> {
+    let mut visible = indices.peekable();
+    std::iter::from_fn(move || {
+        let start = visible.next()?;
+        let mut end = start + 1;
+        while joins.get(end) == Some(&true) && visible.peek() == Some(&end) {
+            visible.next();
+            end += 1;
+        }
+        Some(start..end)
+    })
 }
 
 /// A rigged primitive's joints and weights as a vertex stream.
@@ -3289,6 +3367,58 @@ fn skin_vertices(p: &ModelPrimitive) -> Option<Vec<SkinVertex>> {
 mod tests {
     use super::*;
     use crate::rendering::camera::Camera;
+
+    #[test]
+    fn instance_runs_preserve_gaps_and_draw_boundaries() {
+        let joins = [false, true, true, true, false, true];
+        let ranges = instance_runs([0, 2, 3, 4, 5].into_iter(), &joins).collect::<Vec<_>>();
+        assert_eq!(ranges, [0..1, 2..4, 4..6]);
+        assert_eq!(instance_runs(0..6, &[]).count(), 6);
+    }
+
+    #[test]
+    fn opaque_instances_preserve_transforms_overrides_and_second_view_filters() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -0.18, 0.18, [1.; 4]);
+        let mat = ModelMaterial {
+            double_sided: true,
+            emissive: [0.8; 3],
+            ..Default::default()
+        };
+        let handle = renderer
+            .upload_mesh(&gpu, &mesh, &mat, MeshTextures::default(), ModelMaterialMode::Lit)
+            .unwrap();
+        // Match a loaded glTF primitive with no separate colour stream.
+        renderer.models[handle.0].primitives[0].colors = None;
+        let mut draws =
+            [-0.8, -0.4, 0., 0.4, 0.8].map(|x| ModelDraw::new(handle, 0, Mat4::from_translation(Vec3::X * x)));
+        draws[0].emissive = Some(Vec3::X);
+        let render = |renderer: &mut ModelRenderer| {
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[]);
+            renderer.set_second_view(&gpu, Mat4::IDENTITY, Vec3::ZERO);
+            let main = render_to_rgba(&gpu, 50, 2, wgpu::Color::BLACK, |pass| renderer.draw_opaque(pass));
+            let second = render_to_rgba(&gpu, 50, 2, wgpu::Color::BLACK, |pass| {
+                renderer.draw_opaque_view(pass, &|d| d.world.w_axis.x != 0.);
+            });
+            (main, second)
+        };
+        let original = render(&mut renderer);
+        assert_eq!(renderer.opaque_draw_count(), 5);
+        assert_ne!(original.0[25 * 4], 0);
+        assert_eq!(original.1[25 * 4], 0);
+        renderer.set_opaque_instancing(true);
+        assert_eq!(render(&mut renderer), original);
+        assert_eq!(renderer.opaque_draw_count(), 2);
+        renderer.set_opaque_instancing(false);
+        assert_eq!(render(&mut renderer), original);
+        assert_eq!(renderer.opaque_draw_count(), 5);
+    }
 
     fn image_model() -> GltfModel {
         let mut png = Vec::new();
