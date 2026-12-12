@@ -379,6 +379,7 @@ async fn pump<C: EventCodec>(
     timer.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     let mut out = Vec::new();
     let mut found = Vec::new();
+    let mut pending = Vec::new();
     loop {
         tokio::select! {
             incoming = socket.next() => match incoming {
@@ -422,14 +423,32 @@ async fn pump<C: EventCodec>(
             // resumeSession waits RESUME_RETRY_MS for JoinAccept, then tries again.
             return Ended::Dropped("no answer to the resume".into());
         }
-        if !out.is_empty() {
+        // A send may still be flushing when the game reacts to Joined. Keep
+        // those requests in order until we know whether the link took the
+        // write. Only a failed or disconnected link should discard inputs.
+        while !out.is_empty() {
             let sent = tokio::select! {
+                biased;
                 sent = send_all(socket, &mut out) => sent,
-                () = until_disconnect(requests, host, held) => {
+                () = async {
+                    while let Some(request) = requests.recv().await {
+                        if request == SessionRequest::Disconnect {
+                            break;
+                        }
+                        pending.push(request);
+                    }
+                } => {
                     host.disconnect();
                     return Ended::Done("disconnected".into());
                 }
             };
+            for request in pending.drain(..) {
+                if sent.is_ok() && host.is_connected() {
+                    out.extend(message_for(host, request));
+                } else {
+                    hold(request, host, held);
+                }
+            }
             if let Err(why) = sent {
                 return Ended::Dropped(why);
             }
@@ -494,6 +513,20 @@ mod tests {
         }
     }
 
+    // JoinAccept triggers a clock-sync write. Dropping immediately can reset
+    // TCP before the client receives the following resume token. A pong
+    // confirms the client has read through the token before the abrupt drop.
+    async fn admit_then_drop(mut ws: Server) {
+        admit(&mut ws).await;
+        ws.send(Message::Ping(Default::default())).await.unwrap();
+        while let Some(message) = ws.next().await {
+            if matches!(message.unwrap(), Message::Pong(_)) {
+                return;
+            }
+        }
+        panic!("client closed before acknowledging admission");
+    }
+
     /// A server on its own thread, running `script` on its listener.
     fn serve<F, Fut>(script: F) -> String
     where
@@ -554,8 +587,7 @@ mod tests {
         let url = serve(|listener| async move {
             let mut ws = accept(&listener).await;
             assert_eq!(first(&mut ws).await, MessageType::Join as u8);
-            admit(&mut ws).await;
-            drop(ws);
+            admit_then_drop(ws).await;
             // The first resume reaches a server that goes away before answering.
             let mut ws = accept(&listener).await;
             assert_eq!(first(&mut ws).await, MessageType::Resume as u8);
@@ -584,8 +616,7 @@ mod tests {
         let url = serve(|listener| async move {
             let mut ws = accept(&listener).await;
             first(&mut ws).await;
-            admit(&mut ws).await;
-            drop(ws);
+            admit_then_drop(ws).await;
             // Nobody listens any more: every resume attempt is refused.
             drop(listener);
             std::future::pending::<()>().await;
@@ -605,13 +636,15 @@ mod tests {
     #[test]
     fn requests_made_while_resuming_keep_their_numbers_and_go_out_after_the_accept() {
         let (report, results) = mpsc::channel();
+        let (queued, wait_for_requests) = tokio::sync::oneshot::channel();
         let url = serve(move |listener| async move {
             let mut ws = accept(&listener).await;
             first(&mut ws).await;
-            admit(&mut ws).await;
-            drop(ws);
+            admit_then_drop(ws).await;
             let mut ws = accept(&listener).await;
             assert_eq!(first(&mut ws).await, MessageType::Resume as u8);
+            // Do not race the test thread by accepting before it queues the requests.
+            wait_for_requests.await.unwrap();
             admit(&mut ws).await;
             // What arrives after the accept: the held spawn request, then the
             // next command with the number after the three held ones.
@@ -637,7 +670,8 @@ mod tests {
             session.send(SessionRequest::Command(Command::default()));
         }
         session.send(SessionRequest::RequestSpawn);
-        events_until(&session, joined);
+        queued.send(()).unwrap();
+        assert!(events_until(&session, joined).iter().any(joined));
         session.send(SessionRequest::Command(Command::default()));
         let seen = results.recv_timeout(Duration::from_secs(5)).unwrap();
         assert_eq!(seen, ["spawn", "input 4"]);
