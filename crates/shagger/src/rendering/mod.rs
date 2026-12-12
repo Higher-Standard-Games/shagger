@@ -34,6 +34,7 @@ pub mod see_through;
 pub mod skin_rotation_centers;
 pub mod sky_backdrop;
 pub mod sky_renderer;
+pub mod static_depth;
 pub mod texture_compression;
 pub mod texture_sampling;
 pub mod water;
