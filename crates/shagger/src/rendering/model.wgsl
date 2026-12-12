@@ -348,6 +348,13 @@ fn vs_main(in: VertexIn) -> VertexOut {
     return shade_vertex(in, draw.world);
 }
 
+// The world matrix at the front of each Draw, as a per-instance vertex stream.
+@vertex
+fn vs_instanced(in: VertexIn, @location(3) x: vec4f, @location(4) y: vec4f,
+                @location(6) z: vec4f, @location(7) w: vec4f) -> VertexOut {
+    return shade_vertex(in, mat4x4f(x, y, z, w));
+}
+
 @vertex
 fn vs_colored(in: VertexIn, color: ColorIn) -> VertexOut {
     var out = shade_vertex(in, draw.world);
