@@ -1061,9 +1061,9 @@ pub struct ModelRenderer {
     /// them all).
     frame_visible: Vec<bool>,
     opaque_groups: Option<Vec<Group>>,
-    /// Which of this frame's draws the second view can see
-    /// ([`Self::set_second_view`]'s frustum).
-    second_visible: Vec<bool>,
+    /// Opaque colour slots in frame order, before the caller's per-pass filter.
+    second_visible: Vec<usize>,
+    second_prepared: bool,
     /// Opaque commands form the prefix of frame, including outline passes.
     opaque_count: usize,
     blended_scratch: Vec<PendingBlend>,
@@ -1532,6 +1532,7 @@ impl ModelRenderer {
             frame_visible: Vec::new(),
             opaque_groups: None,
             second_visible: Vec::new(),
+            second_prepared: false,
             opaque_count: 0,
             blended_scratch: Vec::new(),
             upload_scratch: Vec::new(),
@@ -2991,6 +2992,8 @@ impl ModelRenderer {
 
         // Opaque first, then blended back to front.
         self.frame.clear();
+        self.second_prepared = false;
+        self.second_visible.clear();
         self.frame_morphs.clear();
         self.blended_scratch.clear();
         let mut append = |source: usize, key| {
@@ -3341,14 +3344,19 @@ impl ModelRenderer {
     fn prepare_second_view(&mut self, gpu: &Gpu, view_proj: Mat4, eye: Vec3, mirror: Option<MirrorPlane>) {
         let frustum = Frustum::from_view_projection(view_proj);
         self.second_visible.clear();
-        for (i, (draw, _)) in self.frame.iter().enumerate() {
+        self.second_prepared = true;
+        for (i, (draw, key)) in self.frame[..self.opaque_count].iter().enumerate() {
+            if key.pass != PassKind::Color {
+                continue;
+            }
             let primitive = &self.models[draw.model.0].primitives[draw.primitive];
             let morph = self.frame_morphs.get(i).and_then(Option::as_ref);
             let bounds = morph.map_or((primitive.bounds_min, primitive.bounds_max), |m| m.bounds);
-            self.second_visible.push(
-                (morph.is_some() && primitive.skin.is_some())
-                    || draw_visible(&frustum, draw, bounds, primitive.skin.is_some()),
-            );
+            if (morph.is_some() && primitive.skin.is_some())
+                || draw_visible(&frustum, draw, bounds, primitive.skin.is_some())
+            {
+                self.second_visible.push(i);
+            }
         }
         let mut globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
@@ -3416,13 +3424,14 @@ impl ModelRenderer {
     pub fn draw_opaque_view(&self, pass: &mut wgpu::RenderPass<'_>, keep: &dyn Fn(&ModelDraw) -> bool) {
         pass.set_bind_group(0, &self.view_bind_group, &[]);
         let mut bound = Bound::default();
-        let visible = self.frame.iter().enumerate().filter_map(|(i, (draw, key))| {
-            (key.blend == BlendKind::Opaque
-                && key.pass == PassKind::Color
-                && self.second_visible.get(i).copied().unwrap_or(true)
-                && keep(draw))
-            .then_some(i)
-        });
+        // An empty prepared frustum must not fall back to drawing everything.
+        let fallback = if self.second_prepared { 0 } else { self.opaque_count };
+        let visible = self
+            .second_visible
+            .iter()
+            .copied()
+            .chain((0..fallback).filter(|&i| self.frame[i].1.pass == PassKind::Color))
+            .filter(|&i| keep(&self.frame[i].0));
         for run in instance_runs(visible, &self.continues_instance) {
             self.record(Encoder::Pass(pass), &mut bound, run);
         }
@@ -3661,6 +3670,15 @@ mod tests {
         renderer.set_opaque_instancing(true);
         assert_eq!(render(&mut renderer), original);
         assert_eq!(renderer.opaque_draw_count(), 2);
+        renderer.set_second_view(&gpu, Mat4::from_translation(Vec3::X * 5.), Vec3::ZERO);
+        assert!(renderer.second_visible.is_empty());
+        render_to_rgba(&gpu, 50, 2, wgpu::Color::BLACK, |pass| {
+            renderer.draw_opaque_view(pass, &|_| panic!("empty frustum reached the filter"));
+        });
+        renderer.set_second_view(&gpu, Mat4::IDENTITY, Vec3::ZERO);
+        assert_eq!(renderer.second_visible, [0, 1, 2, 3, 4]);
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws[..1], &[]);
+        assert!(renderer.second_visible.is_empty() && !renderer.second_prepared);
         renderer.set_opaque_instancing(false);
         assert_eq!(render(&mut renderer), original);
         assert_eq!(renderer.opaque_draw_count(), 5);
