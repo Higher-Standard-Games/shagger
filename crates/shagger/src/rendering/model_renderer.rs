@@ -908,6 +908,14 @@ struct FrameMorph {
     bounds: (Vec3, Vec3),
 }
 
+// Keep the full ModelDraw in the input slice until its final slot is known.
+struct PendingBlend {
+    source: usize,
+    key: PipelineKey,
+    distance: f32,
+    creation_order: usize,
+}
+
 /// A model's images decoded and cut into device-sized mip chains: the CPU
 /// half of uploading it, which for large textures takes seconds. Build it on
 /// a loader thread and hand it to [`ModelRenderer::add_images`] before the
@@ -1056,9 +1064,9 @@ pub struct ModelRenderer {
     /// Which of this frame's draws the second view can see
     /// ([`Self::set_second_view`]'s frustum).
     second_visible: Vec<bool>,
-    /// `prepare`'s scratch: the draws sorted, and their uniforms' bytes.
-    opaque_scratch: Vec<(ModelDraw, PipelineKey, usize)>,
-    blended_scratch: Vec<(ModelDraw, PipelineKey, f32, usize, usize)>,
+    /// Opaque commands form the prefix of frame, including outline passes.
+    opaque_count: usize,
+    blended_scratch: Vec<PendingBlend>,
     upload_scratch: Vec<u8>,
     /// [`Self::update_vertices`]' vertices, kept for their storage.
     vertex_scratch: Vec<ModelVertex>,
@@ -1524,7 +1532,7 @@ impl ModelRenderer {
             frame_visible: Vec::new(),
             opaque_groups: None,
             second_visible: Vec::new(),
-            opaque_scratch: Vec::new(),
+            opaque_count: 0,
             blended_scratch: Vec::new(),
             upload_scratch: Vec::new(),
             vertex_scratch: Vec::new(),
@@ -2982,10 +2990,19 @@ impl ModelRenderer {
         self.globals = globals;
 
         // Opaque first, then blended back to front.
-        let mut opaque = std::mem::take(&mut self.opaque_scratch);
-        let mut blended = std::mem::take(&mut self.blended_scratch);
-        opaque.clear();
-        blended.clear();
+        self.frame.clear();
+        self.frame_morphs.clear();
+        self.blended_scratch.clear();
+        let mut append = |source: usize, key| {
+            self.frame.push((draws[source], key));
+            if let Some(morphs) = morphs {
+                self.frame_morphs.push(morphs[source].map(|m| FrameMorph {
+                    vertex: m.vertex.clone(),
+                    outline: m.outline.clone(),
+                    bounds: m.bounds,
+                }));
+            }
+        };
         let frustum = Frustum::from_view_projection(view_proj);
         for (source_index, draw) in draws.iter().enumerate() {
             let Some(model) = self.models.get(draw.model.0) else {
@@ -3012,43 +3029,38 @@ impl ModelRenderer {
                 primitive.colors.is_some(),
             );
             if material.blend == BlendKind::Opaque {
-                opaque.extend(keys.map(|key| (*draw, key, source_index)));
+                for key in keys {
+                    append(source_index, key);
+                }
             } else {
                 let center = morphs
                     .and_then(|m| m[source_index])
                     .map_or(primitive.bounds_center, |m| (m.bounds.0 + m.bounds.1) * 0.5);
                 let distance = draw.world.transform_point3(center).distance(eye);
-                blended.extend(keys.map(|key| (*draw, key, distance, primitive.creation_order, source_index)));
+                self.blended_scratch.extend(keys.map(|key| PendingBlend {
+                    source: source_index,
+                    key,
+                    distance,
+                    creation_order: primitive.creation_order,
+                }));
             }
         }
-        blended.sort_by(|a, b| b.2.total_cmp(&a.2).then(a.3.cmp(&b.3)));
-        self.frame.clear();
-        self.frame.extend(opaque.iter().map(|&(d, k, _)| (d, k)));
-        self.frame.extend(blended.iter().map(|&(d, k, _, _, _)| (d, k)));
-        self.frame_morphs.clear();
-        if let Some(morphs) = morphs {
-            self.frame_morphs.extend(
-                opaque
-                    .iter()
-                    .map(|&(_, _, i)| i)
-                    .chain(blended.iter().map(|&(_, _, _, _, i)| i))
-                    .map(|i| {
-                        morphs[i].map(|m| FrameMorph {
-                            vertex: m.vertex.clone(),
-                            outline: m.outline.clone(),
-                            bounds: m.bounds,
-                        })
-                    }),
-            );
+        // Stable ties retain input order, including back/front culling pairs.
+        self.blended_scratch.sort_by(|a, b| {
+            b.distance
+                .total_cmp(&a.distance)
+                .then(a.creation_order.cmp(&b.creation_order))
+        });
+        for draw in &self.blended_scratch {
+            append(draw.source, draw.key);
         }
-        self.opaque_scratch = opaque;
-        self.blended_scratch = blended;
+        self.opaque_count = self.frame.len() - self.blended_scratch.len();
         self.continues_instance.clear();
         if self.instancing {
             self.continues_instance.resize(self.frame.len(), false);
             // Only world may differ: the first slot supplies every other
             // uniform, including the fragment stage's per-draw parameters.
-            for i in 1..self.opaque_scratch.len() {
+            for i in 1..self.opaque_count {
                 let (draw, key) = self.frame[i];
                 let (prev, prev_key) = self.frame[i - 1];
                 if key.pass == PassKind::Color
@@ -3074,9 +3086,13 @@ impl ModelRenderer {
             }
         }
         self.frame_visible.clear();
+        let mut previous_pipeline = None;
         for i in 0..self.frame.len() {
             let (draw, key) = self.frame[i];
-            self.pipeline(gpu, key);
+            if previous_pipeline != Some(key) {
+                self.pipeline(gpu, key);
+                previous_pipeline = Some(key);
+            }
             let primitive = &self.models[draw.model.0].primitives[draw.primitive];
             let morph = self.frame_morphs.get(i).and_then(Option::as_ref);
             let bounds = morph.map_or((primitive.bounds_min, primitive.bounds_max), |m| m.bounds);
@@ -3113,7 +3129,7 @@ impl ModelRenderer {
                 create_draw_bind_group(gpu, &self.draw_layout, &self.draw_buffer, &self.joint_buffer);
         }
         let mut bytes = std::mem::take(&mut self.upload_scratch);
-        bytes.clear();
+        // Each live slot is overwritten below. Padding stays zero across frames.
         bytes.resize(DRAW_STRIDE as usize * self.frame.len(), 0);
         let size = std::mem::size_of::<DrawUniform>();
         for (i, (draw, _)) in self.frame.iter().enumerate() {
@@ -3211,7 +3227,7 @@ impl ModelRenderer {
     }
 
     fn prepare_groups(&self, gpu: &Gpu, groups: &mut Vec<Group>) {
-        groups.resize_with(self.opaque_scratch.len().div_ceil(BUNDLE_SLOTS), Group::default);
+        groups.resize_with(self.opaque_count.div_ceil(BUNDLE_SLOTS), Group::default);
         let mut runs = self.main_runs(true).peekable();
         for (slot, group) in groups.iter_mut().enumerate() {
             let mut count = 0;
@@ -3487,9 +3503,12 @@ impl ModelRenderer {
     }
 
     fn main_runs(&self, opaque: bool) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
-        let visible = self.frame.iter().enumerate().filter_map(move |(i, (_, key))| {
-            ((key.blend == BlendKind::Opaque) == opaque && self.frame_visible[i]).then_some(i)
-        });
+        let slots = if opaque {
+            0..self.opaque_count
+        } else {
+            self.opaque_count..self.frame.len()
+        };
+        let visible = slots.filter(|&i| self.frame_visible[i]);
         instance_runs(visible, &self.continues_instance)
     }
 
@@ -3547,6 +3566,60 @@ mod tests {
         let ranges = instance_runs([0, 2, 3, 4, 5].into_iter(), &joins).collect::<Vec<_>>();
         assert_eq!(ranges, [0..1, 2..4, 4..6]);
         assert_eq!(instance_runs(0..6, &[]).count(), 6);
+    }
+
+    #[test]
+    fn compact_preparation_preserves_passes_and_stable_blend_ties() {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -0.5, 0.5, [1.; 4]);
+        let mut upload = |mode| {
+            renderer
+                .upload_mesh(&gpu, &mesh, &ModelMaterial::default(), MeshTextures::default(), mode)
+                .unwrap()
+        };
+        let glass = upload(ModelMaterialMode::Glass(0.5));
+        let solid = upload(ModelMaterialMode::Lit);
+        let later = upload(ModelMaterialMode::Glass(0.5));
+        renderer.models[later.0].primitives[0].creation_order = 10;
+        renderer.models[glass.0].primitives[0].creation_order = 0;
+        for mat in &mut renderer.models[glass.0].materials {
+            mat.separate_culling = true;
+        }
+        let mut a = ModelDraw::new(glass, 0, Mat4::IDENTITY);
+        a.tint = Some(Vec3::X);
+        let mut b = a;
+        b.tint = Some(Vec3::Y);
+        let mut outlined = ModelDraw::new(solid, 0, Mat4::IDENTITY);
+        outlined.outline = Some(Outline {
+            color: Vec3::ONE,
+            width: 0.01,
+        });
+        let near = ModelDraw::new(later, 0, Mat4::IDENTITY);
+        let far = ModelDraw::new(later, 0, Mat4::from_translation(Vec3::Z * 0.25));
+        let draws = [near, a, outlined, far, b];
+        renderer
+            .prepare_with_morphs(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws, &[], &[None; 5])
+            .unwrap();
+        assert_eq!(renderer.frame_morphs.len(), 9);
+        assert_eq!(renderer.main_runs(true).collect::<Vec<_>>(), [0..1, 1..2, 2..3]);
+        assert_eq!(renderer.main_runs(false).count(), 6);
+        let sorted: Vec<_> = renderer.frame.iter().map(|(draw, _)| *draw).collect();
+        assert_eq!(sorted, [outlined, outlined, outlined, far, a, a, b, b, near]);
+        for i in [4, 6] {
+            assert_eq!(renderer.frame[i].1.cull, Cull::Front);
+            assert_eq!(renderer.frame[i + 1].1.cull, Cull::Back);
+        }
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &[near], &[]);
+        assert!(renderer.frame_morphs.is_empty());
+        assert_eq!(renderer.main_runs(true).count(), 0);
+        assert_eq!(renderer.main_runs(false).next(), Some(0..1));
+        assert_eq!(renderer.upload_scratch.len(), DRAW_STRIDE as usize);
+        assert!(std::mem::size_of::<PendingBlend>() < std::mem::size_of::<ModelDraw>());
     }
 
     #[test]
