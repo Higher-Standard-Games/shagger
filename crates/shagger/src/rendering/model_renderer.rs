@@ -1010,6 +1010,7 @@ pub struct ModelRenderer {
     shadow_layout: wgpu::PipelineLayout,
     shadow_globals: wgpu::Buffer,
     shadow_bind_group: wgpu::BindGroup,
+    shadow_casters: Vec<usize>,
     /// Depth-only pipelines by (skinned, extended skin, rotation centres).
     shadow_pipelines: HashMap<(bool, bool, bool), wgpu::RenderPipeline>,
     probe_intensity: f32,
@@ -1497,6 +1498,7 @@ impl ModelRenderer {
             shadow_layout,
             shadow_globals,
             shadow_bind_group,
+            shadow_casters: Vec::new(),
             shadow_pipelines: HashMap::new(),
             probe_intensity: 0.0,
             probe_box: None,
@@ -1777,28 +1779,25 @@ impl ModelRenderer {
 
     /// Draws this frame's opaque lit draws into the shadow map and submits
     /// it, after `prepare` has written their uniforms.
-    fn render_shadow(&mut self, gpu: &Gpu, shadow: &ModelShadow) {
-        let casters: Vec<usize> = self
-            .frame
-            .iter()
-            .enumerate()
-            .filter(|(_, (draw, key))| {
-                key.blend == BlendKind::Opaque
-                    && key.pass == PassKind::Color
-                    && !key.standard
-                    && self.models[draw.model.0]
-                        .materials
-                        .get(
-                            self.models[draw.model.0]
-                                .material_index(draw, &self.models[draw.model.0].primitives[draw.primitive]),
-                        )
-                        .is_some_and(|m| m.casts_shadow)
-            })
-            .map(|(i, _)| i)
-            .collect();
-        for &i in &casters {
-            let key = self.frame[i].1;
-            self.shadow_pipeline(gpu, key.skinned, key.extended_skin, key.rotation_centers);
+    fn render_shadow(&mut self, gpu: &Gpu) {
+        self.shadow_casters.clear();
+        let mut previous = None;
+        for i in 0..self.opaque_count {
+            let (draw, key) = &self.frame[i];
+            if key.pass != PassKind::Color || key.standard {
+                continue;
+            }
+            let model = &self.models[draw.model.0];
+            let material = model.material_index(draw, &model.primitives[draw.primitive]);
+            if !model.materials.get(material).is_some_and(|m| m.casts_shadow) {
+                continue;
+            }
+            self.shadow_casters.push(i);
+            let variant = (key.skinned, key.extended_skin, key.rotation_centers);
+            if previous != Some(variant) {
+                self.shadow_pipeline(gpu, variant.0, variant.1, variant.2);
+                previous = Some(variant);
+            }
         }
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("model shadow"),
@@ -1820,24 +1819,34 @@ impl ModelRenderer {
                 multiview_mask: None,
             });
             pass.set_bind_group(0, &self.shadow_bind_group, &[]);
-            let _ = shadow;
-            for i in casters {
+            let mut pipeline = None;
+            let mut buffers = None;
+            for &i in &self.shadow_casters {
                 let (draw, key) = &self.frame[i];
                 let primitive = &self.models[draw.model.0].primitives[draw.primitive];
-                pass.set_pipeline(&self.shadow_pipelines[&(key.skinned, key.extended_skin, key.rotation_centers)]);
+                let variant = (key.skinned, key.extended_skin, key.rotation_centers);
+                if pipeline != Some(variant) {
+                    pass.set_pipeline(&self.shadow_pipelines[&variant]);
+                    pipeline = Some(variant);
+                }
                 pass.set_bind_group(1, &self.draw_bind_group, &[(i as u64 * DRAW_STRIDE) as u32]);
                 let morph = self.frame_morphs.get(i).and_then(Option::as_ref);
-                pass.set_vertex_buffer(0, morph.map_or(&primitive.vertex, |m| &m.vertex).slice(..));
-                if let Some(skin) = &primitive.skin {
-                    pass.set_vertex_buffer(1, skin.slice(..));
+                // Morph vertices belong to a frame slot even when the primitive repeats.
+                let mesh = (draw.model.0, draw.primitive, morph.map(|_| i));
+                if buffers != Some(mesh) {
+                    pass.set_vertex_buffer(0, morph.map_or(&primitive.vertex, |m| &m.vertex).slice(..));
+                    if let Some(skin) = &primitive.skin {
+                        pass.set_vertex_buffer(1, skin.slice(..));
+                    }
+                    if let Some(skin) = &primitive.secondary_skin {
+                        pass.set_vertex_buffer(2, skin.slice(..));
+                    }
+                    if let (true, Some(centers)) = (key.rotation_centers, &primitive.rotation_centers) {
+                        pass.set_vertex_buffer(3, centers.slice(..));
+                    }
+                    pass.set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32);
+                    buffers = Some(mesh);
                 }
-                if let Some(skin) = &primitive.secondary_skin {
-                    pass.set_vertex_buffer(2, skin.slice(..));
-                }
-                if let (true, Some(centers)) = (key.rotation_centers, &primitive.rotation_centers) {
-                    pass.set_vertex_buffer(3, centers.slice(..));
-                }
-                pass.set_index_buffer(primitive.index.slice(..), wgpu::IndexFormat::Uint32);
                 pass.draw_indexed(0..primitive.count, 0, 0..1);
             }
         }
@@ -3196,8 +3205,8 @@ impl ModelRenderer {
             self.prepare_groups(gpu, &mut groups);
             self.opaque_groups = Some(groups);
         }
-        if let Some((shadow, _)) = shadow {
-            self.render_shadow(gpu, &shadow);
+        if shadow.is_some() {
+            self.render_shadow(gpu);
         }
     }
 
@@ -3792,6 +3801,51 @@ mod tests {
         assert_eq!(renderer.images.len(), 2);
         renderer.upload(&gpu, &model, |_| ModelMaterialMode::Lit);
         assert_eq!(renderer.images.len(), 2);
+    }
+
+    #[test]
+    fn shadow_casters_preserve_repeated_slots_and_reset_between_frames() {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        renderer.set_lights(vec![ModelLight::Directional {
+            direction: Vec3::Z,
+            diffuse: Vec3::ONE,
+            specular: Vec3::ZERO,
+            intensity: 1.0,
+        }]);
+        renderer.set_shadow(
+            &gpu,
+            Some(ModelShadow {
+                resolution: 64,
+                ..Default::default()
+            }),
+        );
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -0.2, 0.2, [1.; 4]);
+        let mut upload = |mode| {
+            renderer
+                .upload_mesh(&gpu, &mesh, &ModelMaterial::default(), MeshTextures::default(), mode)
+                .unwrap()
+        };
+        let solid = upload(ModelMaterialMode::Lit);
+        let glass = upload(ModelMaterialMode::Glass(0.5));
+        let a = ModelDraw::new(solid, 0, Mat4::IDENTITY);
+        let b = ModelDraw::new(solid, 0, Mat4::from_translation(Vec3::X * 0.5));
+        let pane = ModelDraw::new(glass, 0, Mat4::IDENTITY);
+        let mut outlined = a;
+        outlined.outline = Some(Outline {
+            color: Vec3::ONE,
+            width: 0.01,
+        });
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &[a, pane, b, outlined], &[]);
+        let casters: Vec<_> = renderer.shadow_casters.iter().map(|&i| renderer.frame[i].0).collect();
+        assert_eq!(casters, [a, b, outlined]);
+        renderer.models[solid.0].materials[0].casts_shadow = false;
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &[a, pane], &[]);
+        assert!(renderer.shadow_casters.is_empty());
     }
 
     #[test]
