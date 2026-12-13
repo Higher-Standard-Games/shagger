@@ -688,6 +688,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     var bump = vec3f(0.0, 0.0, 1.0);
     if !SKIP_UNUSED_SHADING || material.maps.x > 0.5 {
         bump = textureSample(normal_texture, base_sampler, uv).xyz * 2.0 - 1.0;
+        if material.maps.x > 1.5 {
+            bump.z = sqrt(max(0.0, 1.0 - dot(bump.xy, bump.xy)));
+        }
     }
     let metal_rough = textureSample(metallic_roughness_texture, base_sampler, uv);
     var emissive_texel = vec3f(1.0);
