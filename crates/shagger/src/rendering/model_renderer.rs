@@ -44,7 +44,7 @@ use super::gpu::Gpu;
 use super::morph_compute::MorphInstance;
 use super::player_outline_smoothing::smooth_player_outline_normals;
 use super::world_renderer::{
-    DEPTH_FORMAT, Rgba8Image, sampler_entry, texture_entry, texture_levels, upload_levels, upload_texture,
+    DEPTH_FORMAT, Rgba8Image, owned_texture_levels, sampler_entry, texture_entry, upload_levels, upload_texture,
 };
 use crate::babylon::materials::STANDARD_WGSL;
 use crate::rendering::world_fog_controller::FogUniforms;
@@ -960,7 +960,7 @@ impl ModelImages {
                                 height: decoded.height,
                                 pixels: decoded.pixels,
                             };
-                            texture_levels(&image, max_dimension)
+                            owned_texture_levels(image, max_dimension)
                         })
                     })
                 })
@@ -2057,7 +2057,8 @@ impl ModelRenderer {
                                 height: decoded.height,
                                 pixels: decoded.pixels,
                             };
-                            upload_texture(gpu, &img.name, &image).create_view(&wgpu::TextureViewDescriptor::default())
+                            let levels = owned_texture_levels(image, device.limits().max_texture_dimension_2d);
+                            upload_levels(gpu, &img.name, &levels).create_view(&wgpu::TextureViewDescriptor::default())
                         });
                         self.images.insert(img.bytes.clone(), view.clone());
                         view

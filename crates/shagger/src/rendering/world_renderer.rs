@@ -465,18 +465,30 @@ pub struct WorldRenderer {
     slab: UniformSlab,
 }
 
+fn resize_rgba(source: &Rgba8Image, width: u32, height: u32) -> Rgba8Image {
+    let pixels =
+        image::ImageBuffer::<image::Rgba<u8>, _>::from_raw(source.width, source.height, source.pixels.as_slice())
+            .expect("the pixel count matches the size");
+    let scaled = image::imageops::resize(&pixels, width, height, image::imageops::FilterType::Triangle);
+    Rgba8Image {
+        width,
+        height,
+        pixels: scaled.into_raw(),
+    }
+}
+
 pub(crate) fn mip_chain(image: &Rgba8Image) -> Vec<Rgba8Image> {
-    let mut levels = vec![image.clone()];
-    let mut current = image::RgbaImage::from_raw(image.width, image.height, image.pixels.clone())
-        .expect("the pixel count matches the size");
-    while current.width() > 1 || current.height() > 1 {
-        let (w, h) = ((current.width() / 2).max(1), (current.height() / 2).max(1));
-        current = image::imageops::resize(&current, w, h, image::imageops::FilterType::Triangle);
-        levels.push(Rgba8Image {
-            width: w,
-            height: h,
-            pixels: current.as_raw().clone(),
-        });
+    mip_chain_owned(image.clone())
+}
+
+fn mip_chain_owned(base: Rgba8Image) -> Vec<Rgba8Image> {
+    let mut levels = vec![base];
+    while let Some(current) = levels.last() {
+        if current.width <= 1 && current.height <= 1 {
+            break;
+        }
+        let (w, h) = ((current.width / 2).max(1), (current.height / 2).max(1));
+        levels.push(resize_rgba(current, w, h));
     }
     levels
 }
@@ -503,13 +515,13 @@ fn fit_to_device(max: u32, image: &Rgba8Image) -> Option<Rgba8Image> {
         ((f64::from(image.width) * scale) as u32).clamp(1, max),
         ((f64::from(image.height) * scale) as u32).clamp(1, max),
     );
-    let source = image::RgbaImage::from_raw(image.width, image.height, image.pixels.clone())?;
-    let scaled = image::imageops::resize(&source, w, h, image::imageops::FilterType::Triangle);
-    Some(Rgba8Image {
-        width: w,
-        height: h,
-        pixels: scaled.into_raw(),
-    })
+    Some(resize_rgba(image, w, h))
+}
+
+/// A freshly decoded model image can become level zero without copying its pixels.
+pub(super) fn owned_texture_levels(image: Rgba8Image, max_dimension: u32) -> Vec<Rgba8Image> {
+    let base = fit_to_device(max_dimension, &image).unwrap_or(image);
+    mip_chain_owned(base)
 }
 
 /// The mip chain [`upload_texture`] builds for `image` on a device whose
@@ -517,8 +529,7 @@ fn fit_to_device(max: u32, image: &Rgba8Image) -> Option<Rgba8Image> {
 /// can do it ahead of the upload.
 #[must_use]
 pub fn texture_levels(image: &Rgba8Image, max_dimension: u32) -> Vec<Rgba8Image> {
-    let fitted = fit_to_device(max_dimension, image);
-    mip_chain(fitted.as_ref().unwrap_or(image))
+    mip_chain_owned(fit_to_device(max_dimension, image).unwrap_or_else(|| image.clone()))
 }
 
 pub fn upload_texture(gpu: &Gpu, label: &str, image: &Rgba8Image) -> wgpu::Texture {
@@ -2210,6 +2221,33 @@ pub(crate) fn sampler_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
 #[cfg(test)]
 mod tests {
     use super::{Globals, WashTonesSettings, sampler_anisotropy};
+
+    #[test]
+    fn owned_mips_reuse_pixels_and_match_borrowed_levels() {
+        use super::{Rgba8Image, owned_texture_levels, texture_levels};
+        let base = Rgba8Image {
+            width: 7,
+            height: 3,
+            pixels: (0..84).collect(),
+        };
+        let ptr = base.pixels.as_ptr();
+        let borrowed = texture_levels(&base, 8);
+        let clipped = owned_texture_levels(base.clone(), 4);
+        assert_eq!((clipped[0].width, clipped[0].height), (4, 1));
+        let owned = owned_texture_levels(base, 8);
+        assert_eq!(owned[0].pixels.as_ptr(), ptr);
+        assert_eq!(owned.len(), 3);
+        assert_eq!(owned.len(), borrowed.len());
+        for (a, b) in owned.iter().zip(borrowed) {
+            assert_eq!((a.width, a.height, &a.pixels), (b.width, b.height, &b.pixels));
+        }
+        let invalid = Rgba8Image {
+            width: 2,
+            height: 2,
+            pixels: vec![0; 3],
+        };
+        assert_eq!(owned_texture_levels(invalid, 8)[0].pixels, [255; 4]);
+    }
 
     #[test]
     fn anisotropy_follows_r_anisotropy() {
