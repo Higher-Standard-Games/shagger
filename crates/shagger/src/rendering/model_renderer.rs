@@ -1048,6 +1048,8 @@ pub struct ModelRenderer {
     /// hand weapon), and its images are decoded and stored once. Models are
     /// never removed, so this holds nothing the models do not.
     images: HashMap<Vec<u8>, Option<wgpu::TextureView>>,
+    // The same encoded image can also be used for colour, which needs all four channels.
+    bc5_normals: HashMap<Vec<u8>, wgpu::TextureView>,
     /// Textures made for built meshes ([`Self::add_texture`]).
     textures: Vec<wgpu::TextureView>,
     lights: Vec<ModelLight>,
@@ -1525,6 +1527,7 @@ impl ModelRenderer {
             skin_detail: None,
             models: Vec::new(),
             images: HashMap::new(),
+            bc5_normals: HashMap::new(),
             textures: Vec::new(),
             lights: Vec::new(),
             dynamic: DynamicLightBlock::default(),
@@ -1894,6 +1897,80 @@ impl ModelRenderer {
         }
     }
 
+    /// Seed the image cache before uploading a model. Supply the original encoded
+    /// image as the cache key and tightly packed 16-byte blocks, largest mip
+    /// first through 1x1 (round each mip up to whole blocks). BC7 is RGBA
+    /// in the same colour space as ordinary uploads. BC5 is for tangent-space
+    /// normals only, with positive Z reconstructed after filtering.
+    ///
+    /// Returns false for unsupported devices, invalid layouts and existing
+    /// entries. The caller verifies the blocks correspond to the source image.
+    /// No compression shaders run and missing entries use ordinary uploads.
+    pub fn add_block_image(
+        &mut self,
+        gpu: &Gpu,
+        encoded: &[u8],
+        size: [u32; 2],
+        format: wgpu::TextureFormat,
+        blocks: &[u8],
+    ) -> bool {
+        let normal = match format {
+            wgpu::TextureFormat::Bc5RgUnorm => true,
+            wgpu::TextureFormat::Bc7RgbaUnorm => false,
+            _ => return false,
+        };
+        let limit = gpu.device.limits().max_texture_dimension_2d;
+        if self.gpu_serial != gpu.serial()
+            || !gpu.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC)
+            || encoded.is_empty()
+            || size.iter().any(|&n| n == 0 || n > limit || n % 4 != 0)
+            || if normal {
+                self.bc5_normals.contains_key(encoded)
+            } else {
+                self.images.contains_key(encoded)
+            }
+        {
+            return false;
+        }
+        let [width, height] = size;
+        let mip_level_count = width.max(height).ilog2() + 1;
+        let bytes: u64 = (0..mip_level_count)
+            .map(|m| {
+                let blocks = |n: u32| u64::from((n >> m).max(1).div_ceil(4));
+                blocks(width) * blocks(height) * 16
+            })
+            .sum();
+        if bytes != blocks.len() as u64 {
+            return false;
+        }
+        let texture = gpu.device.create_texture_with_data(
+            &gpu.queue,
+            &wgpu::TextureDescriptor {
+                label: Some("precompressed model image"),
+                size: wgpu::Extent3d {
+                    width,
+                    height,
+                    depth_or_array_layers: 1,
+                },
+                mip_level_count,
+                sample_count: 1,
+                dimension: wgpu::TextureDimension::D2,
+                format,
+                usage: wgpu::TextureUsages::TEXTURE_BINDING,
+                view_formats: &[],
+            },
+            wgpu::util::TextureDataOrder::LayerMajor,
+            blocks,
+        );
+        let view = texture.create_view(&Default::default());
+        if normal {
+            self.bc5_normals.insert(encoded.to_vec(), view);
+        } else {
+            self.images.insert(encoded.to_vec(), Some(view));
+        }
+        true
+    }
+
     /// Uploads a model; `mode` says how each of its materials draws.
     pub fn upload(
         &mut self,
@@ -2035,9 +2112,14 @@ impl ModelRenderer {
             let m = model.materials.get(i).unwrap_or(&fallback);
             let mode = mode(m);
             let lit = !matches!(mode, ModelMaterialMode::Standard(_));
+            let bc5 = m
+                .normal_image
+                .filter(|_| lit && !self.bc5_normals.is_empty())
+                .and_then(|i| model.images.get(i))
+                .and_then(|img| self.bc5_normals.get(&img.bytes));
             let maps = [
                 Some(m.base_color_image),
-                lit.then_some(m.normal_image),
+                (lit && bc5.is_none()).then_some(m.normal_image),
                 lit.then_some(m.metallic_roughness_image),
                 lit.then_some(m.emissive_image),
             ];
@@ -2069,7 +2151,7 @@ impl ModelRenderer {
                 }
             }
             let view = m.base_color_image.and_then(|i| views.get(&i)).unwrap_or(&self.white);
-            let normal_view = m.normal_image.filter(|_| lit).and_then(|i| views.get(&i));
+            let normal_view = bc5.or_else(|| m.normal_image.filter(|_| lit).and_then(|i| views.get(&i)));
             let mr_view = m
                 .metallic_roughness_image
                 .filter(|_| lit)
@@ -2163,7 +2245,11 @@ impl ModelRenderer {
                 // The glTF loader turns twoSidedLighting on for a double-sided
                 // material only: a back face of any other keeps its normal.
                 maps: [
-                    f32::from(u8::from(normal_view.is_some())),
+                    if bc5.is_some() {
+                        2.0
+                    } else {
+                        f32::from(u8::from(normal_view.is_some()))
+                    },
                     f32::from(u8::from(m.double_sided)),
                     lightmap
                         .filter(|_| blend == BlendKind::Opaque && unlit == 0.0)
@@ -3784,6 +3870,33 @@ mod tests {
         let sizes: Vec<_> = images.chains[0].2.as_ref().unwrap().iter().map(|l| l.width).collect();
         assert_eq!(sizes, [8, 4, 2, 1]);
         assert!(images.chains[1].2.is_none());
+    }
+
+    #[test]
+    fn block_images_validate_mip_tails_and_keep_normals_separate() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        let mut model = image_model();
+        model.materials[0].normal_image = Some(0);
+        let key = &model.images[0].bytes;
+        let bc7 = wgpu::TextureFormat::Bc7RgbaUnorm;
+        let bc5 = wgpu::TextureFormat::Bc5RgUnorm;
+        // 12x4, 6x2, 3x1, 1x1 consume 3 + 2 + 1 + 1 blocks.
+        assert!(!renderer.add_block_image(&gpu, key, [12, 4], bc7, &[0; 96]));
+        assert!(!renderer.add_block_image(&gpu, key, [0, 4], bc7, &[]));
+        assert!(!renderer.add_block_image(&gpu, key, [10, 4], bc7, &[0; 112]));
+        assert!(renderer.images.is_empty());
+        let supported = gpu.device.features().contains(wgpu::Features::TEXTURE_COMPRESSION_BC);
+        assert_eq!(renderer.add_block_image(&gpu, key, [12, 4], bc5, &[0; 112]), supported);
+        assert!(renderer.images.is_empty());
+        assert_eq!(renderer.add_block_image(&gpu, key, [12, 4], bc7, &[0; 112]), supported);
+        assert!(!renderer.add_block_image(&gpu, key, [12, 4], bc7, &[0; 112]));
+        renderer.upload(&gpu, &model, |_| ModelMaterialMode::Lit);
+        let texture = renderer.images[key].as_ref().unwrap().texture();
+        if supported {
+            assert_eq!(texture.format(), bc7);
+            assert_eq!(texture.mip_level_count(), 4);
+        }
     }
 
     #[test]
