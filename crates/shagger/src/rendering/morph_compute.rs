@@ -26,6 +26,8 @@ struct Primitive {
 struct DeltaData {
     buffer: wgpu::Buffer,
     bounds: Vec<(Vec3, Vec3)>,
+    /// Whether each target moves any vertex or normal of this primitive.
+    moves: Vec<bool>,
 }
 
 /// GPU resources for an uploaded model. Create separate instances for actors.
@@ -179,12 +181,19 @@ impl MorphCompute {
             } else {
                 let mut deltas = Vec::with_capacity(delta_len);
                 let mut delta_bounds = Vec::with_capacity(targets);
+                let mut moves = Vec::with_capacity(targets);
                 for target in morph.targets.iter() {
                     for values in [&target.positions, &target.normals].into_iter().flatten() {
                         if values.len() != n || values.iter().flatten().any(|x| !x.is_finite()) {
                             return Err("invalid morph delta stream");
                         }
                     }
+                    moves.push(
+                        [&target.positions, &target.normals]
+                            .into_iter()
+                            .flatten()
+                            .any(|values| values.iter().flatten().any(|&x| x != 0.0)),
+                    );
                     delta_bounds.push(
                         target
                             .positions
@@ -199,6 +208,7 @@ impl MorphCompute {
                 let data = Arc::new(DeltaData {
                     buffer: storage(gpu, "morph deltas", bytemuck::cast_slice(&deltas)),
                     bounds: delta_bounds,
+                    moves,
                 });
                 delta_cache.insert(key, Arc::clone(&data));
                 data
@@ -345,8 +355,9 @@ impl MorphCompute {
         Ok(instance)
     }
 
-    /// Batch changed instances into one compute submission. Unchanged weights
-    /// skip uploads and dispatches. Returns number of updated instances.
+    /// Batch changed instances into one compute submission. Unchanged weights,
+    /// and those of targets that move nothing in the primitive, skip uploads
+    /// and dispatches. Returns number of updated instances.
     pub fn update(&self, gpu: &Gpu, updates: &mut [MorphUpdate<'_>]) -> Result<usize, &'static str> {
         if self.serial != gpu.serial() {
             return Err("wrong morph GPU");
@@ -376,12 +387,14 @@ impl MorphCompute {
         let mut changed = Vec::new();
         for (index, update) in updates.iter_mut().enumerate() {
             let i = &mut update.instance;
-            if i.ready && i.weights == update.weights {
+            let moves = &i.source.deltas.moves;
+            let same = |((a, b), &moves): ((&f32, &f32), &bool)| a == b || !moves;
+            if i.ready && i.weights.iter().zip(update.weights).zip(moves).all(same) {
                 continue;
             }
             let mut words = vec![i.source.vertex_count, 0];
             for (target, &weight) in update.weights.iter().enumerate() {
-                if weight != 0.0 {
+                if weight != 0.0 && moves[target] {
                     words.extend_from_slice(&[target as u32, weight.to_bits()]);
                     words[1] += 1;
                 }
@@ -457,6 +470,40 @@ mod tests {
         .validate(&module)
         .unwrap();
         assert_eq!(std::mem::size_of::<ModelVertex>(), 40);
+    }
+
+    #[test]
+    fn targets_that_move_nothing_do_not_update() {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut asset = MorphModel::from_glb(&fixture(|_| {})).unwrap();
+        let morph = asset.morphs[0].as_mut().unwrap();
+        let mut targets = morph.targets.to_vec();
+        let still = &mut targets[1];
+        for values in [&mut still.positions, &mut still.normals].into_iter().flatten() {
+            values.fill([0.; 3]);
+        }
+        morph.targets = targets.into();
+        let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        let compute = MorphCompute::new(&gpu);
+        let model = compute
+            .upload(&gpu, &mut renderer, &asset, |_| ModelMaterialMode::Lit)
+            .unwrap();
+        let mut instance = compute.create_instance(&gpu, &model, 0).unwrap();
+        for (weights, updated) in [([0.5, 0.], 1), ([0.5, 0.8], 0), ([0.7, 0.8], 1)] {
+            let instance = &mut instance;
+            let mut updates = [MorphUpdate {
+                instance,
+                weights: &weights,
+            }];
+            assert_eq!(compute.update(&gpu, &mut updates).unwrap(), updated);
+        }
+        let expected = asset.deform_primitive(0, &[0.7, 0.8], None).unwrap();
+        for (vertex, position) in read_vertices(&gpu, &instance).iter().zip(&expected.positions) {
+            assert!((Vec3::from(vertex.position) - Vec3::from(*position)).length() < 1e-5);
+        }
     }
 
     #[test]
