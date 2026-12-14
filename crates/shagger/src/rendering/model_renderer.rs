@@ -855,19 +855,44 @@ fn draw_visible(frustum: &Frustum, draw: &ModelDraw, (min, max): (Vec3, Vec3), s
     if !draw.outline_in_pixels {
         half += Vec3::splat(draw.outline.map_or(0.0, |o| o.width.max(0.0)));
     }
-    // The world box of a transformed box: the centre moved, each axis'
-    // half the sum of the absolute matrix entries' reach.
-    let world_center = draw.world.transform_point3(center);
-    let m = draw.world;
+    let (world_center, world_half) = world_box(draw.world, center, half);
+    if !world_center.is_finite() || !world_half.is_finite() {
+        return true;
+    }
+    frustum.intersects_box(world_center - world_half, world_center + world_half)
+}
+
+/// The world box (centre and half size) of a transformed box: the centre
+/// moved, each axis' half the sum of the absolute matrix entries' reach.
+fn world_box(m: Mat4, center: Vec3, half: Vec3) -> (Vec3, Vec3) {
     let world_half = Vec3::new(
         m.x_axis.x.abs() * half.x + m.y_axis.x.abs() * half.y + m.z_axis.x.abs() * half.z,
         m.x_axis.y.abs() * half.x + m.y_axis.y.abs() * half.y + m.z_axis.y.abs() * half.z,
         m.x_axis.z.abs() * half.x + m.y_axis.z.abs() * half.y + m.z_axis.z.abs() * half.z,
     );
-    if !world_center.is_finite() || !world_half.is_finite() {
-        return true;
+    (m.transform_point3(center), world_half)
+}
+
+/// The dynamic lights whose range touches a draw's box, one bit each. The
+/// shader skips the others, which would add nothing. A draw whose vertices
+/// can leave its box (skinned, morphed, rippled) keeps every light.
+fn reaching_lights(block: &DynamicLightBlock, draw: &ModelDraw, (min, max): (Vec3, Vec3), moves: bool) -> u32 {
+    let count = block.count[0];
+    let all = (1 << count) - 1;
+    if count == 0 || moves || draw.pole_ripple.is_some() {
+        return all;
     }
-    frustum.intersects_box(world_center - world_half, world_center + world_half)
+    let (center, half) = world_box(draw.world, (min + max) * 0.5, (max - min) * 0.5);
+    if !center.is_finite() || !half.is_finite() {
+        return all;
+    }
+    (0..count).fold(0, |mask, i| {
+        let [x, y, z, range] = block.lights[3 * i as usize];
+        let outside = ((Vec3::new(x, y, z) - center).abs() - half).max(Vec3::ZERO);
+        // A little over the range, for rounding on either side.
+        let reach = range * 1.001 + 1e-3;
+        mask | (u32::from(outside.length_squared() <= reach * reach) << i)
+    })
 }
 
 struct GpuMaterial {
@@ -1063,6 +1088,8 @@ pub struct ModelRenderer {
     /// Whether each of `frame` is in the main view (the second view draws
     /// them all).
     frame_visible: Vec<bool>,
+    /// The dynamic lights that reach each draw of `frame`, one bit each.
+    frame_lights: Vec<u32>,
     opaque_groups: Option<Vec<Group>>,
     /// Opaque colour slots in frame order, before the caller's per-pass filter.
     second_visible: Vec<usize>,
@@ -1535,6 +1562,7 @@ impl ModelRenderer {
             frame: Vec::new(),
             frame_morphs: Vec::new(),
             frame_visible: Vec::new(),
+            frame_lights: Vec::new(),
             opaque_groups: None,
             second_visible: Vec::new(),
             second_prepared: false,
@@ -2744,6 +2772,14 @@ impl ModelRenderer {
             BlendKind::Opaque | BlendKind::Alpha => 0.0,
             BlendKind::Add | BlendKind::OneOne => 1.0,
         };
+        // Where the blend scales the source by its alpha, a clear texel adds
+        // nothing. Only the standard shader knows the last of these.
+        let scaled = matches!(key.blend, BlendKind::Alpha | BlendKind::Add);
+        let constants = [
+            ("FOG_KIND", fog_kind),
+            ("SKIP_UNUSED_SHADING", f64::from(self.skip_unused_shading)),
+            ("SKIP_CLEAR", f64::from(scaled && self.skip_unused_shading)),
+        ];
         let vertex_entry = match (outline, key.skinned, key.extended_skin) {
             (false, false, _) if key.instanced => "vs_instanced",
             (false, false, _) if key.colored => "vs_colored",
@@ -2868,10 +2904,7 @@ impl ModelRenderer {
                 },
                 entry_point: Some(if outline { "fs_outline" } else { "fs_main" }),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &[
-                        ("FOG_KIND", fog_kind),
-                        ("SKIP_UNUSED_SHADING", f64::from(self.skip_unused_shading)),
-                    ],
+                    constants: &constants[..if key.standard && !outline { 3 } else { 2 }],
                     ..Default::default()
                 },
                 targets: &[Some(wgpu::ColorTargetState {
@@ -3185,6 +3218,7 @@ impl ModelRenderer {
             }
         }
         self.frame_visible.clear();
+        self.frame_lights.clear();
         let mut previous_pipeline = None;
         for i in 0..self.frame.len() {
             let (draw, key) = self.frame[i];
@@ -3201,6 +3235,18 @@ impl ModelRenderer {
                 (morph.is_some() && primitive.skin.is_some())
                     || draw_visible(&frustum, &draw, bounds, primitive.skin.is_some()),
             );
+            let moves = morph.is_some() || primitive.skin.is_some();
+            self.frame_lights
+                .push(reaching_lights(&self.globals.dynamic, &draw, bounds, moves));
+        }
+        // Instances share one slot's uniforms: give a run all of its lights.
+        let mut start = 0;
+        while start < self.continues_instance.len() {
+            let run = self.continues_instance[start + 1..].iter().take_while(|&&c| c).count() + 1;
+            let lights = &mut self.frame_lights[start..start + run];
+            let shared = lights.iter().fold(0, |all, &l| all | l);
+            lights.fill(shared);
+            start += run;
         }
         let mut rebind = false;
         let mut usage = wgpu::BufferUsages::UNIFORM;
@@ -3242,7 +3288,7 @@ impl ModelRenderer {
                 world: draw.world.to_cols_array(),
                 tint: draw.tint.map_or([0.0; 4], |t| t.extend(1.0).into()),
                 outline: outline.color.extend(outline.width).into(),
-                skin: [draw.skin.unwrap_or(0), 0, 0, 0],
+                skin: [draw.skin.unwrap_or(0), self.frame_lights[i], 0, 0],
                 emissive: draw.emissive.map_or([0.0; 4], |e| e.extend(1.0).into()),
                 uv_rows: [
                     uv.u_row[0] as f32,
@@ -3663,6 +3709,26 @@ fn skin_vertices(p: &ModelPrimitive) -> Option<Vec<SkinVertex>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn lights_reach_the_boxes_their_range_touches() {
+        let lights = [
+            DynamicLight::pooled(Vec3::X * 3.0, Vec3::ONE, 1.0, 2.5),
+            DynamicLight::pooled(Vec3::X * 30.0, Vec3::ONE, 1.0, 2.5),
+            // Past a corner: nearer than its range on each axis, not in all.
+            DynamicLight::pooled(Vec3::new(2.5, 2.5, 0.0), Vec3::ONE, 1.0, 2.0),
+        ];
+        let block = DynamicLightBlock::pack(&lights);
+        let bounds = (Vec3::splat(-1.0), Vec3::ONE);
+        let draw = ModelDraw::new(ModelHandle(0), 0, Mat4::IDENTITY);
+        assert_eq!(reaching_lights(&block, &draw, bounds, false), 0b001);
+        assert_eq!(reaching_lights(&block, &draw, bounds, true), 0b111);
+        let moved = ModelDraw::new(ModelHandle(0), 0, Mat4::from_translation(Vec3::X * 28.0));
+        assert_eq!(reaching_lights(&block, &moved, bounds, false), 0b010);
+        let full = DynamicLightBlock::pack(&[lights[0]; 16]);
+        assert_eq!(reaching_lights(&full, &draw, bounds, true), 0xffff);
+        assert_eq!(reaching_lights(&DynamicLightBlock::default(), &draw, bounds, true), 0);
+    }
     use crate::rendering::camera::Camera;
 
     #[test]
