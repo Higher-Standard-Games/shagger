@@ -136,7 +136,14 @@ impl Gpu {
             .request_device(&wgpu::DeviceDescriptor {
                 label: Some("shagger"),
                 required_features: adapter.features() & wanted,
-                required_limits: wgpu::Limits::default().using_resolution(adapter.limits()),
+                required_limits: wgpu::Limits {
+                    // Dense morph deltas (vertices x targets) outgrow the
+                    // 128 MiB default on a full body with many targets;
+                    // ask for what the GPU has.
+                    max_storage_buffer_binding_size: adapter.limits().max_storage_buffer_binding_size,
+                    max_buffer_size: adapter.limits().max_buffer_size,
+                    ..wgpu::Limits::default().using_resolution(adapter.limits())
+                },
                 memory_hints: options.memory_hints.clone(),
                 ..Default::default()
             })
