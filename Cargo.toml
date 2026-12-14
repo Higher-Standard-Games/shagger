@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/shagger_shared", "crates/shagger"]
+members = ["crates/shagger_shared", "crates/shagger_2d", "crates/shagger"]
 
 [workspace.package]
 version = "1.1.0"
@@ -16,3 +16,4 @@ all = { level = "warn", priority = -1 }
 
 [workspace.dependencies]
 shagger_shared = { path = "crates/shagger_shared", version = "1.1.0" }
+shagger_2d = { path = "crates/shagger_2d", version = "1.1.0", default-features = false }

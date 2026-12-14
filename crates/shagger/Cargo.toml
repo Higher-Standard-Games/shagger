@@ -11,6 +11,10 @@ repository.workspace = true
 
 [dependencies]
 shagger_shared.workspace = true
+# The device, offscreen frames, the 2D batch and renderer, fonts and the
+# glyph atlas, re-exported at their old paths (rendering::gpu, ui::hud_2d...).
+# Its backends follow this crate's features below.
+shagger_2d.workspace = true
 # Lobby messages are JSON text frames (RUST.md 4.10).
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
@@ -104,11 +108,11 @@ default = ["network", "dx12", "vulkan", "metal", "gles", "webgpu"]
 # wgpu's backends, as wgpu's own default turns them all on. Each one compiled
 # in costs binary size (its driver bindings and a shader language in naga);
 # a backend not compiled in is never tried at run time either.
-dx12 = ["wgpu/dx12"]
-vulkan = ["wgpu/vulkan"]
-metal = ["wgpu/metal"]
-gles = ["wgpu/gles"]
-webgpu = ["wgpu/webgpu"]
+dx12 = ["wgpu/dx12", "shagger_2d/dx12"]
+vulkan = ["wgpu/vulkan", "shagger_2d/vulkan"]
+metal = ["wgpu/metal", "shagger_2d/metal"]
+gles = ["wgpu/gles", "shagger_2d/gles"]
+webgpu = ["wgpu/webgpu", "shagger_2d/webgpu"]
 # The game server, lobby and package/demo downloads. Off, the engine has no
 # networking crates at all (tools that must stay offline, such as asset
 # viewers); the lobby client, network session, HTTP fetch, settings sync

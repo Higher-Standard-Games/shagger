@@ -10,16 +10,17 @@
 pub use glam;
 pub use wgpu;
 
+// The device and the 2D renderer are `shagger_2d`'s, at their old paths.
+pub use shagger_2d::rendering::{gpu, hud_2d_renderer};
+
 pub mod camera;
 pub mod dynamic_lights;
 pub mod effect_mesh;
 pub mod effect_quad_batch;
 pub mod environment;
 pub mod frustum;
-pub mod gpu;
 pub mod ground_light;
 pub mod hdr_target;
-pub mod hud_2d_renderer;
 pub mod interior_rooms;
 pub mod model_renderer;
 pub mod model_stage;

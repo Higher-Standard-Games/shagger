@@ -144,11 +144,8 @@ fn compress(gpu: &Gpu, label: &str, levels: &[Rgba8Image]) -> Option<wgpu::Textu
         .device
         .create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("bc7") });
     {
-        let mut compressor = gpu
-            .compressor
-            .0
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let compressor = gpu.extension::<Compressor>();
+        let mut compressor = compressor.0.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
         let compressor =
             compressor.get_or_insert_with(|| GpuBlockCompressor::new(gpu.device.clone(), gpu.queue.clone()));
         for (level, (data, offset)) in levels.iter().zip(&offsets).enumerate() {
