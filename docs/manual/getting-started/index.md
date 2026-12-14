@@ -21,7 +21,7 @@ cargo build --workspace
 cargo test --workspace
 ```
 
-The workspace has two crates, `shagger_shared` and `shagger` ([Project structure](./project-structure.md)). Neither has a binary: the programs are the games built on them.
+The workspace has three crates, `shagger_shared`, `shagger_2d` and `shagger` ([Project structure](./project-structure.md)). Neither has a binary: the programs are the games built on them.
 
 Some tests read data that is not in the repository. They pass without it and say so:
 
@@ -46,6 +46,15 @@ shagger = { git = "https://github.com/Higher-Standard-Games/shagger", rev = "<co
 
 To move the pin, change `rev` and run `cargo update -p shagger`.
 
+A program that only draws 2D (text, rectangles, images, offscreen frames) can depend on `shagger_2d` alone and skip building the game's crates:
+
+```toml
+[dependencies]
+shagger_2d = { git = "https://github.com/Higher-Standard-Games/shagger", rev = "<commit>", default-features = false, features = ["vulkan"] }
+```
+
+Its modules have the same paths under `shagger_2d` as under `shagger` (`shagger_2d::rendering::gpu::Gpu`, `shagger_2d::ui::hud_2d::Hud2d`), and they are the same types, so a program can mix the two.
+
 ### Working on the engine and a game together
 
 Clone shagger next to the game and point Cargo at the local copy in the game's `.cargo/config.toml` (wash-fps-rust keeps that file out of git):
@@ -54,6 +63,7 @@ Clone shagger next to the game and point Cargo at the local copy in the game's `
 [patch."https://github.com/Higher-Standard-Games/shagger"]
 shagger = { path = "../shagger/crates/shagger" }
 shagger_shared = { path = "../shagger/crates/shagger_shared" }
+shagger_2d = { path = "../shagger/crates/shagger_2d" }
 ```
 
 The patch also rewrites the game's `Cargo.lock`. Do not commit that change: land the engine change in shagger first, then move the game's pin to the merged commit with the patch set aside, so the lock file names the git revision.

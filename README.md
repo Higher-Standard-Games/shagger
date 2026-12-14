@@ -19,7 +19,8 @@ serves it locally with VitePress.
 | Crate | SHAG counterpart | Rule |
 | --- | --- | --- |
 | `shagger_shared` | `src/shared` | no GPU, no window, no async |
-| `shagger` | `src/engine` (minus editor and server), `src/lobby` client | depends on `shagger_shared` only |
+| `shagger_2d` | `src/engine/rendering` device and 2D renderer, `src/engine/ui` 2D batch and fonts | wgpu, no game code; for programs that only draw 2D |
+| `shagger` | `src/engine` (minus editor and server), `src/lobby` client | depends on `shagger_shared` and `shagger_2d` only; re-exports `shagger_2d`'s modules at their old paths |
 
 Folder names follow SHAG's, so `src/engine/loader/pk3/PK3PublishedIndex.ts`
 lives at `crates/shagger/src/loader/pk3/published_index.rs`. Port the

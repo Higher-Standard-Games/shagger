@@ -18,8 +18,9 @@ pub struct Gpu {
     pub adapter: wgpu::Adapter,
     pub device: wgpu::Device,
     pub queue: wgpu::Queue,
-    /// The BC7 compressor, made with the first texture it compresses.
-    pub(crate) compressor: super::texture_compression::Compressor,
+    /// State other crates keep with the device ([`Gpu::extension`]), such
+    /// as `shagger`'s BC7 compressor, so this crate need not know its type.
+    extensions: std::sync::Mutex<Vec<std::sync::Arc<dyn std::any::Any + Send + Sync>>>,
     /// This device among the process's ([`Gpu::serial`]).
     serial: u64,
 }
@@ -83,7 +84,7 @@ impl Gpu {
 
     /// [`Gpu::new`] without blocking, for a browser, which cannot wait on
     /// the adapter and device: run it with `wasm_bindgen_futures::spawn_local`
-    /// ([`crate::host`] does).
+    /// (`shagger::host` does).
     ///
     /// # Errors
     /// When no adapter or device is available.
@@ -167,7 +168,7 @@ impl Gpu {
             adapter,
             device,
             queue,
-            compressor: super::texture_compression::Compressor::default(),
+            extensions: std::sync::Mutex::new(Vec::new()),
             serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
         })
     }
@@ -199,6 +200,23 @@ impl Gpu {
             None,
             options,
         )
+    }
+
+    /// This device's `T`, made with `T::default()` the first time it is
+    /// asked for: per-device state of a crate built on this one (`shagger`
+    /// keeps its BC7 compressor here). Not SHAG's.
+    #[must_use]
+    pub fn extension<T: std::any::Any + Send + Sync + Default>(&self) -> std::sync::Arc<T> {
+        let mut list = self
+            .extensions
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(found) = list.iter().find_map(|e| std::sync::Arc::clone(e).downcast::<T>().ok()) {
+            return found;
+        }
+        let made = std::sync::Arc::new(T::default());
+        list.push(made.clone());
+        made
     }
 
     /// The adapter's name and backend, for logs.

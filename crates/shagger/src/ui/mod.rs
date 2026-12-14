@@ -4,6 +4,10 @@
 //! with the same sizes, colours and fonts. `rendering::hud_2d_renderer`
 //! puts a frame's batch on screen.
 
+// The 2D batch, fonts and the glyph atlas are `shagger_2d`'s, at their old
+// paths.
+pub use shagger_2d::ui::{font, glyph_atlas, hud_2d};
+
 pub mod canvas2d;
 pub mod components;
 pub mod cursor_set;
@@ -11,11 +15,8 @@ pub mod cursor_theme;
 pub mod cutscene;
 pub mod egui_layer;
 pub mod fog_of_war;
-pub mod font;
-pub mod glyph_atlas;
 pub mod guide_card;
 pub mod hud;
-pub mod hud_2d;
 pub mod map_overlay;
 pub mod minimap;
 pub mod parallax_backdrop;

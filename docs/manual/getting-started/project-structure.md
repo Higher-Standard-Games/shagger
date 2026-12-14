@@ -8,6 +8,7 @@ shagger/
 │   ├── shagger_shared/     SHAG src/shared: no GPU, no window, no async
 │   │   ├── src/
 │   │   └── tests/          golden tests, tests/golden/ holds the vectors
+│   ├── shagger_2d/         the device, offscreen frames, 2D batch and renderer, fonts
 │   └── shagger/            SHAG src/engine (minus editor and server), src/lobby client
 │       ├── src/
 │       └── tests/          golden, offscreen and fuzz tests
@@ -15,14 +16,15 @@ shagger/
 └── docs/manual/            this manual
 ```
 
-## The two crates
+## The three crates
 
 | Crate | SHAG counterpart | Rule |
 | --- | --- | --- |
 | `shagger_shared` | `src/shared` | Depends on nothing that touches a GPU, a window or an async runtime. Its only dependency is `flate2` (gzip demos). It can serve a Rust game server or a WebAssembly build without changes. |
-| `shagger` | `src/engine` (minus the editor and the server), the client side of `src/lobby` | Depends on `shagger_shared` and the native backends. |
+| `shagger_2d` | The 2D part of `src/engine/rendering` and `src/engine/ui`: the wgpu device (`rendering::gpu`), offscreen frames (`rendering::offscreen`), the 2D batch (`ui::hud_2d`) and its renderer (`rendering::hud_2d_renderer`), fonts (`ui::font`) and the glyph atlas (`ui::glyph_atlas`) | Depends on `wgpu`, `swash`, `bytemuck`, `half` and `pollster` only: no game code. A program that only draws 2D (the CRAP browser, tools) builds this crate instead of the whole engine. |
+| `shagger` | `src/engine` (minus the editor and the server), the client side of `src/lobby` | Depends on `shagger_shared`, `shagger_2d` and the native backends. Re-exports `shagger_2d`'s modules at their old paths (`shagger::rendering::gpu`, `shagger::ui::hud_2d`, ...), so games use either path. Its backend features (`dx12`, `vulkan`, ...) turn on `shagger_2d`'s. |
 
-`unsafe_code` is denied in both.
+`unsafe_code` is denied in all three.
 
 ## Paths follow SHAG's
 

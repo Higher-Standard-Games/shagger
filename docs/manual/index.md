@@ -18,7 +18,7 @@ This manual is published at [shagger.shag.dev/manual](https://shagger.shag.dev/m
 | --- | --- |
 | [Introduction](./introduction/index.md) | What SHAGGER is, what it ports and what it leaves out |
 | [Getting started](./getting-started/index.md) | Build, test, and use it from a game |
-| [Project structure](./getting-started/project-structure.md) | The two crates and their modules, mapped to SHAG's folders |
+| [Project structure](./getting-started/project-structure.md) | The three crates and their modules, mapped to SHAG's folders |
 | [Guides](./guides/index.md) | Each subsystem's Rust API and how it differs from SHAG |
 | [Tools](./tools/index.md) | Golden vectors and the parser fuzzer |
 | [Contributing](./contributing/index.md) | Porting rules, checks and licences |

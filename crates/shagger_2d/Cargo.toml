@@ -1,0 +1,39 @@
+[package]
+name = "shagger_2d"
+description = "SHAGGER's 2D core: the wgpu device, offscreen frames, the 2D/HUD batch and renderer, fonts and the glyph atlas. No game code."
+license = "MIT"
+version.workspace = true
+publish = false
+edition.workspace = true
+rust-version.workspace = true
+repository.workspace = true
+
+# What a program that only draws 2D (a browser, a tool) needs from SHAGGER,
+# without the game's crates (physics, audio, networking, egui, loaders). The
+# `shagger` crate depends on this one and re-exports its modules at their old
+# paths, so the games keep one engine.
+
+[dependencies]
+# The backends are this crate's features (below), all on by default, as in
+# `shagger`; a program that wants fewer turns `default-features` off.
+wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
+bytemuck = { version = "1", features = ["derive"] }
+pollster = "0.4"
+swash = "0.2"
+# The 2D vertex keeps its colour in half floats (20-byte `HudVertex`).
+half = "2"
+
+# In the browser wgpu's resources are not Send (see `shagger`'s manifest).
+[target.'cfg(target_arch = "wasm32")'.dependencies]
+wgpu = { version = "30", default-features = false, features = ["fragile-send-sync-non-atomic-wasm"] }
+
+[features]
+default = ["dx12", "vulkan", "metal", "gles", "webgpu"]
+dx12 = ["wgpu/dx12"]
+vulkan = ["wgpu/vulkan"]
+metal = ["wgpu/metal"]
+gles = ["wgpu/gles"]
+webgpu = ["wgpu/webgpu"]
+
+[lints]
+workspace = true
