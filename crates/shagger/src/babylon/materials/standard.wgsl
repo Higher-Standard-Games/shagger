@@ -166,6 +166,8 @@ fn compute_fresnel_term(view_direction: vec3f, world_normal: vec3f, bias: f32, p
 }
 
 override SKIP_UNUSED_SHADING: bool = false;
+// Set where the blend scales the colour by its alpha.
+override SKIP_CLEAR: bool = false;
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4f {
@@ -186,6 +188,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
         if (uses & ALPHA_FROM_DIFFUSE) != 0u {
             alpha *= base_color.a;
         }
+    }
+    // The clear part of a leaf card blends to nothing: leave before lighting it.
+    if SKIP_CLEAR && alpha == 0.0 && material.fresnel.y <= 0.5 {
+        discard;
     }
 
     let glossiness = material.specular.a;
@@ -219,8 +225,10 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
             specular_base += pow(max(0.0, dot(normal, angle)), max(1.0, glossiness)) * light;
         }
         // The cluster's point lights: computeLighting with a linear falloff
-        // to each light's range.
-        for (var i = 0u; i < globals.dynamic.count.x; i++) {
+        // to each light's range. Only those whose range touches the draw's
+        // box are looked at.
+        for (var near = draw.skin.y; near != 0u; near &= near - 1u) {
+            let i = firstTrailingBit(near);
             let data = globals.dynamic.lights[3u * i];
             let direction = data.xyz - in.world_position;
             let attenuation = max(0.0, 1.0 - length(direction) / data.w);

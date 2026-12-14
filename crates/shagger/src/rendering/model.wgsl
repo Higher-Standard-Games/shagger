@@ -88,7 +88,8 @@ struct Draw {
     tint: vec4f,
     // rgb: outline colour, w: outline width in bind space.
     outline: vec4f,
-    // x: the draw's first joint in the palette.
+    // x: the draw's first joint in the palette, y: the dynamic lights that
+    // can reach the draw, one bit each.
     skin: vec4u,
     // Emissive: a StandardMaterial's override, added to a lit material's
     // light. Texture matrix applies to material UV0, with level used by StandardMaterial.
@@ -853,8 +854,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
         }
         // The cluster's point lights: physical (inverse square) falloff,
-        // inside the range the cluster culls them to.
-        for (var i = 0u; i < globals.dynamic.count.x; i++) {
+        // inside the range the cluster culls them to. Only those whose range
+        // touches the draw's box are looked at.
+        for (var near = draw.skin.y; near != 0u; near &= near - 1u) {
+            let i = firstTrailingBit(near);
             let data = globals.dynamic.lights[3u * i];
             let offset = data.xyz - in.world_position;
             let distance_squared = dot(offset, offset);
