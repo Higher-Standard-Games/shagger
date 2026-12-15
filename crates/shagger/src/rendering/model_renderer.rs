@@ -475,6 +475,10 @@ pub struct ModelDraw {
     /// The primitive's first joint in the frame's palette (a rigged
     /// primitive must have one; it is not drawn without).
     pub skin: Option<u32>,
+    /// A skinned draw's cloth offsets ([`ModelRenderer::set_cloth_buffers`]):
+    /// its first entry in the offsets buffer and its first vertex's entry in
+    /// the bindings buffer.
+    pub cloth: Option<ClothDraw>,
     pub outline: Option<Outline>,
     /// A lit material's reflection fill (the blade's `BladeEnvironment`).
     pub reflection: Option<ReflectionFill>,
@@ -546,6 +550,16 @@ pub struct ReflectionFill {
     pub intensity: f32,
 }
 
+/// Where a skinned draw finds its cloth offsets. Each vertex `v` of the
+/// primitive reads binding `bindings + v`: two offset indices (relative to
+/// `offsets`) and their two weights' bits. The two weighted offsets, in
+/// the skin's output space, are added to the skinned position.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClothDraw {
+    pub offsets: u32,
+    pub bindings: u32,
+}
+
 impl ModelDraw {
     /// A plain draw: no tint, skin or outline.
     #[must_use]
@@ -560,6 +574,7 @@ impl ModelDraw {
             texture_matrix: None,
             texture_level: None,
             skin: None,
+            cloth: None,
             outline: None,
             reflection: None,
             cull: true,
@@ -1095,6 +1110,7 @@ pub struct ModelRenderer {
     continues_instance: Vec<bool>,
     joint_buffer: wgpu::Buffer,
     joint_capacity: usize,
+    cloth: ClothBuffers,
     draw_bind_group: wgpu::BindGroup,
     sampler: wgpu::Sampler,
     white: wgpu::TextureView,
@@ -1153,11 +1169,42 @@ fn create_buffer(gpu: &Gpu, label: &str, size: u64, usage: wgpu::BufferUsages) -
     })
 }
 
+fn vertex_storage_entry(binding: u32) -> wgpu::BindGroupLayoutEntry {
+    wgpu::BindGroupLayoutEntry {
+        binding,
+        visibility: wgpu::ShaderStages::VERTEX,
+        ty: wgpu::BindingType::Buffer {
+            ty: wgpu::BufferBindingType::Storage { read_only: true },
+            has_dynamic_offset: false,
+            min_binding_size: None,
+        },
+        count: None,
+    }
+}
+
+/// Cloth bindings and offsets ([`ModelRenderer::set_cloth_buffers`]).
+#[derive(Debug, Clone)]
+struct ClothBuffers {
+    bindings: wgpu::Buffer,
+    offsets: wgpu::Buffer,
+}
+
+impl ClothBuffers {
+    /// Stand-ins until a game supplies its own: no draw reads them.
+    fn empty(gpu: &Gpu) -> Self {
+        Self {
+            bindings: create_buffer(gpu, "model cloth bindings", 16, wgpu::BufferUsages::STORAGE),
+            offsets: create_buffer(gpu, "model cloth offsets", 16, wgpu::BufferUsages::STORAGE),
+        }
+    }
+}
+
 fn create_draw_bind_group(
     gpu: &Gpu,
     layout: &wgpu::BindGroupLayout,
     draws: &wgpu::Buffer,
     joints: &wgpu::Buffer,
+    cloth: &ClothBuffers,
 ) -> wgpu::BindGroup {
     gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
         label: Some("model draws"),
@@ -1174,6 +1221,14 @@ fn create_draw_bind_group(
             wgpu::BindGroupEntry {
                 binding: 1,
                 resource: joints.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 2,
+                resource: cloth.bindings.as_entire_binding(),
+            },
+            wgpu::BindGroupEntry {
+                binding: 3,
+                resource: cloth.offsets.as_entire_binding(),
             },
         ],
     })
@@ -1407,16 +1462,9 @@ impl ModelRenderer {
             label: Some("model draw"),
             entries: &[
                 uniform_entry(0, true),
-                wgpu::BindGroupLayoutEntry {
-                    binding: 1,
-                    visibility: wgpu::ShaderStages::VERTEX,
-                    ty: wgpu::BindingType::Buffer {
-                        ty: wgpu::BufferBindingType::Storage { read_only: true },
-                        has_dynamic_offset: false,
-                        min_binding_size: None,
-                    },
-                    count: None,
-                },
+                vertex_storage_entry(1),
+                vertex_storage_entry(2),
+                vertex_storage_entry(3),
             ],
         });
         let material_layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
@@ -1535,7 +1583,8 @@ impl ModelRenderer {
             64 * joint_capacity as u64,
             wgpu::BufferUsages::STORAGE,
         );
-        let draw_bind_group = create_draw_bind_group(gpu, &draw_layout, &draw_buffer, &joint_buffer);
+        let cloth = ClothBuffers::empty(gpu);
+        let draw_bind_group = create_draw_bind_group(gpu, &draw_layout, &draw_buffer, &joint_buffer, &cloth);
         // glTF samplers on Washoi's models all repeat with trilinear filtering.
         let sampler = device.create_sampler(&wgpu::SamplerDescriptor {
             label: Some("model base"),
@@ -1613,6 +1662,7 @@ impl ModelRenderer {
             continues_instance: Vec::new(),
             joint_buffer,
             joint_capacity,
+            cloth,
             draw_bind_group,
             sampler,
             white,
@@ -1689,6 +1739,27 @@ impl ModelRenderer {
             usage: wgpu::BufferUsages::VERTEX,
         }));
         Ok(())
+    }
+
+    /// Binds a game's cloth buffers, read by draws that carry a
+    /// [`ClothDraw`]: `bindings` holds one `[u32; 4]` per bound vertex (two
+    /// offset indices, then two `f32` weights as bits), `offsets` one
+    /// `[f32; 4]` per offset (xyz in the skin's output space). Both need
+    /// `STORAGE` usage; a game may write them from a compute pass. Takes
+    /// effect from the next frame's draws.
+    pub fn set_cloth_buffers(&mut self, gpu: &Gpu, bindings: &wgpu::Buffer, offsets: &wgpu::Buffer) {
+        self.cloth = ClothBuffers {
+            bindings: bindings.clone(),
+            offsets: offsets.clone(),
+        };
+        self.invalidate_bundles();
+        self.draw_bind_group = create_draw_bind_group(
+            gpu,
+            &self.draw_layout,
+            &self.draw_buffer,
+            &self.joint_buffer,
+            &self.cloth,
+        );
     }
 
     /// Opt in (for models uploaded after this call) to glTF's
@@ -3427,8 +3498,13 @@ impl ModelRenderer {
         }
         if rebind {
             self.invalidate_bundles();
-            self.draw_bind_group =
-                create_draw_bind_group(gpu, &self.draw_layout, &self.draw_buffer, &self.joint_buffer);
+            self.draw_bind_group = create_draw_bind_group(
+                gpu,
+                &self.draw_layout,
+                &self.draw_buffer,
+                &self.joint_buffer,
+                &self.cloth,
+            );
         }
         let mut bytes = std::mem::take(&mut self.upload_scratch);
         // Each live slot is overwritten below. Padding stays zero across frames.
@@ -3445,7 +3521,12 @@ impl ModelRenderer {
                 world: draw.world.to_cols_array(),
                 tint: draw.tint.map_or([0.0; 4], |t| t.extend(1.0).into()),
                 outline: outline.color.extend(outline.width).into(),
-                skin: [draw.skin.unwrap_or(0), self.frame_lights[i], 0, 0],
+                skin: [
+                    draw.skin.unwrap_or(0),
+                    self.frame_lights[i],
+                    draw.cloth.map_or(0, |c| c.offsets + 1),
+                    draw.cloth.map_or(0, |c| c.bindings),
+                ],
                 emissive: draw.emissive.map_or([0.0; 4], |e| e.extend(1.0).into()),
                 uv_rows: [
                     uv.u_row[0] as f32,
