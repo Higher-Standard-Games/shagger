@@ -111,6 +111,8 @@ Existing `GltfModel::from_glb` and `ModelRenderer::upload` remain the default pa
 
 Supply diffuse direct + indirect irradiance without receiver albedo, encoded per RGB channel as `pow(clamp(irradiance / range, 0, 1), 1/2.2)`. The texture must be treated as data rather than automatically sRGB-decoded. UV0 still controls the original base-color, normal and material maps. Where UV1 exists on an opaque lit primitive, the bake replaces runtime diffuse illumination; runtime specular and emissive remain. Missing UV1 and transparent/unlit/StandardMaterial draws retain ordinary lighting. This is for fixed geometry, not animated or streamed meshes. The bake is uploaded uncompressed at one mip level to avoid atlas-island bleeding; island-aware mip filtering and directional irradiance are future work.
 
+A lightmap can have a second state, such as with the doors shut. `ModelRenderer::upload_lightmapped_blend` takes a `LightmapBlend`: another atlas of the same size, encoding and range, and one byte per texel naming its group. `ModelRenderer::set_lightmap_blend` sets how far each group is toward the other atlas, so the light through one door changes without the others. Texels of group 0 always show the first atlas; there are 31 more groups. The blend is in linear light. Groups have hard edges, so bake the two atlases to agree where groups meet.
+
 This path is independent of BSP lighting and requires explicit opt-in by the caller. A model without a lightmap needs no asset or application changes.
 
 ## Optional specular environment probe
