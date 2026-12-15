@@ -80,6 +80,9 @@ struct Globals {
     // angular radius's tangent (0 off), y the map's depth range and z one
     // texel, in world units.
     shadow_soft: vec4f,
+    // How far each group of lightmap texels is toward the other atlas
+    // (ModelRenderer::set_lightmap_blend), four groups to a row.
+    lightmap_blend: array<vec4f, 8>,
 };
 
 struct Draw {
@@ -217,6 +220,20 @@ fn environment_irradiance(d: vec3f) -> vec3f {
 @group(2) @binding(5) var emissive_texture: texture_2d<f32>;
 @group(2) @binding(6) var lightmap_texture: texture_2d<f32>;
 @group(2) @binding(7) var skin_detail_texture: texture_2d<f32>;
+// The opt-in second atlas, and the group of each texel (0: never blended).
+@group(2) @binding(8) var lightmap_other_texture: texture_2d<f32>;
+@group(2) @binding(9) var lightmap_group_texture: texture_2d<f32>;
+
+// How far the lightmap at `uv` is toward the other atlas.
+fn lightmap_share(uv: vec2f) -> f32 {
+    let size = vec2f(textureDimensions(lightmap_group_texture));
+    let texel = vec2i(clamp(uv * size, vec2f(0.0), size - 1.0));
+    let group = u32(textureLoad(lightmap_group_texture, texel, 0).r * 255.0 + 0.5);
+    if group == 0u || group >= 32u {
+        return 0.0;
+    }
+    return globals.lightmap_blend[group / 4u][group % 4u];
+}
 
 // Skin shading's diffuse normals, one column per colour channel (red,
 // green, blue), and the smooth vertex normal; set by fs_main for a skin
@@ -762,6 +779,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // The probe sampler stays linear at 1x, regardless of material filtering.
         let encoded = textureSampleGrad(lightmap_texture, probe_sampler, in.lightmap_uv, lm_dx, lm_dy).rgb;
         irradiance = pow(encoded, vec3f(2.2)) * material.maps.z;
+        let share = lightmap_share(in.lightmap_uv);
+        if share > 0.0 {
+            let other = textureSampleGrad(lightmap_other_texture, probe_sampler, in.lightmap_uv, lm_dx, lm_dy).rgb;
+            irradiance = mix(irradiance, pow(other, vec3f(2.2)) * material.maps.z, share);
+        }
     }
     // Keep the half-space facing the mirror normal.
     if dot(globals.clip, vec4f(in.world_position, 1.0)) < 0.0 {

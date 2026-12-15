@@ -60,7 +60,28 @@ use crate::loader::model::gltf_model::{
     AlphaMode, ExtendedSkinStreams, GltfModel, ModelMaterial, ModelPrimitive, PrimitiveSkin,
 };
 
-type LightmapUpload<'a> = (&'a [Option<Vec<[f32; 2]>>], &'a wgpu::TextureView, f32);
+/// The UV1 streams, the atlas, the range, and the views of a blend.
+type LightmapUpload<'a> = (
+    &'a [Option<Vec<[f32; 2]>>],
+    &'a wgpu::TextureView,
+    f32,
+    Option<[wgpu::TextureView; 2]>,
+);
+
+/// The groups of lightmap texels a renderer blends
+/// ([`ModelRenderer::set_lightmap_blend`]), the unblended group 0 included.
+pub const LIGHTMAP_GROUPS: usize = 32;
+
+/// A second state of a static lightmap, such as with a door shut, for
+/// [`ModelRenderer::upload_lightmapped_blend`].
+#[derive(Debug, Clone, Copy)]
+pub struct LightmapBlend<'a> {
+    /// The other atlas: the size, encoding and range of the first.
+    pub other: &'a Rgba8Image,
+    /// One byte per texel of the atlas: its group, below
+    /// [`LIGHTMAP_GROUPS`]. Group 0 always shows the first atlas.
+    pub groups: &'a [u8],
+}
 use crate::loader::texture::decode_image;
 
 /// How a material draws.
@@ -625,6 +646,8 @@ struct Globals {
     /// (0 off), y the map's depth range in world units, z one texel in
     /// world units.
     shadow_soft: [f32; 4],
+    /// How far each lightmap group is toward the other atlas.
+    lightmap_blend: [[f32; 4]; LIGHTMAP_GROUPS / 4],
 }
 
 #[repr(C)]
@@ -1065,6 +1088,9 @@ pub struct ModelRenderer {
     white: wgpu::TextureView,
     /// A normal map that leaves the normal as it is.
     flat_normal: wgpu::TextureView,
+    /// Bound where a lightmap has no second atlas: every texel in group 0.
+    no_groups: wgpu::TextureView,
+    lightmap_blend: [[f32; 4]; LIGHTMAP_GROUPS / 4],
     /// The tiled micro-normal skin materials uploaded from now on use.
     skin_detail: Option<wgpu::TextureView>,
     models: Vec<GpuModel>,
@@ -1396,6 +1422,10 @@ impl ModelRenderer {
                 texture_entry(6, wgpu::TextureViewDimension::D2),
                 // A skin material's tiled micro-normal; flat without.
                 texture_entry(7, wgpu::TextureViewDimension::D2),
+                // A blended lightmap's other atlas and its texels' groups;
+                // white and black without.
+                texture_entry(8, wgpu::TextureViewDimension::D2),
+                texture_entry(9, wgpu::TextureViewDimension::D2),
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1500,6 +1530,8 @@ impl ModelRenderer {
         });
         let white = upload_texture(gpu, "model white", &Rgba8Image::white())
             .create_view(&wgpu::TextureViewDescriptor::default());
+        let no_groups = upload_texture(gpu, "model lightmap groups", &Rgba8Image::solid([0; 4]))
+            .create_view(&wgpu::TextureViewDescriptor::default());
         let flat_normal = upload_texture(gpu, "model flat normal", &Rgba8Image::solid([128, 128, 255, 255]))
             .create_view(&wgpu::TextureViewDescriptor::default());
         Self {
@@ -1551,6 +1583,8 @@ impl ModelRenderer {
             sampler,
             white,
             flat_normal,
+            no_groups,
+            lightmap_blend: [[0.0; 4]; LIGHTMAP_GROUPS / 4],
             skin_detail: None,
             models: Vec::new(),
             images: HashMap::new(),
@@ -2074,6 +2108,48 @@ impl ModelRenderer {
         atlas: &Rgba8Image,
         range: f32,
     ) -> Result<ModelHandle, &'static str> {
+        self.upload_lightmapped_states(gpu, model, mode, uvs, atlas, range, None)
+    }
+
+    /// [`Self::upload_lightmapped`] with a second atlas. Each group of texels
+    /// blends from `atlas` to `blend.other` on its own, in linear light, by
+    /// [`Self::set_lightmap_blend`]: the light through a door as it shuts.
+    #[allow(clippy::too_many_arguments)]
+    pub fn upload_lightmapped_blend(
+        &mut self,
+        gpu: &Gpu,
+        model: &GltfModel,
+        mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
+        uvs: &[Option<Vec<[f32; 2]>>],
+        atlas: &Rgba8Image,
+        range: f32,
+        blend: LightmapBlend<'_>,
+    ) -> Result<ModelHandle, &'static str> {
+        self.upload_lightmapped_states(gpu, model, mode, uvs, atlas, range, Some(blend))
+    }
+
+    /// How far each group of blended lightmap texels is toward the other
+    /// atlas, 0 to 1, from group 0 on (which stays at the first atlas, as do
+    /// groups left out). Takes effect from the next [`Self::prepare`].
+    pub fn set_lightmap_blend(&mut self, shares: &[f32]) {
+        self.lightmap_blend = [[0.0; 4]; LIGHTMAP_GROUPS / 4];
+        for (group, share) in shares.iter().enumerate().take(LIGHTMAP_GROUPS).skip(1) {
+            let share = if share.is_finite() { share.clamp(0.0, 1.0) } else { 0.0 };
+            self.lightmap_blend[group / 4][group % 4] = share;
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn upload_lightmapped_states(
+        &mut self,
+        gpu: &Gpu,
+        model: &GltfModel,
+        mode: impl Fn(&ModelMaterial) -> ModelMaterialMode,
+        uvs: &[Option<Vec<[f32; 2]>>],
+        atlas: &Rgba8Image,
+        range: f32,
+        blend: Option<LightmapBlend<'_>>,
+    ) -> Result<ModelHandle, &'static str> {
         if !range.is_finite()
             || range <= 0.0
             || atlas.width == 0
@@ -2095,30 +2171,49 @@ impl ModelRenderer {
         {
             return Err("invalid static lightmap atlas or UV stream");
         }
+        if blend.is_some_and(|blend| {
+            (blend.other.width, blend.other.height) != (atlas.width, atlas.height)
+                || blend.other.pixels.len() != atlas.pixels.len()
+                || blend.groups.len() != atlas.pixels.len() / 4
+                || blend.groups.iter().any(|&group| usize::from(group) >= LIGHTMAP_GROUPS)
+        }) {
+            return Err("invalid second lightmap atlas or groups");
+        }
         // Preserve the encoded radiance; neither BC7 nor ordinary color mip
         // generation is appropriate for this UV-island atlas. A future
         // atlas-specific mip generator can filter in linear light.
-        let texture = gpu.device.create_texture_with_data(
-            &gpu.queue,
-            &wgpu::TextureDescriptor {
-                label: Some("static lightmap"),
-                size: wgpu::Extent3d {
-                    width: atlas.width,
-                    height: atlas.height,
-                    depth_or_array_layers: 1,
+        let texture = |label, format, pixels: &[u8]| {
+            let texture = gpu.device.create_texture_with_data(
+                &gpu.queue,
+                &wgpu::TextureDescriptor {
+                    label: Some(label),
+                    size: wgpu::Extent3d {
+                        width: atlas.width,
+                        height: atlas.height,
+                        depth_or_array_layers: 1,
+                    },
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
                 },
-                mip_level_count: 1,
-                sample_count: 1,
-                dimension: wgpu::TextureDimension::D2,
-                format: wgpu::TextureFormat::Rgba8Unorm,
-                usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
-                view_formats: &[],
-            },
-            wgpu::util::TextureDataOrder::LayerMajor,
-            &atlas.pixels,
-        );
-        let view = texture.create_view(&wgpu::TextureViewDescriptor::default());
-        Ok(self.upload_inner(gpu, model, mode, Some((uvs, &view, range)), None, HashMap::new()))
+                wgpu::util::TextureDataOrder::LayerMajor,
+                pixels,
+            );
+            texture.create_view(&wgpu::TextureViewDescriptor::default())
+        };
+        let rgba = wgpu::TextureFormat::Rgba8Unorm;
+        let view = texture("static lightmap", rgba, &atlas.pixels);
+        let blended = blend.map(|blend| {
+            [
+                texture("other static lightmap", rgba, &blend.other.pixels),
+                texture("lightmap groups", wgpu::TextureFormat::R8Unorm, blend.groups),
+            ]
+        });
+        let lightmap = Some((uvs, &view, range, blended));
+        Ok(self.upload_inner(gpu, model, mode, lightmap, None, HashMap::new()))
     }
 
     fn upload_inner(
@@ -2202,6 +2297,8 @@ impl ModelRenderer {
                             &self.white,
                             &self.white,
                             &self.flat_normal,
+                            &self.white,
+                            &self.no_groups,
                         ],
                         &buffer,
                     ),
@@ -2280,8 +2377,9 @@ impl ModelRenderer {
                     },
                     f32::from(u8::from(m.double_sided)),
                     lightmap
+                        .as_ref()
                         .filter(|_| blend == BlendKind::Opaque && unlit == 0.0)
-                        .map_or(0.0, |(_, _, range)| range),
+                        .map_or(0.0, |(_, _, range, _)| *range),
                     // Packed occlusion: the same image as metallic-roughness.
                     if self.packed_occlusion
                         && m.occlusion_image.is_some()
@@ -2306,6 +2404,7 @@ impl ModelRenderer {
                 contents: bytemuck::bytes_of(&uniform),
                 usage: wgpu::BufferUsages::UNIFORM,
             });
+            let blended = lightmap.as_ref().and_then(|(.., blended)| blended.as_ref());
             materials.push(GpuMaterial {
                 bind_group: self.material_bind_group(
                     gpu,
@@ -2314,8 +2413,10 @@ impl ModelRenderer {
                         normal_view.unwrap_or(&self.flat_normal),
                         mr_view,
                         emissive_view.unwrap_or(&self.white),
-                        lightmap.map_or(&self.white, |(_, view, _)| view),
+                        lightmap.as_ref().map_or(&self.white, |(_, view, ..)| view),
                         skin.and(self.skin_detail.as_ref()).unwrap_or(&self.flat_normal),
+                        blended.map_or(&self.white, |[other, _]| other),
+                        blended.map_or(&self.no_groups, |[_, groups]| groups),
                     ],
                     &buffer,
                 ),
@@ -2342,7 +2443,8 @@ impl ModelRenderer {
                         normal: p.normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
                         uv: p.uvs.get(i).copied().unwrap_or([0.0, 0.0]),
                         lightmap_uv: lightmap
-                            .and_then(|(uvs, _, _)| uvs[primitive_index].as_ref())
+                            .as_ref()
+                            .and_then(|(uvs, ..)| uvs[primitive_index].as_ref())
                             .map_or([-1.0, -1.0], |uvs| uvs[i]),
                     })
                     .collect();
@@ -2691,8 +2793,17 @@ impl ModelRenderer {
 
     /// The base colour, normal, metallic-roughness and emissive textures
     /// and the material's uniform.
-    fn material_bind_group(&self, gpu: &Gpu, views: [&wgpu::TextureView; 6], buffer: &wgpu::Buffer) -> wgpu::BindGroup {
-        let [view, normal, metallic_roughness, emissive, lightmap, skin_detail] = views;
+    fn material_bind_group(&self, gpu: &Gpu, views: [&wgpu::TextureView; 8], buffer: &wgpu::Buffer) -> wgpu::BindGroup {
+        let [
+            view,
+            normal,
+            metallic_roughness,
+            emissive,
+            lightmap,
+            skin_detail,
+            other,
+            groups,
+        ] = views;
         gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("model material"),
             layout: &self.material_layout,
@@ -2728,6 +2839,14 @@ impl ModelRenderer {
                 wgpu::BindGroupEntry {
                     binding: 7,
                     resource: wgpu::BindingResource::TextureView(skin_detail),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 8,
+                    resource: wgpu::BindingResource::TextureView(other),
+                },
+                wgpu::BindGroupEntry {
+                    binding: 9,
+                    resource: wgpu::BindingResource::TextureView(groups),
                 },
             ],
         })
@@ -3077,6 +3196,7 @@ impl ModelRenderer {
             environment: self.environment,
             irradiance: self.irradiance,
             shadow_soft: [0.0; 4],
+            lightmap_blend: self.lightmap_blend,
         };
         // The shadow, when its light is a directional one.
         let shadow = self.shadow.and_then(|shadow| match self.lights.get(shadow.light) {
@@ -4473,6 +4593,75 @@ mod tests {
             height: 2,
             pixels: [rgba; 4].into_iter().flatten().collect(),
         }
+    }
+
+    #[test]
+    fn lightmap_groups_blend_on_their_own() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+        let Ok(gpu) = crate::rendering::gpu::Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        renderer.set_material_inspection(ModelMaterialInspection::Irradiance);
+        let model = GltfModel {
+            primitives: vec![ModelPrimitive {
+                name: "wall".into(),
+                node: 0,
+                node_scale: Vec3::ONE,
+                node_matrix: Mat4::IDENTITY,
+                positions: vec![[-1., -1., 0.5], [1., -1., 0.5], [1., 1., 0.5], [-1., 1., 0.5]],
+                normals: vec![[0., 0., 1.]; 4],
+                uvs: vec![[0.; 2]; 4],
+                indices: vec![0, 1, 2, 0, 2, 3],
+                material: Some(0),
+                bounds_center: Vec3::ZERO,
+                creation_order: 0,
+                skin: None,
+            }],
+            materials: vec![ModelMaterial {
+                double_sided: true,
+                ..ModelMaterial::default()
+            }],
+            images: Vec::new(),
+            attachment_points: Default::default(),
+            skeleton: Default::default(),
+        };
+        let uvs = [Some(vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]])];
+        // Groups 0, 1, 2 and 5 from left to right, in plain columns.
+        let atlas = |value: u8| Rgba8Image {
+            width: 4,
+            height: 1,
+            pixels: [value, value, value, 255].repeat(4),
+        };
+        let (first, other) = (atlas(255), atlas(0));
+        let blend = |groups| LightmapBlend { other: &other, groups };
+        let lit = |_: &ModelMaterial| ModelMaterialMode::Lit;
+        let wrong = renderer.upload_lightmapped_blend(&gpu, &model, lit, &uvs, &first, 1., blend(&[0, 1, 2, 32]));
+        assert!(wrong.is_err());
+        let wrong = renderer.upload_lightmapped_blend(&gpu, &model, lit, &uvs, &first, 1., blend(&[0, 1]));
+        assert!(wrong.is_err());
+        let blended = renderer
+            .upload_lightmapped_blend(&gpu, &model, lit, &uvs, &first, 1., blend(&[0, 1, 2, 5]))
+            .unwrap();
+        let plain = renderer
+            .upload_lightmapped(&gpu, &model, lit, &uvs, &first, 1.)
+            .unwrap();
+        let mut columns = |handle, shares: &[f32]| {
+            renderer.set_lightmap_blend(shares);
+            let draw = ModelDraw::new(handle, 0, Mat4::IDENTITY);
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::Z, &[draw], &[]);
+            let image = render_to_rgba(&gpu, 4, 1, wgpu::Color::BLACK, |pass| renderer.draw_opaque(pass));
+            [0, 1, 2, 3].map(|x| image[x * 4])
+        };
+        assert_eq!(columns(blended, &[]), [255; 4]);
+        // Group 0 stays, whatever it is given.
+        assert_eq!(columns(blended, &[1., 1., 0., 0., 0., 1.]), [255, 0, 255, 0]);
+        let half = columns(blended, &[0., 0., 0.5, 0., 0., 0.]);
+        assert_eq!([half[0], half[1], half[3]], [255; 3]);
+        // Half the light, not half the encoded value.
+        assert!(half[2] < 255 && half[2] > 0, "{half:?}");
+        assert_eq!(columns(plain, &[1.; 8]), [255; 4]);
     }
 
     #[test]
