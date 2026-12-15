@@ -220,19 +220,28 @@ fn environment_irradiance(d: vec3f) -> vec3f {
 @group(2) @binding(5) var emissive_texture: texture_2d<f32>;
 @group(2) @binding(6) var lightmap_texture: texture_2d<f32>;
 @group(2) @binding(7) var skin_detail_texture: texture_2d<f32>;
-// The opt-in second atlas, and the group of each texel (0: never blended).
+// The opt-in second atlas, and the groups of each texel
+// (LightmapBlend::texel; 0: never blended).
 @group(2) @binding(8) var lightmap_other_texture: texture_2d<f32>;
-@group(2) @binding(9) var lightmap_group_texture: texture_2d<f32>;
+@group(2) @binding(9) var lightmap_group_texture: texture_2d<u32>;
 
 // How far the lightmap at `uv` is toward the other atlas.
 fn lightmap_share(uv: vec2f) -> f32 {
     let size = vec2f(textureDimensions(lightmap_group_texture));
     let texel = vec2i(clamp(uv * size, vec2f(0.0), size - 1.0));
-    let group = u32(textureLoad(lightmap_group_texture, texel, 0).r * 255.0 + 0.5);
-    if group == 0u || group >= 32u {
+    let packed = textureLoad(lightmap_group_texture, texel, 0).r;
+    if packed == 0u {
         return 0.0;
     }
-    return globals.lightmap_blend[group / 4u][group % 4u];
+    let groups = (vec3u(packed) >> vec3u(0u, 5u, 10u)) & vec3u(31u);
+    let first = f32((packed >> 15u) & 255u) / 255.0;
+    let second = f32((packed >> 23u) & 255u) / 255.0;
+    let weights = vec3f(first, second, max(1.0 - first - second, 0.0));
+    return dot(weights, vec3f(
+        globals.lightmap_blend[groups.x / 4u][groups.x % 4u],
+        globals.lightmap_blend[groups.y / 4u][groups.y % 4u],
+        globals.lightmap_blend[groups.z / 4u][groups.z % 4u],
+    ));
 }
 
 // Skin shading's diffuse normals, one column per colour channel (red,

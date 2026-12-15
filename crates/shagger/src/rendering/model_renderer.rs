@@ -78,9 +78,21 @@ pub const LIGHTMAP_GROUPS: usize = 32;
 pub struct LightmapBlend<'a> {
     /// The other atlas: the size, encoding and range of the first.
     pub other: &'a Rgba8Image,
-    /// One byte per texel of the atlas: its group, below
-    /// [`LIGHTMAP_GROUPS`]. Group 0 always shows the first atlas.
-    pub groups: &'a [u8],
+    /// The groups of each texel of the atlas, from [`Self::texel`]. Group 0
+    /// always shows the first atlas.
+    pub groups: &'a [u32],
+}
+
+impl LightmapBlend<'_> {
+    /// A texel that up to three groups change: the groups, below
+    /// [`LIGHTMAP_GROUPS`], and how much of the change is the first's and the
+    /// second's, of 255. The rest is the third's. Weights that fade from one
+    /// texel to the next keep groups from having edges.
+    pub const fn texel(groups: [u8; 3], weights: [u8; 2]) -> u32 {
+        let [a, b, c] = groups;
+        assert!(a < 32 && b < 32 && c < 32, "no such lightmap group");
+        a as u32 | (b as u32) << 5 | (c as u32) << 10 | (weights[0] as u32) << 15 | (weights[1] as u32) << 23
+    }
 }
 use crate::loader::texture::decode_image;
 
@@ -1425,7 +1437,14 @@ impl ModelRenderer {
                 // A blended lightmap's other atlas and its texels' groups;
                 // white and black without.
                 texture_entry(8, wgpu::TextureViewDimension::D2),
-                texture_entry(9, wgpu::TextureViewDimension::D2),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Uint,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    ..texture_entry(9, wgpu::TextureViewDimension::D2)
+                },
             ],
         });
         let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
@@ -1530,7 +1549,22 @@ impl ModelRenderer {
         });
         let white = upload_texture(gpu, "model white", &Rgba8Image::white())
             .create_view(&wgpu::TextureViewDescriptor::default());
-        let no_groups = upload_texture(gpu, "model lightmap groups", &Rgba8Image::solid([0; 4]))
+        let no_groups = device
+            .create_texture_with_data(
+                &gpu.queue,
+                &wgpu::TextureDescriptor {
+                    label: Some("model lightmap groups"),
+                    size: wgpu::Extent3d::default(),
+                    mip_level_count: 1,
+                    sample_count: 1,
+                    dimension: wgpu::TextureDimension::D2,
+                    format: wgpu::TextureFormat::R32Uint,
+                    usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+                    view_formats: &[],
+                },
+                wgpu::util::TextureDataOrder::LayerMajor,
+                &[0; 4],
+            )
             .create_view(&wgpu::TextureViewDescriptor::default());
         let flat_normal = upload_texture(gpu, "model flat normal", &Rgba8Image::solid([128, 128, 255, 255]))
             .create_view(&wgpu::TextureViewDescriptor::default());
@@ -2175,7 +2209,6 @@ impl ModelRenderer {
             (blend.other.width, blend.other.height) != (atlas.width, atlas.height)
                 || blend.other.pixels.len() != atlas.pixels.len()
                 || blend.groups.len() != atlas.pixels.len() / 4
-                || blend.groups.iter().any(|&group| usize::from(group) >= LIGHTMAP_GROUPS)
         }) {
             return Err("invalid second lightmap atlas or groups");
         }
@@ -2209,7 +2242,11 @@ impl ModelRenderer {
         let blended = blend.map(|blend| {
             [
                 texture("other static lightmap", rgba, &blend.other.pixels),
-                texture("lightmap groups", wgpu::TextureFormat::R8Unorm, blend.groups),
+                texture(
+                    "lightmap groups",
+                    wgpu::TextureFormat::R32Uint,
+                    bytemuck::cast_slice(blend.groups),
+                ),
             ]
         });
         let lightmap = Some((uvs, &view, range, blended));
@@ -4628,7 +4665,9 @@ mod tests {
             skeleton: Default::default(),
         };
         let uvs = [Some(vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]])];
-        // Groups 0, 1, 2 and 5 from left to right, in plain columns.
+        // Groups 0, 1 and 2 from left to right, then three at once.
+        let one = |group| LightmapBlend::texel([group, 0, 0], [255, 0]);
+        let texels = [0, one(1), one(2), LightmapBlend::texel([1, 5, 31], [102, 51])];
         let atlas = |value: u8| Rgba8Image {
             width: 4,
             height: 1,
@@ -4637,12 +4676,10 @@ mod tests {
         let (first, other) = (atlas(255), atlas(0));
         let blend = |groups| LightmapBlend { other: &other, groups };
         let lit = |_: &ModelMaterial| ModelMaterialMode::Lit;
-        let wrong = renderer.upload_lightmapped_blend(&gpu, &model, lit, &uvs, &first, 1., blend(&[0, 1, 2, 32]));
-        assert!(wrong.is_err());
-        let wrong = renderer.upload_lightmapped_blend(&gpu, &model, lit, &uvs, &first, 1., blend(&[0, 1]));
+        let wrong = renderer.upload_lightmapped_blend(&gpu, &model, lit, &uvs, &first, 1., blend(&texels[..2]));
         assert!(wrong.is_err());
         let blended = renderer
-            .upload_lightmapped_blend(&gpu, &model, lit, &uvs, &first, 1., blend(&[0, 1, 2, 5]))
+            .upload_lightmapped_blend(&gpu, &model, lit, &uvs, &first, 1., blend(&texels))
             .unwrap();
         let plain = renderer
             .upload_lightmapped(&gpu, &model, lit, &uvs, &first, 1.)
@@ -4656,11 +4693,22 @@ mod tests {
         };
         assert_eq!(columns(blended, &[]), [255; 4]);
         // Group 0 stays, whatever it is given.
-        assert_eq!(columns(blended, &[1., 1., 0., 0., 0., 1.]), [255, 0, 255, 0]);
-        let half = columns(blended, &[0., 0., 0.5, 0., 0., 0.]);
+        assert_eq!(columns(blended, &[1.; LIGHTMAP_GROUPS]), [255, 0, 0, 0]);
+        let half = columns(blended, &[0., 0., 0.5]);
         assert_eq!([half[0], half[1], half[3]], [255; 3]);
         // Half the light, not half the encoded value.
         assert!(half[2] < 255 && half[2] > 0, "{half:?}");
+        // Three groups change the last texel by 0.4, 0.2 and 0.4.
+        let mut with = |group: usize| {
+            let mut shares = [0.; LIGHTMAP_GROUPS];
+            shares[group] = 1.;
+            columns(blended, &shares)[3]
+        };
+        let [first, second, third] = [with(1), with(5), with(31)];
+        assert!(
+            first.abs_diff(third) <= 1 && first < second && second < 255,
+            "{first} {second} {third}"
+        );
         assert_eq!(columns(plain, &[1.; 8]), [255; 4]);
     }
 
