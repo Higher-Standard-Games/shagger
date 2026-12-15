@@ -92,7 +92,8 @@ struct Draw {
     // rgb: outline colour, w: outline width in bind space.
     outline: vec4f,
     // x: the draw's first joint in the palette, y: the dynamic lights that
-    // can reach the draw, one bit each.
+    // can reach the draw, one bit each; z: its first cloth offset plus one
+    // (0: no cloth), w: its first vertex's cloth binding.
     skin: vec4u,
     // Emissive: a StandardMaterial's override, added to a lit material's
     // light. Texture matrix applies to material UV0, with level used by StandardMaterial.
@@ -212,6 +213,10 @@ fn environment_irradiance(d: vec3f) -> vec3f {
 }
 @group(1) @binding(0) var<uniform> draw: Draw;
 @group(1) @binding(1) var<storage, read> joints: array<mat4x4f>;
+// Cloth (ModelRenderer::set_cloth_buffers): per bound vertex two offset
+// indices and their weights' bits; per offset xyz in the skin's space.
+@group(1) @binding(2) var<storage, read> cloth_bindings: array<vec4u>;
+@group(1) @binding(3) var<storage, read> cloth_offsets: array<vec4f>;
 @group(2) @binding(0) var base_texture: texture_2d<f32>;
 @group(2) @binding(1) var base_sampler: sampler;
 @group(2) @binding(2) var<uniform> material: Material;
@@ -308,7 +313,23 @@ struct VertexIn {
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,
     @location(5) lightmap_uv: vec2f,
+    @builtin(vertex_index) vertex: u32,
 };
+
+// A skinning matrix moved by the vertex's cloth offset, if the draw has
+// cloth.
+fn with_cloth(m: mat4x4f, vertex: u32) -> mat4x4f {
+    if draw.skin.z == 0u {
+        return m;
+    }
+    let binding = cloth_bindings[draw.skin.w + vertex];
+    let base = draw.skin.z - 1u;
+    let offset = cloth_offsets[base + binding.x].xyz * bitcast<f32>(binding.z)
+        + cloth_offsets[base + binding.y].xyz * bitcast<f32>(binding.w);
+    var moved = m;
+    moved[3] = m[3] + vec4f(offset, 0.0);
+    return moved;
+}
 
 struct VertexOut {
     @builtin(position) clip: vec4f,
@@ -391,12 +412,12 @@ fn vs_colored(in: VertexIn, color: ColorIn) -> VertexOut {
 
 @vertex
 fn vs_skinned(in: VertexIn, skin: SkinIn) -> VertexOut {
-    return shade_vertex(in, draw.world * skin_matrix(skin));
+    return shade_vertex(in, draw.world * with_cloth(skin_matrix(skin), in.vertex));
 }
 
 @vertex
 fn vs_skinned_extended(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn) -> VertexOut {
-    return shade_vertex(in, draw.world * (skin_matrix(skin) + secondary_skin_matrix(extra)));
+    return shade_vertex(in, draw.world * with_cloth(skin_matrix(skin) + secondary_skin_matrix(extra), in.vertex));
 }
 
 struct CenterIn {
@@ -476,7 +497,7 @@ fn vs_skinned_centers(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn, center
     let moved_center = (blended * vec4f(center.center, 1.0)).xyz;
     let t = moved_center - r * center.center;
     let model = mat4x4f(vec4f(r[0], 0.0), vec4f(r[1], 0.0), vec4f(r[2], 0.0), vec4f(t, 1.0));
-    return shade_vertex(in, draw.world * model);
+    return shade_vertex(in, draw.world * with_cloth(model, in.vertex));
 }
 
 fn outline_vertex(in: VertexIn, model: mat4x4f) -> VertexOut {
@@ -505,12 +526,12 @@ fn vs_outline(in: VertexIn) -> VertexOut {
 
 @vertex
 fn vs_outline_skinned(in: VertexIn, skin: SkinIn) -> VertexOut {
-    return outline_vertex(in, draw.world * skin_matrix(skin));
+    return outline_vertex(in, draw.world * with_cloth(skin_matrix(skin), in.vertex));
 }
 
 @vertex
 fn vs_outline_skinned_extended(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn) -> VertexOut {
-    return outline_vertex(in, draw.world * (skin_matrix(skin) + secondary_skin_matrix(extra)));
+    return outline_vertex(in, draw.world * with_cloth(skin_matrix(skin) + secondary_skin_matrix(extra), in.vertex));
 }
 
 @fragment
