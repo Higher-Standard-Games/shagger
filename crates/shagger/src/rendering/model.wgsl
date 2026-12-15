@@ -316,18 +316,55 @@ struct VertexIn {
     @builtin(vertex_index) vertex: u32,
 };
 
+// A cloth offset's turn (w): 0 for none, else a rotation vector (sine of
+// the angle along the axis) in 8 bits a component, as an exact integer:
+// x + 256 y + 65536 z, each component 128 + 127 times its value.
+fn cloth_turn(w: f32) -> vec3f {
+    let code = u32(max(w, 0.0));
+    if code == 0u {
+        return vec3f(0.0);
+    }
+    let q = vec3f(f32(code & 255u), f32((code >> 8u) & 255u), f32((code >> 16u) & 255u));
+    return (q - 128.0) / 127.0;
+}
+
 // A skinning matrix moved by the vertex's cloth offset, if the draw has
-// cloth.
-fn with_cloth(m: mat4x4f, vertex: u32) -> mat4x4f {
+// cloth, and turned about the moved vertex by the cloth's turn there, so
+// folds shade as they lie. `position` is the vertex in bind space.
+fn with_cloth(m: mat4x4f, vertex: u32, position: vec3f) -> mat4x4f {
     if draw.skin.z == 0u {
         return m;
     }
     let binding = cloth_bindings[draw.skin.w + vertex];
     let base = draw.skin.z - 1u;
-    let offset = cloth_offsets[base + binding.x].xyz * bitcast<f32>(binding.z)
-        + cloth_offsets[base + binding.y].xyz * bitcast<f32>(binding.w);
+    let a = cloth_offsets[base + binding.x];
+    let b = cloth_offsets[base + binding.y];
+    let wa = bitcast<f32>(binding.z);
+    let wb = bitcast<f32>(binding.w);
+    let offset = a.xyz * wa + b.xyz * wb;
+    let turn = cloth_turn(a.w) * wa + cloth_turn(b.w) * wb;
     var moved = m;
-    moved[3] = m[3] + vec4f(offset, 0.0);
+    let s = min(length(turn), 1.0);
+    if s > 1e-4 {
+        // Rodrigues: turn the matrix's axes by angle asin(s) about `axis`.
+        let axis = turn / length(turn);
+        let c = sqrt(1.0 - s * s);
+        let k = mat3x3f(
+            vec3f(0.0, axis.z, -axis.y),
+            vec3f(-axis.z, 0.0, axis.x),
+            vec3f(axis.y, -axis.x, 0.0),
+        );
+        let r = mat3x3f(vec3f(1.0, 0.0, 0.0), vec3f(0.0, 1.0, 0.0), vec3f(0.0, 0.0, 1.0))
+            + k * s + k * k * (1.0 - c);
+        let skinned = (m * vec4f(position, 1.0)).xyz;
+        let axes = r * mat3x3f(m[0].xyz, m[1].xyz, m[2].xyz);
+        moved[0] = vec4f(axes[0], m[0].w);
+        moved[1] = vec4f(axes[1], m[1].w);
+        moved[2] = vec4f(axes[2], m[2].w);
+        // Keep the vertex where skinning put it: turn about it.
+        moved[3] = vec4f(skinned - axes * position, m[3].w);
+    }
+    moved[3] = moved[3] + vec4f(offset, 0.0);
     return moved;
 }
 
@@ -412,12 +449,12 @@ fn vs_colored(in: VertexIn, color: ColorIn) -> VertexOut {
 
 @vertex
 fn vs_skinned(in: VertexIn, skin: SkinIn) -> VertexOut {
-    return shade_vertex(in, draw.world * with_cloth(skin_matrix(skin), in.vertex));
+    return shade_vertex(in, draw.world * with_cloth(skin_matrix(skin), in.vertex, in.position));
 }
 
 @vertex
 fn vs_skinned_extended(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn) -> VertexOut {
-    return shade_vertex(in, draw.world * with_cloth(skin_matrix(skin) + secondary_skin_matrix(extra), in.vertex));
+    return shade_vertex(in, draw.world * with_cloth(skin_matrix(skin) + secondary_skin_matrix(extra), in.vertex, in.position));
 }
 
 struct CenterIn {
@@ -497,7 +534,7 @@ fn vs_skinned_centers(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn, center
     let moved_center = (blended * vec4f(center.center, 1.0)).xyz;
     let t = moved_center - r * center.center;
     let model = mat4x4f(vec4f(r[0], 0.0), vec4f(r[1], 0.0), vec4f(r[2], 0.0), vec4f(t, 1.0));
-    return shade_vertex(in, draw.world * with_cloth(model, in.vertex));
+    return shade_vertex(in, draw.world * with_cloth(model, in.vertex, in.position));
 }
 
 fn outline_vertex(in: VertexIn, model: mat4x4f) -> VertexOut {
@@ -526,12 +563,12 @@ fn vs_outline(in: VertexIn) -> VertexOut {
 
 @vertex
 fn vs_outline_skinned(in: VertexIn, skin: SkinIn) -> VertexOut {
-    return outline_vertex(in, draw.world * with_cloth(skin_matrix(skin), in.vertex));
+    return outline_vertex(in, draw.world * with_cloth(skin_matrix(skin), in.vertex, in.position));
 }
 
 @vertex
 fn vs_outline_skinned_extended(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn) -> VertexOut {
-    return outline_vertex(in, draw.world * with_cloth(skin_matrix(skin) + secondary_skin_matrix(extra), in.vertex));
+    return outline_vertex(in, draw.world * with_cloth(skin_matrix(skin) + secondary_skin_matrix(extra), in.vertex, in.position));
 }
 
 @fragment

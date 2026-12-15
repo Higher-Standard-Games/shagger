@@ -553,11 +553,24 @@ pub struct ReflectionFill {
 /// Where a skinned draw finds its cloth offsets. Each vertex `v` of the
 /// primitive reads binding `bindings + v`: two offset indices (relative to
 /// `offsets`) and their two weights' bits. The two weighted offsets, in
-/// the skin's output space, are added to the skinned position.
+/// the skin's output space, are added to the skinned position. An
+/// offset's `w` may carry a turn, so that the vertex's normal follows a
+/// fold: 0 for none, else the exact integer `x + 256 y + 65536 z` of a
+/// rotation vector (the sine of the angle along the axis, in the skin's
+/// output space) quantised as `128 + round(127 v)` a component
+/// ([`encode_cloth_turn`]).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ClothDraw {
     pub offsets: u32,
     pub bindings: u32,
+}
+
+/// Packs a rotation vector (sine of the angle along the axis, length at
+/// most 1) into a cloth offset's `w`, as the model shader reads it.
+#[must_use]
+pub fn encode_cloth_turn(turn: [f32; 3]) -> f32 {
+    let q = turn.map(|v| (128. + (v.clamp(-1., 1.) * 127.).round()) as u32);
+    (q[0] + 256 * q[1] + 65536 * q[2]) as f32
 }
 
 impl ModelDraw {
@@ -3946,6 +3959,27 @@ fn skin_vertices(p: &ModelPrimitive) -> Option<Vec<SkinVertex>> {
 
 #[cfg(test)]
 mod tests {
+
+    #[test]
+    fn cloth_turns_pack_exactly_and_zero_means_none() {
+        // As `cloth_turn` in model.wgsl reads it.
+        let decode = |w: f32| {
+            let code = w as u32;
+            if code == 0 {
+                return [0.; 3];
+            }
+            [0, 8, 16].map(|shift| (((code >> shift) & 255) as f32 - 128.) / 127.)
+        };
+        let turn = [0.25, -0.5, 1.];
+        let w = encode_cloth_turn(turn);
+        assert_eq!(w, w.round(), "an exact integer");
+        assert!(w < 16_777_216., "within f32's exact integers");
+        for (got, want) in decode(w).iter().zip(turn) {
+            assert!((got - want).abs() < 0.5 / 127. + 1e-6);
+        }
+        assert_eq!(decode(0.), [0.; 3]);
+        assert_eq!(decode(encode_cloth_turn([0.; 3])), [0.; 3]);
+    }
     use super::*;
 
     #[test]
