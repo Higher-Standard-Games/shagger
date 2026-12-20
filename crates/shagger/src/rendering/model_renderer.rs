@@ -1160,6 +1160,7 @@ pub struct ModelRenderer {
     opaque_groups: Option<Vec<Group>>,
     /// Opaque colour slots in frame order, before the caller's per-pass filter.
     second_visible: Vec<usize>,
+    second_blended: Vec<PendingBlend>,
     second_prepared: bool,
     /// Opaque commands form the prefix of frame, including outline passes.
     opaque_count: usize,
@@ -1696,6 +1697,7 @@ impl ModelRenderer {
             frame_lights: Vec::new(),
             opaque_groups: None,
             second_visible: Vec::new(),
+            second_blended: Vec::new(),
             second_prepared: false,
             opaque_count: 0,
             blended_scratch: Vec::new(),
@@ -3364,6 +3366,7 @@ impl ModelRenderer {
         self.frame.clear();
         self.second_prepared = false;
         self.second_visible.clear();
+        self.second_blended.clear();
         self.frame_morphs.clear();
         self.blended_scratch.clear();
         let mut append = |source: usize, key| {
@@ -3737,8 +3740,9 @@ impl ModelRenderer {
     fn prepare_second_view(&mut self, gpu: &Gpu, view_proj: Mat4, eye: Vec3, mirror: Option<MirrorPlane>) {
         let frustum = Frustum::from_view_projection(view_proj);
         self.second_visible.clear();
+        self.second_blended.clear();
         self.second_prepared = true;
-        for (i, (draw, key)) in self.frame[..self.opaque_count].iter().enumerate() {
+        for (i, (draw, key)) in self.frame.iter().enumerate() {
             if key.pass != PassKind::Color {
                 continue;
             }
@@ -3748,9 +3752,24 @@ impl ModelRenderer {
             if (morph.is_some() && primitive.skin.is_some())
                 || draw_visible(&frustum, draw, bounds, primitive.skin.is_some())
             {
-                self.second_visible.push(i);
+                if i < self.opaque_count {
+                    self.second_visible.push(i);
+                } else {
+                    let center = morph.map_or(primitive.bounds_center, |_| (bounds.0 + bounds.1) * 0.5);
+                    self.second_blended.push(PendingBlend {
+                        source: i,
+                        key: *key,
+                        distance: draw.world.transform_point3(center).distance(eye),
+                        creation_order: primitive.creation_order,
+                    });
+                }
             }
         }
+        self.second_blended.sort_by(|a, b| {
+            b.distance
+                .total_cmp(&a.distance)
+                .then(a.creation_order.cmp(&b.creation_order))
+        });
         let mut globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
             eye: [eye.x, eye.y, eye.z, self.globals.eye[3]],
@@ -3809,6 +3828,19 @@ impl ModelRenderer {
             plane.reflect_point(eye),
             Some(plane),
         );
+    }
+
+    /// Record selected transparent colour draws after the second view's
+    /// opaque pass. Depth order and visibility use the second camera.
+    pub fn draw_blended_view(&self, pass: &mut wgpu::RenderPass<'_>, keep: &dyn Fn(&ModelDraw) -> bool) {
+        pass.set_bind_group(0, &self.view_bind_group, &[]);
+        let mut bound = Bound::default();
+        for item in &self.second_blended {
+            let i = item.source;
+            if keep(&self.frame[i].0) {
+                self.record(Encoder::Pass(pass), &mut bound, i..i + 1);
+            }
+        }
     }
 
     /// Records the opaque draws `keep` accepts through the second view,
