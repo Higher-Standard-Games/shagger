@@ -3766,7 +3766,9 @@ impl ModelRenderer {
             }
         }
         self.second_blended.sort_by(|a, b| {
-            b.distance.total_cmp(&a.distance).then(a.creation_order.cmp(&b.creation_order))
+            b.distance
+                .total_cmp(&a.distance)
+                .then(a.creation_order.cmp(&b.creation_order))
         });
         let mut globals = Globals {
             view_proj: view_proj.to_cols_array_2d(),
