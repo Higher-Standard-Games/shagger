@@ -13,6 +13,9 @@
 //! - the sun and its shadows, the sky's shading and the diorama pass's blur
 //!   and grade fade to one even light, so a surface shows its own colour.
 //!
+//! `FLAT_VILLAGE_TOWN_HALL=file.glb` stands a model where the box town hall
+//! is: one unit a metre, its origin on the ground, its front to glTF's -Z.
+//!
 //! It draws with the engine as it is. `FLAT_VILLAGE_VIDEO=1280x720` writes a
 //! scripted run to standard output instead of opening a window, as RGBA
 //! frames at [`VIDEO_RATE`] a second, for `ffmpeg -f rawvideo`.
@@ -58,6 +61,9 @@ const PITCH: f32 = 0.72;
 const NARROWEST: f32 = 0.004;
 /// The scripted run's frames a second.
 const VIDEO_RATE: u32 = 30;
+
+/// Where the town hall stands, x and z.
+const TOWN_HALL: (f32, f32) = (-19.0, 18.0);
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
@@ -382,7 +388,7 @@ fn place(x: f32, z: f32, turn: f32) -> Mat4 {
 
 /// Everything that stands still. North is +Z, east +X; the layout follows
 /// the Kurjankoski town plan round its roundabout.
-fn village() -> GltfModel {
+fn village(town_hall: bool) -> GltfModel {
     let mut b = ModelBuilder::new();
     b.cuboid([0.0, -1.0, 0.0], [900.0, 2.0, 900.0], paint(0x8fa468));
     let mut slab = |x: f32, z: f32, w: f32, d: f32, top: f32, color: u32| {
@@ -432,7 +438,15 @@ fn village() -> GltfModel {
     let cream = 0xe3d0a4;
     for (x, z, size, wall, roof, gable, turn) in [
         // Kunnantalo, Alko, Ruokakauppa, Kirpputori, Pubi.
-        (-19.0, 18.0, [9.0, 6.0, 5.0], 0xbcb6a6, [0x7d8385, 0x969a98], false, 0),
+        (
+            TOWN_HALL.0,
+            TOWN_HALL.1,
+            [9.0, 6.0, 5.0],
+            0xbcb6a6,
+            [0x7d8385, 0x969a98],
+            false,
+            0,
+        ),
         (-31.0, 18.0, [7.0, 5.0, 3.4], 0xd8a94e, slate, false, 0),
         (-39.5, 18.0, [8.0, 5.5, 3.6], cream, rust, false, 0),
         (-48.0, -10.0, [7.5, 5.0, 3.0], red, slate, true, 2),
@@ -453,7 +467,9 @@ fn village() -> GltfModel {
         (63.0, -20.0, [10.0, 7.0, 5.0], cream, slate, false, 0),
         (-17.0, -43.0, [8.0, 5.0, 3.6], 0xd8a94e, rust, true, 0),
     ] {
-        b.append(&house(size, wall, roof, gable), place(x, z, turn as f32 * FRAC_PI_2));
+        if town_hall || (x, z) != TOWN_HALL {
+            b.append(&house(size, wall, roof, gable), place(x, z, turn as f32 * FRAC_PI_2));
+        }
     }
     for (x, z, turn, color) in [
         (-26.0, 11.8, 0.1, 0x9c3b32),
@@ -523,6 +539,8 @@ struct Scene {
     models: ModelRenderer,
     village: ModelHandle,
     leg: ModelHandle,
+    /// The town hall's own model, when one is given.
+    town_hall: Option<ModelHandle>,
     walkers: Vec<Walker>,
     hdr: HdrTarget,
     diorama: DioramaPostProcess,
@@ -532,11 +550,13 @@ struct Scene {
 }
 
 impl Scene {
-    fn new(gpu: &Gpu, format: wgpu::TextureFormat) -> Self {
+    fn new(gpu: &Gpu, format: wgpu::TextureFormat, town_hall: Option<&GltfModel>) -> Self {
         let mut models = ModelRenderer::new(gpu, HDR_FORMAT);
+        models.set_packed_occlusion(true);
         let mut upload = |model: &GltfModel| models.upload(gpu, model, |_| ModelMaterialMode::Lit);
-        let village = upload(&village());
+        let village = upload(&village(town_hall.is_none()));
         let leg = upload(&leg().build("leg"));
+        let town_hall = town_hall.map(&mut upload);
         let bodies = [
             (0xc8503c, 0x2f7f86, 0xf0c19c),
             (0x2f7f86, 0xe0a23a, 0xc98f68),
@@ -579,6 +599,7 @@ impl Scene {
             models,
             village,
             leg,
+            town_hall,
             walkers,
             hdr: HdrTarget::new(gpu, 1, 1),
             diorama,
@@ -596,6 +617,16 @@ impl Scene {
             draws.extend((0..self.models.primitive_count(model)).map(|i| ModelDraw::new(model, i, sink * world)));
         };
         add(self.village, Mat4::IDENTITY);
+        if let Some(model) = self.town_hall {
+            // glTF is right-handed and the engine left-handed: mirrored in
+            // x, as Babylon's `__root__` does, the front stays to -Z. A
+            // quarter larger and a step back suits the big-headed figures.
+            let size = Vec3::new(-1.25, 1.25, 1.25);
+            add(
+                model,
+                place(TOWN_HALL.0 - 0.5, TOWN_HALL.1 + 1.6, 0.0) * Mat4::from_scale(size),
+            );
+        }
         for walker in &self.walkers {
             let (position, facing) = walker.at(time);
             let step = (time * walker.speed * 2.6 + walker.offset).sin();
@@ -675,7 +706,21 @@ const START: Look = Look {
     reach: 15.0,
 };
 
+/// The first look: closer, at the town hall, when it has its own model.
+fn first_look(town_hall: bool) -> Look {
+    if town_hall {
+        Look {
+            target: Vec3::new(TOWN_HALL.0, 1.0, TOWN_HALL.1 - 1.5),
+            yaw: -0.75,
+            reach: 9.5,
+        }
+    } else {
+        START
+    }
+}
+
 struct Village {
+    town_hall: Option<GltfModel>,
     scene: Option<Scene>,
     look: Look,
     time: f32,
@@ -687,7 +732,7 @@ struct Village {
 
 impl HostApp for Village {
     fn ready(&mut self, gpu: &Gpu, _window: &Arc<Window>, format: wgpu::TextureFormat) {
-        self.scene = Some(Scene::new(gpu, format));
+        self.scene = Some(Scene::new(gpu, format, self.town_hall.as_ref()));
     }
 
     fn window_event(&mut self, _window: &Window, event: &WindowEvent) {
@@ -749,7 +794,7 @@ impl HostApp for Village {
 /// side, and the map again from there. Seconds and the blend to go to.
 const SCRIPT: [(f32, f32); 5] = [(2.0, 0.0), (3.6, 1.0), (3.6, 0.0), (3.2, 1.0), (1.8, 0.0)];
 
-fn scripted(time: f32) -> (Look, f32) {
+fn scripted(mut look: Look, time: f32) -> (Look, f32) {
     let mut start = 0.0;
     let mut from = 0.0;
     let mut blend = 0.0;
@@ -760,14 +805,13 @@ fn scripted(time: f32) -> (Look, f32) {
         start += length;
         from = to;
     }
-    let mut look = START;
     look.yaw += time * 0.09;
     (look, blend)
 }
 
 /// Writes the scripted run's frames, or only those named in
 /// `FLAT_VILLAGE_FRAMES` (numbers with commas).
-fn film(size: &str) -> Result<(), String> {
+fn film(size: &str, town_hall: Option<&GltfModel>) -> Result<(), String> {
     let (w, h) = size
         .split_once('x')
         .ok_or("FLAT_VILLAGE_VIDEO takes a size, such as 1280x720")?;
@@ -782,11 +826,11 @@ fn film(size: &str) -> Result<(), String> {
     };
     let gpu = Gpu::headless().map_err(|e| e.to_string())?;
     eprintln!("flat_village: {}, {} frames", gpu.describe(), frames.len());
-    let mut scene = Scene::new(&gpu, OFFSCREEN_FORMAT);
+    let mut scene = Scene::new(&gpu, OFFSCREEN_FORMAT, town_hall);
     let mut out = std::io::stdout().lock();
     for frame in frames {
         let time = frame as f32 / VIDEO_RATE as f32;
-        let (look, blend) = scripted(time);
+        let (look, blend) = scripted(first_look(town_hall.is_some()), time);
         let color = output_texture(&gpu, size.0, size.1);
         let view = color.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu
@@ -799,26 +843,41 @@ fn film(size: &str) -> Result<(), String> {
     Ok(())
 }
 
-fn main() {
-    let done = match std::env::var("FLAT_VILLAGE_VIDEO") {
-        Ok(size) => film(&size),
-        Err(_) => host::run(
-            HostConfig {
-                title: "Flat village: Space switches between 3D and the map".into(),
-                ..HostConfig::default()
-            },
-            Village {
-                scene: None,
-                look: START,
-                time: 0.0,
-                blend: 0.0,
-                map: false,
-                drag: None,
-                closed: false,
-            },
-        ),
+/// `FLAT_VILLAGE_TOWN_HALL`'s model.
+fn town_hall() -> Result<Option<GltfModel>, String> {
+    let Ok(path) = std::env::var("FLAT_VILLAGE_TOWN_HALL") else {
+        return Ok(None);
     };
-    if let Err(e) = done {
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
+    let model = GltfModel::from_glb(&bytes).map_err(|e| format!("{path}: {e}"))?;
+    Ok(Some(model))
+}
+
+fn run() -> Result<(), String> {
+    let town_hall = town_hall()?;
+    if let Ok(size) = std::env::var("FLAT_VILLAGE_VIDEO") {
+        return film(&size, town_hall.as_ref());
+    }
+    host::run(
+        HostConfig {
+            title: "Flat village: Space switches between 3D and the map".into(),
+            ..HostConfig::default()
+        },
+        Village {
+            look: first_look(town_hall.is_some()),
+            town_hall,
+            scene: None,
+            time: 0.0,
+            blend: 0.0,
+            map: false,
+            drag: None,
+            closed: false,
+        },
+    )
+}
+
+fn main() {
+    if let Err(e) = run() {
         eprintln!("flat_village: {e}");
         std::process::exit(1);
     }
