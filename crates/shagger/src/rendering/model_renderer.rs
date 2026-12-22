@@ -731,6 +731,19 @@ struct PipelineKey {
     pass: PassKind,
 }
 
+impl PipelineKey {
+    /// Whether its depth can be known ahead of its colour: nothing discards
+    /// (as eyes do, which are skinned) or draws over what is nearer.
+    fn has_depth_pass(&self) -> bool {
+        self.pass == PassKind::Color
+            && self.blend == BlendKind::Opaque
+            && self.depth_write
+            && !self.depth_always
+            && !self.standard
+            && !self.skinned
+    }
+}
+
 /// The pipelines one draw of `material` takes, in draw order: an opaque
 /// outlined mesh draws its outline colour, itself, then the outline into
 /// depth; a blended mesh with separate culling draws its back faces first.
@@ -878,6 +891,8 @@ enum Encoder<'p, 'a, 'e> {
 /// What a pass has bound, so a run of draws sets each once.
 #[derive(Default)]
 struct Bound {
+    /// Depth alone, for [`ModelRenderer::draw_opaque_depth`].
+    depth: bool,
     pipeline: Option<PipelineKey>,
     /// Model and material index.
     material: Option<(usize, usize)>,
@@ -1074,6 +1089,8 @@ pub struct ModelRenderer {
     layout: wgpu::PipelineLayout,
     material_layout: wgpu::BindGroupLayout,
     pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
+    /// The same, for [`ModelRenderer::draw_opaque_depth`].
+    depth_pipelines: HashMap<PipelineKey, wgpu::RenderPipeline>,
     globals_buffer: wgpu::Buffer,
     globals_layout: wgpu::BindGroupLayout,
     globals_bind_group: wgpu::BindGroup,
@@ -1644,6 +1661,7 @@ impl ModelRenderer {
             layout,
             material_layout,
             pipelines: HashMap::new(),
+            depth_pipelines: HashMap::new(),
             globals_buffer,
             globals_layout,
             globals_bind_group,
@@ -3075,7 +3093,7 @@ impl ModelRenderer {
                 Some(centers_layout),
             ]
         };
-        let pipeline = gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        let make = |depth: bool| gpu.device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
             label: Some("model"),
             layout: Some(&self.layout),
             vertex: wgpu::VertexState {
@@ -3144,15 +3162,21 @@ impl ModelRenderer {
                 } else {
                     &self.shader
                 },
-                entry_point: Some(if outline { "fs_outline" } else { "fs_main" }),
+                entry_point: Some(if depth {
+                    "fs_depth"
+                } else if outline {
+                    "fs_outline"
+                } else {
+                    "fs_main"
+                }),
                 compilation_options: wgpu::PipelineCompilationOptions {
-                    constants: &constants[..if key.standard && !outline { 3 } else { 2 }],
+                    constants: &constants[..if depth { 0 } else if key.standard && !outline { 3 } else { 2 }],
                     ..Default::default()
                 },
                 targets: &[Some(wgpu::ColorTargetState {
                     format: self.color_format,
                     blend,
-                    write_mask: if key.pass == PassKind::OutlineDepth {
+                    write_mask: if depth || key.pass == PassKind::OutlineDepth {
                         wgpu::ColorWrites::empty()
                     } else {
                         wgpu::ColorWrites::ALL
@@ -3162,6 +3186,10 @@ impl ModelRenderer {
             multiview_mask: None,
             cache: None,
         });
+        let pipeline = make(false);
+        if key.has_depth_pass() {
+            self.depth_pipelines.insert(key, make(true));
+        }
         self.pipelines.insert(key, pipeline);
     }
 
@@ -3712,6 +3740,19 @@ impl ModelRenderer {
         }
     }
 
+    /// Records the depth of this frame's opaque unskinned draws, so that
+    /// `draw_opaque`, called next in the same pass, shades only what stays
+    /// visible. Worth it where shading costs more than the triangles.
+    pub fn draw_opaque_depth(&self, pass: &mut wgpu::RenderPass<'_>) {
+        pass.set_bind_group(0, &self.globals_bind_group, &[]);
+        let mut bound = Bound { depth: true, ..Bound::default() };
+        for run in self.main_runs(true) {
+            if self.frame[run.start].1.has_depth_pass() {
+                self.record(Encoder::Pass(pass), &mut bound, run);
+            }
+        }
+    }
+
     /// Records this frame's blended draws.
     pub fn draw_blended(&self, pass: &mut wgpu::RenderPass<'_>) {
         self.draw_range(pass, false);
@@ -3879,7 +3920,11 @@ impl ModelRenderer {
         let model = &self.models[draw.model.0];
         let primitive = &model.primitives[draw.primitive];
         if bound.pipeline != Some(*key) {
-            emit!(set_pipeline(&self.pipelines[key]));
+            emit!(set_pipeline(if bound.depth {
+                &self.depth_pipelines[key]
+            } else {
+                &self.pipelines[key]
+            }));
             bound.pipeline = Some(*key);
             if key.instanced {
                 emit!(set_vertex_buffer(1, self.draw_buffer.slice(..)));

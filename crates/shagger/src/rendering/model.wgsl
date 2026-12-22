@@ -369,7 +369,8 @@ fn with_cloth(m: mat4x4f, vertex: u32, position: vec3f) -> mat4x4f {
 }
 
 struct VertexOut {
-    @builtin(position) clip: vec4f,
+    // Invariant: the depth pass and the colour pass must agree to the bit.
+    @invariant @builtin(position) clip: vec4f,
     @location(0) world_position: vec3f,
     @location(1) normal: vec3f,
     @location(2) uv: vec2f,
@@ -569,6 +570,18 @@ fn vs_outline_skinned(in: VertexIn, skin: SkinIn) -> VertexOut {
 @vertex
 fn vs_outline_skinned_extended(in: VertexIn, skin: SkinIn, extra: SecondarySkinIn) -> VertexOut {
     return outline_vertex(in, draw.world * with_cloth(skin_matrix(skin) + secondary_skin_matrix(extra), in.vertex, in.position));
+}
+
+// 1 where `p` is inside a dynamic light's range, else 0.
+fn light_reaches(light: vec4f, p: vec3f) -> u32 {
+    let offset = light.xyz - p;
+    return select(0u, 1u, dot(offset, offset) < light.w * light.w);
+}
+
+// `draw_opaque_depth`: the depth is all that is kept.
+@fragment
+fn fs_depth() -> @location(0) vec4f {
+    return vec4f(0.0);
 }
 
 @fragment
@@ -945,7 +958,26 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // The cluster's point lights: physical (inverse square) falloff,
         // inside the range the cluster culls them to. Only those whose range
         // touches the draw's box are looked at.
-        for (var near = draw.skin.y; near != 0u; near &= near - 1u) {
+        // Constant indices: looking lights up one by one costs more than the
+        // lights that reach here do.
+        var reach = 0u;
+        reach |= light_reaches(globals.dynamic.lights[0u], in.world_position) << 0u;
+        reach |= light_reaches(globals.dynamic.lights[3u], in.world_position) << 1u;
+        reach |= light_reaches(globals.dynamic.lights[6u], in.world_position) << 2u;
+        reach |= light_reaches(globals.dynamic.lights[9u], in.world_position) << 3u;
+        reach |= light_reaches(globals.dynamic.lights[12u], in.world_position) << 4u;
+        reach |= light_reaches(globals.dynamic.lights[15u], in.world_position) << 5u;
+        reach |= light_reaches(globals.dynamic.lights[18u], in.world_position) << 6u;
+        reach |= light_reaches(globals.dynamic.lights[21u], in.world_position) << 7u;
+        reach |= light_reaches(globals.dynamic.lights[24u], in.world_position) << 8u;
+        reach |= light_reaches(globals.dynamic.lights[27u], in.world_position) << 9u;
+        reach |= light_reaches(globals.dynamic.lights[30u], in.world_position) << 10u;
+        reach |= light_reaches(globals.dynamic.lights[33u], in.world_position) << 11u;
+        reach |= light_reaches(globals.dynamic.lights[36u], in.world_position) << 12u;
+        reach |= light_reaches(globals.dynamic.lights[39u], in.world_position) << 13u;
+        reach |= light_reaches(globals.dynamic.lights[42u], in.world_position) << 14u;
+        reach |= light_reaches(globals.dynamic.lights[45u], in.world_position) << 15u;
+        for (var near = draw.skin.y & reach; near != 0u; near &= near - 1u) {
             let i = firstTrailingBit(near);
             let data = globals.dynamic.lights[3u * i];
             let offset = data.xyz - in.world_position;
