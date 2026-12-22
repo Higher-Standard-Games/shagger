@@ -163,14 +163,28 @@ impl Gpu {
                 eprintln!("gpu: {n} errors so far; the latest: {e}");
             }
         }));
-        Ok(Self {
+        Ok(Self::from_device(instance, adapter, device, queue))
+    }
+
+    /// The device of a program that has one already, so that what is drawn
+    /// here can go into its frames. Its limits are to be no less than
+    /// `wgpu::Limits::default()`, and errors go where the program sends them.
+    /// Not SHAG's.
+    #[must_use]
+    pub fn from_device(
+        instance: wgpu::Instance,
+        adapter: wgpu::Adapter,
+        device: wgpu::Device,
+        queue: wgpu::Queue,
+    ) -> Self {
+        Self {
             instance,
             adapter,
             device,
             queue,
             extensions: std::sync::Mutex::new(Vec::new()),
             serial: NEXT_SERIAL.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
-        })
+        }
     }
 
     /// Tells this device from every other the process has made. wgpu's own
