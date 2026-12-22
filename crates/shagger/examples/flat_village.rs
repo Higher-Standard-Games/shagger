@@ -15,10 +15,13 @@
 //!
 //! `FLAT_VILLAGE_TOWN_HALL=file.glb` stands a model where the box town hall
 //! is: one unit a metre, its origin on the ground, its front to glTF's -Z.
+//! Several files with `;` between them are its levels of detail, the finest
+//! first, switched by how wide it is on the screen ([`LEVEL_WIDTHS`]).
 //!
 //! It draws with the engine as it is. `FLAT_VILLAGE_VIDEO=1280x720` writes a
 //! scripted run to standard output instead of opening a window, as RGBA
 //! frames at [`VIDEO_RATE`] a second, for `ffmpeg -f rawvideo`.
+//! `FLAT_VILLAGE_ZOOM=1` films a run that zooms out and in instead.
 
 use std::collections::HashMap;
 use std::f32::consts::{FRAC_PI_2, PI, TAU};
@@ -64,6 +67,25 @@ const VIDEO_RATE: u32 = 30;
 
 /// Where the town hall stands, x and z.
 const TOWN_HALL: (f32, f32) = (-19.0, 18.0);
+/// How much larger than its file its own model stands: it suits the
+/// big-headed figures.
+const TOWN_HALL_SIZE: f32 = 1.25;
+/// The model's width in its file.
+const TOWN_HALL_WIDTH: f32 = 9.0;
+/// The widths on the screen, in pixels, at which the second and the third
+/// level of detail take over.
+const LEVEL_WIDTHS: [f32; 2] = [250.0, 100.0];
+/// How much wider it has to get before a finer level comes back, so a zoom
+/// resting on a border does not flicker.
+const LEVEL_SLACK: f32 = 1.1;
+
+/// The level of detail for a town hall `width` pixels wide, of `count`,
+/// when the last frame drew `last`.
+fn level(width: f32, last: usize, count: usize) -> usize {
+    let coarser = |slack: f32| LEVEL_WIDTHS.iter().filter(|&&w| width < w * slack).count();
+    last.clamp(coarser(1.0), coarser(LEVEL_SLACK))
+        .min(count.saturating_sub(1))
+}
 
 fn smoothstep(a: f32, b: f32, x: f32) -> f32 {
     let t = ((x - a) / (b - a)).clamp(0.0, 1.0);
@@ -95,6 +117,8 @@ struct View {
     camera: Camera,
     /// From the camera to the target.
     distance: f32,
+    /// Half the picture's height at the target, engine units.
+    reach: f32,
     view_proj: Mat4,
 }
 
@@ -135,6 +159,7 @@ impl View {
             view_proj: projection * camera.view(),
             camera,
             distance,
+            reach,
         }
     }
 }
@@ -539,8 +564,10 @@ struct Scene {
     models: ModelRenderer,
     village: ModelHandle,
     leg: ModelHandle,
-    /// The town hall's own model, when one is given.
-    town_hall: Option<ModelHandle>,
+    /// The town hall's own model by level of detail, when one is given, and
+    /// the level drawn last.
+    town_hall: Vec<ModelHandle>,
+    level: usize,
     walkers: Vec<Walker>,
     hdr: HdrTarget,
     diorama: DioramaPostProcess,
@@ -550,13 +577,13 @@ struct Scene {
 }
 
 impl Scene {
-    fn new(gpu: &Gpu, format: wgpu::TextureFormat, town_hall: Option<&GltfModel>) -> Self {
+    fn new(gpu: &Gpu, format: wgpu::TextureFormat, town_hall: &[GltfModel]) -> Self {
         let mut models = ModelRenderer::new(gpu, HDR_FORMAT);
         models.set_packed_occlusion(true);
         let mut upload = |model: &GltfModel| models.upload(gpu, model, |_| ModelMaterialMode::Lit);
-        let village = upload(&village(town_hall.is_none()));
+        let village = upload(&village(town_hall.is_empty()));
         let leg = upload(&leg().build("leg"));
-        let town_hall = town_hall.map(&mut upload);
+        let town_hall = town_hall.iter().map(&mut upload).collect();
         let bodies = [
             (0xc8503c, 0x2f7f86, 0xf0c19c),
             (0x2f7f86, 0xe0a23a, 0xc98f68),
@@ -600,6 +627,7 @@ impl Scene {
             village,
             leg,
             town_hall,
+            level: 0,
             walkers,
             hdr: HdrTarget::new(gpu, 1, 1),
             diorama,
@@ -617,11 +645,10 @@ impl Scene {
             draws.extend((0..self.models.primitive_count(model)).map(|i| ModelDraw::new(model, i, sink * world)));
         };
         add(self.village, Mat4::IDENTITY);
-        if let Some(model) = self.town_hall {
+        if let Some(&model) = self.town_hall.get(self.level) {
             // glTF is right-handed and the engine left-handed: mirrored in
-            // x, as Babylon's `__root__` does, the front stays to -Z. A
-            // quarter larger and a step back suits the big-headed figures.
-            let size = Vec3::new(-1.25, 1.25, 1.25);
+            // x, as Babylon's `__root__` does, the front stays to -Z.
+            let size = Vec3::new(-TOWN_HALL_SIZE, TOWN_HALL_SIZE, TOWN_HALL_SIZE);
             add(
                 model,
                 place(TOWN_HALL.0 - 0.5, TOWN_HALL.1 + 1.6, 0.0) * Mat4::from_scale(size),
@@ -671,6 +698,8 @@ impl Scene {
             self.shadowed = shadowed;
         }
         self.models.set_lights(lights(flat));
+        let width = TOWN_HALL_WIDTH * TOWN_HALL_SIZE * SCALE * size.1 as f32 / (2.0 * view.reach);
+        self.level = level(width, self.level, self.town_hall.len());
         let draws = self.draws(time, mix(1.0, FLAT_HEIGHT, sunk));
         self.models
             .prepare(gpu, view.view_proj, view.camera.position, &draws, &[]);
@@ -720,7 +749,7 @@ fn first_look(town_hall: bool) -> Look {
 }
 
 struct Village {
-    town_hall: Option<GltfModel>,
+    town_hall: Vec<GltfModel>,
     scene: Option<Scene>,
     look: Look,
     time: f32,
@@ -732,7 +761,7 @@ struct Village {
 
 impl HostApp for Village {
     fn ready(&mut self, gpu: &Gpu, _window: &Arc<Window>, format: wgpu::TextureFormat) {
-        self.scene = Some(Scene::new(gpu, format, self.town_hall.as_ref()));
+        self.scene = Some(Scene::new(gpu, format, &self.town_hall));
     }
 
     fn window_event(&mut self, _window: &Window, event: &WindowEvent) {
@@ -793,34 +822,50 @@ impl HostApp for Village {
 /// The scripted run: the miniature, the map, the miniature from another
 /// side, and the map again from there. Seconds and the blend to go to.
 const SCRIPT: [(f32, f32); 5] = [(2.0, 0.0), (3.6, 1.0), (3.6, 0.0), (3.2, 1.0), (1.8, 0.0)];
+/// The zoom's run: out and in as a miniature, then as a map.
+const ZOOM_SCRIPT: [(f32, f32); 3] = [(9.0, 0.0), (9.0, 1.0), (1.8, 0.0)];
+/// How far the zoom's run goes out.
+const ZOOM_OUT: f32 = 5.0;
 
-fn scripted(mut look: Look, time: f32) -> (Look, f32) {
+fn script(zoom: bool) -> &'static [(f32, f32)] {
+    if zoom { &ZOOM_SCRIPT } else { &SCRIPT }
+}
+
+fn scripted(mut look: Look, time: f32, zoom: bool) -> (Look, f32) {
     let mut start = 0.0;
     let mut from = 0.0;
     let mut blend = 0.0;
-    for (length, to) in SCRIPT {
+    for &(length, to) in script(zoom) {
         if time >= start {
             blend = mix(from, to, ((time - start) / SWITCH_SECONDS).clamp(0.0, 1.0));
         }
         start += length;
         from = to;
     }
-    look.yaw += time * 0.09;
+    if zoom {
+        // Out over three seconds, a rest, and in again, once in each view.
+        let t = time % ZOOM_SCRIPT[0].0;
+        let out = smoothstep(1.5, 4.5, t) - smoothstep(5.5, 8.5, t);
+        look.reach *= ZOOM_OUT.powf(out);
+    } else {
+        look.yaw += time * 0.09;
+    }
     (look, blend)
 }
 
 /// Writes the scripted run's frames, or only those named in
 /// `FLAT_VILLAGE_FRAMES` (numbers with commas).
-fn film(size: &str, town_hall: Option<&GltfModel>) -> Result<(), String> {
+fn film(size: &str, town_hall: &[GltfModel]) -> Result<(), String> {
     let (w, h) = size
         .split_once('x')
         .ok_or("FLAT_VILLAGE_VIDEO takes a size, such as 1280x720")?;
     let number = |s: &str| s.parse::<u32>().map_err(|e| format!("{s}: {e}"));
     let size = (number(w)?, number(h)?);
+    let zoom = std::env::var("FLAT_VILLAGE_ZOOM").is_ok();
     let frames: Vec<u32> = match std::env::var("FLAT_VILLAGE_FRAMES") {
         Ok(list) => list.split(',').map(number).collect::<Result<_, _>>()?,
         Err(_) => {
-            let seconds: f32 = SCRIPT.iter().map(|s| s.0).sum();
+            let seconds: f32 = script(zoom).iter().map(|s| s.0).sum();
             (0..(seconds * VIDEO_RATE as f32) as u32).collect()
         }
     };
@@ -830,7 +875,7 @@ fn film(size: &str, town_hall: Option<&GltfModel>) -> Result<(), String> {
     let mut out = std::io::stdout().lock();
     for frame in frames {
         let time = frame as f32 / VIDEO_RATE as f32;
-        let (look, blend) = scripted(first_look(town_hall.is_some()), time);
+        let (look, blend) = scripted(first_look(!town_hall.is_empty()), time, zoom);
         let color = output_texture(&gpu, size.0, size.1);
         let view = color.create_view(&wgpu::TextureViewDescriptor::default());
         let mut encoder = gpu
@@ -843,20 +888,20 @@ fn film(size: &str, town_hall: Option<&GltfModel>) -> Result<(), String> {
     Ok(())
 }
 
-/// `FLAT_VILLAGE_TOWN_HALL`'s model.
-fn town_hall() -> Result<Option<GltfModel>, String> {
-    let Ok(path) = std::env::var("FLAT_VILLAGE_TOWN_HALL") else {
-        return Ok(None);
+/// `FLAT_VILLAGE_TOWN_HALL`'s models.
+fn town_hall() -> Result<Vec<GltfModel>, String> {
+    let paths = std::env::var("FLAT_VILLAGE_TOWN_HALL").unwrap_or_default();
+    let load = |path: &str| {
+        let bytes = std::fs::read(path).map_err(|e| format!("{path}: {e}"))?;
+        GltfModel::from_glb(&bytes).map_err(|e| format!("{path}: {e}"))
     };
-    let bytes = std::fs::read(&path).map_err(|e| format!("{path}: {e}"))?;
-    let model = GltfModel::from_glb(&bytes).map_err(|e| format!("{path}: {e}"))?;
-    Ok(Some(model))
+    paths.split(';').filter(|p| !p.is_empty()).map(load).collect()
 }
 
 fn run() -> Result<(), String> {
     let town_hall = town_hall()?;
     if let Ok(size) = std::env::var("FLAT_VILLAGE_VIDEO") {
-        return film(&size, town_hall.as_ref());
+        return film(&size, &town_hall);
     }
     host::run(
         HostConfig {
@@ -864,7 +909,7 @@ fn run() -> Result<(), String> {
             ..HostConfig::default()
         },
         Village {
-            look: first_look(town_hall.is_some()),
+            look: first_look(!town_hall.is_empty()),
             town_hall,
             scene: None,
             time: 0.0,
