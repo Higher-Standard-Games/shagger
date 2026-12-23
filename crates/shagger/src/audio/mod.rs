@@ -14,5 +14,6 @@ pub mod mixer;
 pub mod music;
 pub mod retro_ambience;
 pub mod retro_sfx;
+pub mod reverb;
 pub mod spatial;
 pub mod synth;

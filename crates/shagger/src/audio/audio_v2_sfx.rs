@@ -22,7 +22,8 @@ use glam::DVec3;
 use crate::audio::decode::{SoundBuffer, decode_sound};
 use crate::audio::device::DeviceOutput;
 use crate::audio::loop_overlap::{LoopShape, shape_loop};
-use crate::audio::mixer::{Command, Mixer, Play, Route, SfxChannel, Spatial, VoiceId};
+use crate::audio::mixer::{Command, Mixer, Play, Route, SfxChannel, Spatial, StreamPlay, VoiceId, VoiceTone};
+use crate::audio::reverb::Room;
 use crate::audio::spatial::Listener;
 
 /// `Attenuation`: Quake's attenuation classes, as the inverse model's
@@ -89,17 +90,21 @@ struct Device {
 fn must_arrive(command: &Command) -> bool {
     !matches!(
         command,
-        Command::Play(Play { looped: false, .. }) | Command::SetListener(_)
+        Command::Play(Play { looped: false, .. })
+            | Command::PlayToned(Play { looped: false, .. }, _)
+            | Command::SetListener(_)
     )
 }
 
 impl Device {
     fn hold(&mut self, command: Command) {
         let voice = |c: &Command| match c {
-            Command::Play(p) => Some(p.id),
+            Command::Play(p) | Command::PlayToned(p, _) => Some(p.id),
+            Command::PlayStreamAt(p) => Some(p.id),
             Command::PlayStream { id, .. }
             | Command::Stop(id)
             | Command::SetVoiceVolume(id, _)
+            | Command::SetVoiceTone(id, _)
             | Command::SetVoicePosition(id, _) => Some(*id),
             _ => None,
         };
@@ -125,7 +130,21 @@ impl Device {
                     return;
                 }
             }
-            Command::SetSfxGain(_) | Command::SetMusicGain(_) | Command::SetChannelGain(..) => {
+            Command::SetVoiceTone(id, _) => {
+                if let Some(at) = self
+                    .pending
+                    .iter()
+                    .position(|c| matches!(c, Command::SetVoiceTone(other, _) if other == id))
+                {
+                    self.pending[at] = command;
+                    return;
+                }
+            }
+            Command::SetSfxGain(_)
+            | Command::SetMusicGain(_)
+            | Command::SetChannelGain(..)
+            | Command::SetRoom(_)
+            | Command::SetLimiter(_) => {
                 let same = |c: &Command| match (c, &command) {
                     (Command::SetChannelGain(a, _), Command::SetChannelGain(b, _)) => a == b,
                     _ => std::mem::discriminant(c) == std::mem::discriminant(&command),
@@ -138,10 +157,16 @@ impl Device {
             // A voice stopped before it reached the mixer never plays: both go.
             Command::Stop(id) => {
                 let id = *id;
-                let started = self
-                    .pending
-                    .iter()
-                    .any(|c| matches!(c, Command::Play(_) | Command::PlayStream { .. }) && voice(c) == Some(id));
+                let started = self.pending.iter().any(|c| {
+                    let starts = matches!(
+                        c,
+                        Command::Play(_)
+                            | Command::PlayToned(..)
+                            | Command::PlayStream { .. }
+                            | Command::PlayStreamAt(_)
+                    );
+                    starts && voice(c) == Some(id)
+                });
                 if started {
                     self.pending.retain(|c| voice(c) != Some(id));
                     return;
@@ -210,6 +235,10 @@ pub struct AudioV2Sfx {
     channel_volumes: [f32; 4],
     volume: f32,
     muted: bool,
+    /// The music bus, the room and the limiter, once anybody set them.
+    music_volume: Option<f32>,
+    room: Option<Room>,
+    limiter: bool,
     /// Loops with the volume each was started at.
     loops: HashMap<VoiceId, f32>,
     loops_muted: bool,
@@ -321,6 +350,9 @@ impl AudioV2Sfx {
                     for channel in SfxChannel::ALL {
                         state.push(Command::SetChannelGain(channel, self.channel_volumes[channel as usize]));
                     }
+                    state.extend(self.music_volume.map(Command::SetMusicGain));
+                    state.extend(self.room.map(Command::SetRoom));
+                    state.extend(self.limiter.then_some(Command::SetLimiter(true)));
                     for command in state.into_iter().rev() {
                         device.pending.push_front(command);
                     }
@@ -350,6 +382,9 @@ impl AudioV2Sfx {
             channel_volumes: [1.0; 4],
             volume: 1.0,
             muted: false,
+            music_volume: None,
+            room: None,
+            limiter: false,
             loops: HashMap::new(),
             loops_muted: false,
             next_id: 0,
@@ -459,6 +494,12 @@ impl AudioV2Sfx {
             }
         }
         self.buffers.len()
+    }
+
+    /// Takes a sound that was decoded elsewhere, on another thread say, at
+    /// [`Self::sample_rate`].
+    pub fn insert(&mut self, path: &str, buffer: SoundBuffer) {
+        self.buffers.insert(normalize_path(path), Arc::new(buffer));
     }
 
     /// A loaded sound's length in seconds.
@@ -617,6 +658,88 @@ impl AudioV2Sfx {
         id
     }
 
+    /// Starts a stream on any bus, placed at `spatial` if it is somewhere:
+    /// a voice line, or music from a loudspeaker.
+    pub fn play_stream_at(
+        &mut self,
+        samples: rtrb::Consumer<f32>,
+        route: Route,
+        volume: f32,
+        spatial: Option<Spatial>,
+        tone: VoiceTone,
+    ) -> VoiceId {
+        let id = self.next_id();
+        self.send(Command::PlayStreamAt(StreamPlay {
+            id,
+            samples,
+            route,
+            volume,
+            spatial,
+            tone,
+        }));
+        id
+    }
+
+    /// Plays a loaded sound with a tone, placed or not, once or until
+    /// [`Self::stop_voice`]. Unlike the other loops, `set_loops_muted` does
+    /// not reach it.
+    pub fn play_toned(
+        &mut self,
+        path: &str,
+        position: Option<DVec3>,
+        options: &SfxPlayOptions,
+        looped: bool,
+        tone: VoiceTone,
+    ) -> Option<VoiceId> {
+        let buffer = self.buffers.get(&normalize_path(path)).cloned()?;
+        let id = self.next_id();
+        let play = Play {
+            id,
+            buffer,
+            route: Route::Sfx(options.channel),
+            volume: options.volume.unwrap_or(1.0).max(0.0),
+            looped,
+            loop_start: 0,
+            spatial: position.map(|position| Spatial {
+                position,
+                rolloff: options.attenuation.unwrap_or(attenuation::NORMAL).max(0.0),
+            }),
+            slot: options.slot.as_deref().map(hash),
+            instances: None,
+        };
+        self.send(Command::PlayToned(play, tone));
+        Some(id)
+    }
+
+    /// What lies between a voice or stream and the ear, ramped.
+    pub fn set_voice_tone(&mut self, id: VoiceId, tone: VoiceTone) {
+        self.send(Command::SetVoiceTone(id, tone));
+    }
+
+    /// A placed voice or stream moves.
+    pub fn set_voice_position(&mut self, id: VoiceId, position: DVec3) {
+        self.send(Command::SetVoicePosition(id, position));
+    }
+
+    /// The music bus.
+    pub fn set_music_volume(&mut self, volume: f32) {
+        let volume = volume.clamp(0.0, 1.0);
+        self.music_volume = Some(volume);
+        self.send(Command::SetMusicGain(volume));
+    }
+
+    /// The room whose echo the voices with a send are heard in.
+    pub fn set_room(&mut self, room: Room) {
+        self.room = Some(room);
+        self.send(Command::SetRoom(room));
+    }
+
+    /// Turns a mix down where it would clip.
+    pub fn set_limiter(&mut self, on: bool) {
+        self.limiter = on;
+        self.send(Command::SetLimiter(on));
+    }
+
     /// A playing voice's or stream's volume, ramped.
     pub fn set_voice_volume(&mut self, id: VoiceId, volume: f32) {
         self.send(Command::SetVoiceVolume(id, volume));
@@ -686,6 +809,36 @@ mod tests {
         assert_eq!(sfx.offline_mixer().unwrap().voice_count(), 0);
         sfx.set_muted(true);
         assert!(!sfx.play_2d("sounds/misc/hit_0.wav", &SfxPlayOptions::default()));
+    }
+
+    #[test]
+    fn a_toned_loop_plays_until_it_is_stopped() {
+        let mut sfx = AudioV2Sfx::offline(48000);
+        sfx.insert("Loop.wav", decode_sound(&wav(), 48000).unwrap());
+        sfx.set_room(Room {
+            gain: 0.5,
+            ..Default::default()
+        });
+        sfx.set_limiter(true);
+        let tone = VoiceTone {
+            cutoff: 500.0,
+            send: 0.5,
+            spread: 0.5,
+        };
+        let id = sfx
+            .play_toned("loop.wav", Some(DVec3::X), &SfxPlayOptions::default(), true, tone)
+            .unwrap();
+        let mut out = vec![0.0; 2 * 9600];
+        sfx.render(&mut out);
+        assert!(sfx.offline_is_playing(id) && out.iter().any(|&s| s != 0.0));
+        sfx.set_voice_position(id, DVec3::Z);
+        sfx.set_voice_tone(id, VoiceTone::default());
+        sfx.stop_voice(id);
+        assert!(!sfx.offline_is_playing(id));
+        assert!(
+            sfx.play_toned("none.wav", None, &SfxPlayOptions::default(), false, tone)
+                .is_none()
+        );
     }
 
     #[test]

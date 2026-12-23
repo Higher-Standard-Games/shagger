@@ -44,6 +44,17 @@ The voice rules are RUST.md 22.5's: at most 48 spatial one-shots, cutting the on
 
 After construction the mixer does not allocate. `audio::device::DeviceOutput` gives the audio thread its commands through a lock-free queue (`rtrb`), so the thread never blocks, allocates or frees. The listener moves every frame, so it is not queued: the newest one waits in a slot the callback takes when it can.
 
+### Rooms, walls and placed streams
+
+SHAG has none of this; a game that does not ask for it gets the mix above, sample for sample.
+
+- **`VoiceTone`** goes with a voice (`play_toned`, `play_stream_at`, `set_voice_tone`): a `cutoff` for what a wall or a shut door leaves (12 dB per octave), a `send` to the room's echo, and a `spread` that widens a placed sound until it is all round. Changes ramp over 50 ms.
+- **`Room`** (`set_room`) is the echo of the place the listener is in: how loud, how long until it has faded by 60 dB, and over which pitch it goes dull. One feedback delay network (`audio::reverb`) serves every voice; walking into another room glides over a quarter of a second. It rests when nothing sends to it.
+- **`play_stream_at`** plays a stream on any bus and from a place, for speech and for music from a loudspeaker. Up to 16 streams play at once.
+- **`set_limiter`** turns the mix down at once where it would clip and back up over a quarter of a second.
+
+The mixer knows no walls: the game decides what is between a sound and the listener, and sets its volume and cutoff.
+
 ## Decoding
 
 `audio::decode` decodes Ogg Vorbis through `lewton` and reads WAV (PCM and float) itself. RUST.md 22.7 named symphonia, which is MPL-2.0; lewton is MIT or Apache-2.0, and the packages hold only Vorbis and WAV. Resampling to the mixer's rate is linear for now, where browsers use a windowed sinc.
