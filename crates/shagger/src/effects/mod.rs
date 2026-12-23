@@ -20,6 +20,7 @@ pub mod pixel_particles;
 pub mod pixel_snow;
 pub mod post_pass;
 pub mod post_processing_manager;
+pub mod scene_finish;
 pub mod searchlight;
 pub mod smoke_plumes;
 pub mod snow_cover;
