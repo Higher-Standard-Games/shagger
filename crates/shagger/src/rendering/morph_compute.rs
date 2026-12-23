@@ -2,7 +2,8 @@
 //! shared; each instance has its own output vertex stream and active weights.
 //! Existing render pipelines apply skeletal skinning to that stream as usual.
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::ops::Range;
+use std::sync::{Arc, Mutex, PoisonError};
 
 use glam::Vec3;
 use wgpu::util::DeviceExt;
@@ -13,6 +14,64 @@ use super::player_outline_smoothing::{smooth_outline_normals, smooth_player_outl
 use crate::loader::model::{gltf_model::ModelMaterial, gltf_morph::MorphModel};
 
 const WORKGROUP: u32 = 64;
+/// Bytes of a buffer that instances share for their weights.
+const PAGE: u64 = 64 * 1024;
+/// Changed weights this near each other (bytes) go up in one write, along
+/// with what lies between them.
+const NEAR: u64 = 4 * 1024;
+
+/// Weights of many instances in one buffer, so that a frame's changes take a
+/// few writes and not one for each instance.
+struct Page {
+    buffer: wgpu::Buffer,
+    /// What the buffer holds, in words.
+    words: Mutex<Vec<u32>>,
+}
+
+/// Where an instance's weights are in its page, in bytes. A page goes once
+/// all of its instances have.
+struct Slot {
+    page: Arc<Page>,
+    range: Range<u64>,
+}
+
+impl Slot {
+    fn binding(&self) -> wgpu::BindingResource<'_> {
+        wgpu::BindingResource::Buffer(wgpu::BufferBinding {
+            buffer: &self.page.buffer,
+            offset: self.range.start,
+            size: std::num::NonZeroU64::new(self.range.end - self.range.start),
+        })
+    }
+
+    /// Notes `words` for `upload`, and returns the bytes they take.
+    fn set(&self, words: &[u32]) -> Range<u64> {
+        let start = self.range.start as usize / 4;
+        let mut all = self.page.words.lock().unwrap_or_else(PoisonError::into_inner);
+        all[start..start + words.len()].copy_from_slice(words);
+        self.range.start..self.range.start + words.len() as u64 * 4
+    }
+}
+
+/// Sends what `Slot::set` noted, in as few writes as is sensible.
+fn upload(gpu: &Gpu, mut noted: Vec<(&Arc<Page>, Range<u64>)>) {
+    noted.sort_by_key(|(page, range)| (Arc::as_ptr(page) as usize, range.start));
+    let mut runs: Vec<(&Arc<Page>, Range<u64>)> = Vec::new();
+    for (page, range) in noted {
+        match runs.last_mut() {
+            Some((last, run)) if Arc::ptr_eq(last, page) && range.start <= run.end + NEAR => {
+                run.end = run.end.max(range.end);
+            }
+            _ => runs.push((page, range)),
+        }
+    }
+    for (page, run) in runs {
+        let words = page.words.lock().unwrap_or_else(PoisonError::into_inner);
+        let part = &words[run.start as usize / 4..run.end as usize / 4];
+        gpu.queue
+            .write_buffer(&page.buffer, run.start, bytemuck::cast_slice(part));
+    }
+}
 
 struct Primitive {
     base: wgpu::Buffer,
@@ -57,7 +116,7 @@ pub struct MorphInstance {
     pub(super) outline: Option<wgpu::Buffer>,
     pub(super) bounds: (Vec3, Vec3),
     pub(super) ready: bool,
-    params: wgpu::Buffer,
+    params: Slot,
     bind: wgpu::BindGroup,
     outline_bind: Option<wgpu::BindGroup>,
     weights: Vec<f32>,
@@ -80,6 +139,8 @@ pub struct MorphCompute {
     layout: wgpu::BindGroupLayout,
     serial: u64,
     identity: u64,
+    /// The page that new instances go in, and how far it is taken.
+    page: Mutex<Option<(Arc<Page>, u64)>>,
 }
 
 static NEXT_COMPUTE: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
@@ -126,7 +187,29 @@ impl MorphCompute {
             layout,
             serial: gpu.serial(),
             identity: NEXT_COMPUTE.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            page: Mutex::new(None),
         }
+    }
+
+    /// Room for `size` bytes of weights.
+    fn slot(&self, gpu: &Gpu, size: u64) -> Slot {
+        let step = u64::from(gpu.device.limits().min_storage_buffer_offset_alignment).max(4);
+        let mut current = self.page.lock().unwrap_or_else(PoisonError::into_inner);
+        let (page, start) = match current.take() {
+            Some((page, taken)) if taken + size <= page.buffer.size() => (page, taken),
+            _ => {
+                let bytes = size.max(PAGE);
+                let usage = wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST;
+                let page = Page {
+                    buffer: buffer(gpu, "morph weights", bytes, usage),
+                    words: Mutex::new(vec![0; bytes as usize / 4]),
+                };
+                (Arc::new(page), 0)
+            }
+        };
+        let range = start..start + size;
+        *current = Some((page.clone(), range.end.next_multiple_of(step)));
+        Slot { page, range }
     }
 
     /// Upload immutable data once. Only primitives with targets allocate
@@ -292,12 +375,7 @@ impl MorphCompute {
             .outline_base
             .as_ref()
             .map(|_| buffer(gpu, "morph instance outline", size, usage));
-        let params = buffer(
-            gpu,
-            "morph weights",
-            8 + source.defaults.len() as u64 * 8,
-            wgpu::BufferUsages::STORAGE | wgpu::BufferUsages::COPY_DST,
-        );
+        let params = self.slot(gpu, 8 + source.defaults.len() as u64 * 8);
         let bind = |base: &wgpu::Buffer, output: &wgpu::Buffer| {
             gpu.device.create_bind_group(&wgpu::BindGroupDescriptor {
                 label: Some("morph compute instance"),
@@ -313,7 +391,7 @@ impl MorphCompute {
                     },
                     wgpu::BindGroupEntry {
                         binding: 2,
-                        resource: params.as_entire_binding(),
+                        resource: params.binding(),
                     },
                     wgpu::BindGroupEntry {
                         binding: 3,
@@ -362,15 +440,27 @@ impl MorphCompute {
         if self.serial != gpu.serial() {
             return Err("wrong morph GPU");
         }
-        let mut bounds = Vec::with_capacity(updates.len());
-        for update in updates.iter() {
+        // All are checked before any is changed.
+        let mut changed = Vec::new();
+        for (index, update) in updates.iter().enumerate() {
             let i = &update.instance;
             if i.serial != self.serial
                 || i.compute_id != self.identity
                 || update.weights.len() != i.source.defaults.len()
-                || update.weights.iter().any(|w| !w.is_finite())
             {
                 return Err("invalid instance morph weights or GPU");
+            }
+            // The very weights it has were checked when it got them.
+            if i.ready && i.weights == update.weights {
+                continue;
+            }
+            if update.weights.iter().any(|w| !w.is_finite()) {
+                return Err("invalid instance morph weights or GPU");
+            }
+            let moves = &i.source.deltas.moves;
+            let same = |((a, b), &moves): ((&f32, &f32), &bool)| a == b || !moves;
+            if i.ready && i.weights.iter().zip(update.weights).zip(moves).all(same) {
+                continue;
             }
             let (mut lo, mut hi) = i.source.base_bounds;
             for (&w, &(a, b)) in update.weights.iter().zip(&i.source.deltas.bounds) {
@@ -382,33 +472,32 @@ impl MorphCompute {
             if !lo.is_finite() || !hi.is_finite() {
                 return Err("nonfinite morph bounds");
             }
-            bounds.push((lo, hi));
-        }
-        let mut changed = Vec::new();
-        for (index, update) in updates.iter_mut().enumerate() {
-            let i = &mut update.instance;
-            let moves = &i.source.deltas.moves;
-            let same = |((a, b), &moves): ((&f32, &f32), &bool)| a == b || !moves;
-            if i.ready && i.weights.iter().zip(update.weights).zip(moves).all(same) {
-                continue;
-            }
-            let mut words = vec![i.source.vertex_count, 0];
-            for (target, &weight) in update.weights.iter().enumerate() {
-                if weight != 0.0 && moves[target] {
-                    words.extend_from_slice(&[target as u32, weight.to_bits()]);
-                    words[1] += 1;
-                }
-            }
-            gpu.queue.write_buffer(&i.params, 0, bytemuck::cast_slice(&words));
-            i.weights.clear();
-            i.weights.extend_from_slice(update.weights);
-            i.bounds = bounds[index];
-            i.ready = true;
-            changed.push(index);
+            changed.push((index, (lo, hi)));
         }
         if changed.is_empty() {
             return Ok(0);
         }
+        let mut words = Vec::new();
+        let mut noted = Vec::with_capacity(changed.len());
+        for &(index, bounds) in &changed {
+            let update = &mut updates[index];
+            let i = &mut *update.instance;
+            words.clear();
+            words.extend_from_slice(&[i.source.vertex_count, 0]);
+            for (target, &weight) in update.weights.iter().enumerate() {
+                if weight != 0.0 && i.source.deltas.moves[target] {
+                    words.extend_from_slice(&[target as u32, weight.to_bits()]);
+                    words[1] += 1;
+                }
+            }
+            noted.push(i.params.set(&words));
+            i.weights.clear();
+            i.weights.extend_from_slice(update.weights);
+            i.bounds = bounds;
+            i.ready = true;
+        }
+        let pages = changed.iter().map(|&(index, _)| &updates[index].instance.params.page);
+        upload(gpu, pages.zip(noted).collect());
         let mut encoder = gpu.device.create_command_encoder(&wgpu::CommandEncoderDescriptor {
             label: Some("morph compute"),
         });
@@ -418,7 +507,7 @@ impl MorphCompute {
                 timestamp_writes: None,
             });
             pass.set_pipeline(&self.pipeline);
-            for &index in &changed {
+            for &(index, _) in &changed {
                 let i = &updates[index].instance;
                 pass.set_bind_group(0, &i.bind, &[]);
                 pass.dispatch_workgroups(i.source.vertex_count.div_ceil(WORKGROUP), 1, 1);
@@ -503,6 +592,59 @@ mod tests {
         let expected = asset.deform_primitive(0, &[0.7, 0.8], None).unwrap();
         for (vertex, position) in read_vertices(&gpu, &instance).iter().zip(&expected.positions) {
             assert!((Vec3::from(vertex.position) - Vec3::from(*position)).length() < 1e-5);
+        }
+    }
+
+    #[test]
+    fn weights_stay_apart_over_several_pages() {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let asset = MorphModel::from_glb(&fixture(|_| {})).unwrap();
+        let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        let compute = MorphCompute::new(&gpu);
+        let model = compute
+            .upload(&gpu, &mut renderer, &asset, |_| ModelMaterialMode::Lit)
+            .unwrap();
+        let step = u64::from(gpu.device.limits().min_storage_buffer_offset_alignment);
+        let count = (PAGE / step.max(24)) as usize + 8;
+        let mut instances: Vec<_> = (0..count)
+            .map(|_| compute.create_instance(&gpu, &model, 0).unwrap())
+            .collect();
+        assert!(!Arc::ptr_eq(
+            &instances[0].params.page,
+            &instances[count - 1].params.page
+        ));
+        // Neighbours, one far off and one in the other page.
+        for (turn, picked) in [vec![0, 1, 40, count - 1], vec![1], vec![2, count - 2]]
+            .into_iter()
+            .enumerate()
+        {
+            for (n, index) in picked.into_iter().enumerate() {
+                let weights = [0.1 + n as f32 * 0.2 + turn as f32, -0.25];
+                let instance = &mut instances[index];
+                let update = MorphUpdate {
+                    instance,
+                    weights: &weights,
+                };
+                assert_eq!(compute.update(&gpu, &mut [update]).unwrap(), 1);
+            }
+        }
+        let weights: Vec<_> = (0..count).map(|i| [i as f32 * 0.01, 0.5]).collect();
+        let mut updates: Vec<_> = instances
+            .iter_mut()
+            .zip(&weights)
+            .step_by(3)
+            .map(|(instance, weights)| MorphUpdate { instance, weights })
+            .collect();
+        compute.update(&gpu, &mut updates).unwrap();
+        for index in [0, 1, 2, 3, count - 2, count - 1] {
+            let expected = asset.deform_primitive(0, &instances[index].weights, None).unwrap();
+            let actual = read_vertices(&gpu, &instances[index]);
+            for (vertex, position) in actual.iter().zip(&expected.positions) {
+                assert!((Vec3::from(vertex.position) - Vec3::from(*position)).length() < 1e-5);
+            }
         }
     }
 
