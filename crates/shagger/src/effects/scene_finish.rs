@@ -1,0 +1,477 @@
+//! The camera's last touches on a realistically lit scene (SHAGGER only;
+//! SHAG has no counterpart): ambient occlusion where surfaces meet, temporal
+//! anti-aliasing, the glow a lens gives to bright lights, a little sharpening
+//! and dither, and a film-like response to light. Image processing encodes
+//! what [`SceneFinish::finish`] returns.
+//!
+//! A frame goes:
+//!
+//!   [`SceneFinish::begin`], which gives the matrix to draw the frame with
+//!   opaque surfaces into the [`HdrTarget`]
+//!   [`SceneFinish::occlude`]
+//!   transparent surfaces
+//!   [`SceneFinish::finish`], then [`HdrTarget::resolve_through`]
+//!
+//! Every effect is off until its setting asks for it, and with all of them
+//! off nothing is drawn and the frame is the scene's own.
+
+use std::cell::Cell;
+
+use bytemuck::{Pod, Zeroable};
+use glam::{Mat4, Vec2, Vec3};
+
+use super::post_pass::{
+    blank_texture, clamp_sampler, render_target, sampler_entry, texture_entry, uniform_buffer, uniform_entry,
+};
+use crate::rendering::gpu::Gpu;
+use crate::rendering::hdr_target::{HDR_FORMAT, HdrTarget};
+
+/// Half size each time: the widest glow is about 1/16 of the picture.
+const GLOW_SIZES: usize = 6;
+/// Positions within a pixel before they repeat.
+const JITTERS: u32 = 16;
+const OCCLUSION_FORMAT: wgpu::TextureFormat = wgpu::TextureFormat::Rg16Float;
+
+/// What the finish does. The default is nothing.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct SceneFinishSettings {
+    /// How much of the found occlusion to apply, 0 to 1.
+    pub occlusion: f32,
+    /// How far a surface can shade another, in the scene's units.
+    pub occlusion_radius: f32,
+    /// Directions and steps along each: 2 and 4 are fair, 3 and 6 fine.
+    pub occlusion_quality: [u32; 2],
+    /// Averages jittered frames.
+    pub temporal: bool,
+    /// The share of the light that scatters, about 0.03 to 0.1.
+    pub glow: f32,
+    /// 0 to 1.
+    pub sharpness: f32,
+    /// Steps of an 8 bit picture.
+    pub dither: f32,
+    /// A film-like response. What [`SceneFinish::finish`] returns is then
+    /// linear display light, for image processing only to encode.
+    pub film: Option<Film>,
+}
+
+/// How film sees the light.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct Film {
+    pub exposure: f32,
+    /// 1 is flat, as a camera records; about 1.3 looks finished.
+    pub contrast: f32,
+    pub saturation: f32,
+    /// The share of it left in the dark, where eyes see little colour.
+    pub dark_saturation: f32,
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Pod, Zeroable)]
+struct Frame {
+    reproject: [[f32; 4]; 4],
+    lens: [f32; 4],
+    jitter: [f32; 4],
+    occlusion: [f32; 4],
+    finish: [f32; 4],
+    grade: [f32; 4],
+}
+
+struct Targets {
+    size: (u32, u32),
+    occlusion: wgpu::TextureView,
+    history: [wgpu::TextureView; 2],
+    glow: Vec<wgpu::TextureView>,
+    output: wgpu::TextureView,
+}
+
+impl Targets {
+    fn new(gpu: &Gpu, size: (u32, u32)) -> Self {
+        let hdr = |label, size| render_target(gpu, label, size, HDR_FORMAT);
+        let part = |by: u32| (size.0.div_ceil(by), size.1.div_ceil(by));
+        Self {
+            size,
+            occlusion: render_target(gpu, "occlusion", part(2), OCCLUSION_FORMAT),
+            history: [hdr("history a", size), hdr("history b", size)],
+            glow: (1..=GLOW_SIZES).map(|i| hdr("glow", part(1 << i))).collect(),
+            output: hdr("finished scene", size),
+        }
+    }
+}
+
+struct Pipelines {
+    occlusion: wgpu::RenderPipeline,
+    occlude: wgpu::RenderPipeline,
+    temporal: wgpu::RenderPipeline,
+    first_shrink: wgpu::RenderPipeline,
+    shrink: wgpu::RenderPipeline,
+    grow: wgpu::RenderPipeline,
+    finish: wgpu::RenderPipeline,
+}
+
+/// The passes and what they remember of the last frame.
+pub struct SceneFinish {
+    pub settings: SceneFinishSettings,
+    device: wgpu::Device,
+    layout: wgpu::BindGroupLayout,
+    pipelines: Pipelines,
+    uniform: wgpu::Buffer,
+    sampler: wgpu::Sampler,
+    blank: wgpu::TextureView,
+    targets: Option<Targets>,
+    last_view: Option<Mat4>,
+    frames: u32,
+    /// Which history holds the last frame.
+    latest: Cell<usize>,
+}
+
+impl SceneFinish {
+    #[must_use]
+    pub fn new(gpu: &Gpu, settings: SceneFinishSettings) -> Self {
+        let device = &gpu.device;
+        let layout = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("scene finish"),
+            entries: &[
+                uniform_entry(0),
+                texture_entry(1, true),
+                wgpu::BindGroupLayoutEntry {
+                    ty: wgpu::BindingType::Texture {
+                        sample_type: wgpu::TextureSampleType::Depth,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                        multisampled: false,
+                    },
+                    ..texture_entry(2, false)
+                },
+                texture_entry(3, true),
+                sampler_entry(4, true),
+            ],
+        });
+        let shader = device.create_shader_module(wgpu::include_wgsl!("scene_finish.wgsl"));
+        let multiply = wgpu::BlendComponent {
+            src_factor: wgpu::BlendFactor::Zero,
+            dst_factor: wgpu::BlendFactor::Src,
+            operation: wgpu::BlendOperation::Add,
+        };
+        let multiply = wgpu::BlendState {
+            color: multiply,
+            alpha: multiply,
+        };
+        let pipeline = |entry, format, blend| pipeline(device, &layout, &shader, entry, format, blend);
+        let pipelines = Pipelines {
+            occlusion: pipeline("occlusion_main", OCCLUSION_FORMAT, None),
+            occlude: pipeline("occlude_main", HDR_FORMAT, Some(multiply)),
+            temporal: pipeline("temporal_main", HDR_FORMAT, None),
+            first_shrink: pipeline("first_shrink_main", HDR_FORMAT, None),
+            shrink: pipeline("shrink_main", HDR_FORMAT, None),
+            grow: pipeline("grow_main", HDR_FORMAT, Some(wgpu::BlendState::ALPHA_BLENDING)),
+            finish: pipeline("finish_main", HDR_FORMAT, None),
+        };
+        Self {
+            settings,
+            device: device.clone(),
+            layout,
+            pipelines,
+            uniform: uniform_buffer(gpu, "scene finish", size_of::<Frame>()),
+            sampler: clamp_sampler(gpu, "scene finish", true),
+            blank: blank_texture(gpu, "scene finish blank", wgpu::TextureFormat::Rgba8Unorm, &[0; 4]),
+            targets: None,
+            last_view: None,
+            frames: 0,
+            latest: Cell::new(0),
+        }
+    }
+
+    /// Forgets the frames before: after a cut, or for one that repeats.
+    pub fn reset(&mut self) {
+        self.last_view = None;
+        self.frames = 0;
+    }
+
+    /// Starts a frame of `size` seen with `projection * view`, and gives the
+    /// matrix to draw it with. The projection is a Direct3D left-handed
+    /// perspective, as [`Camera::projection`] makes.
+    ///
+    /// [`Camera::projection`]: crate::rendering::camera::Camera::projection
+    #[must_use]
+    pub fn begin(&mut self, gpu: &Gpu, size: (u32, u32), projection: Mat4, view: Mat4) -> Mat4 {
+        let size = (size.0.max(1), size.1.max(1));
+        let seen = projection * view;
+        let settings = self.settings;
+        if settings == SceneFinishSettings::default() {
+            return seen;
+        }
+        if self.targets.as_ref().is_none_or(|t| t.size != size) {
+            self.targets = Some(Targets::new(gpu, size));
+            self.reset();
+        }
+        if !settings.temporal {
+            self.reset();
+        }
+        let jitter = if settings.temporal {
+            jitter(self.frames) * 2.0 / Vec2::new(size.0 as f32, size.1 as f32)
+        } else {
+            Vec2::ZERO
+        };
+        // All frames alike at first, then the newest a tenth of the picture.
+        let fresh = if self.last_view.is_none() {
+            1.0
+        } else {
+            (1.0 / (self.frames as f32 + 1.0)).max(0.1)
+        };
+        let last = self.last_view.replace(seen).unwrap_or(seen);
+        let [directions, steps] = settings.occlusion_quality.map(|n| n.max(1) as f32);
+        gpu.queue.write_buffer(
+            &self.uniform,
+            0,
+            bytemuck::bytes_of(&Frame {
+                reproject: (last * seen.inverse()).to_cols_array_2d(),
+                lens: [
+                    1.0 / projection.x_axis.x,
+                    1.0 / projection.y_axis.y,
+                    projection.z_axis.z,
+                    projection.w_axis.z,
+                ],
+                jitter: [jitter.x, jitter.y, (self.frames % 1024) as f32, fresh],
+                occlusion: [
+                    settings.occlusion_radius.max(1e-3),
+                    settings.occlusion,
+                    directions,
+                    steps,
+                ],
+                finish: [settings.glow, settings.sharpness, settings.dither, 0.0],
+                grade: settings
+                    .film
+                    .map_or([0.0; 4], |f| [f.exposure, f.contrast, f.saturation, f.dark_saturation]),
+            }),
+        );
+        self.frames = self.frames.wrapping_add(1);
+        Mat4::from_translation(Vec3::new(jitter.x, jitter.y, 0.0)) * projection * view
+    }
+
+    /// The targets, for a scene of the size [`Self::begin`] was told.
+    fn targets_of(&self, hdr: &HdrTarget) -> Option<&Targets> {
+        let on = self.settings != SceneFinishSettings::default();
+        self.targets.as_ref().filter(|t| on && t.size == hdr.size)
+    }
+
+    /// Shades the corners of the opaque scene so far.
+    pub fn occlude(&self, encoder: &mut wgpu::CommandEncoder, hdr: &HdrTarget) {
+        let Some(targets) = self.targets_of(hdr).filter(|_| self.settings.occlusion > 0.0) else {
+            return;
+        };
+        let pass = Pass { finish: self, hdr };
+        pass.draw(
+            encoder,
+            &self.pipelines.occlusion,
+            &self.blank,
+            &self.blank,
+            &targets.occlusion,
+            false,
+        );
+        pass.draw(
+            encoder,
+            &self.pipelines.occlude,
+            &self.blank,
+            &targets.occlusion,
+            &hdr.color,
+            true,
+        );
+    }
+
+    /// The whole scene finished, for image processing to read. Once a frame.
+    #[must_use]
+    pub fn finish<'a>(&'a self, encoder: &mut wgpu::CommandEncoder, hdr: &'a HdrTarget) -> &'a wgpu::TextureView {
+        let settings = self.settings;
+        let Some(targets) = self.targets_of(hdr) else {
+            return &hdr.color;
+        };
+        let pass = Pass { finish: self, hdr };
+        let mut scene = &hdr.color;
+        if settings.temporal {
+            let old = self.latest.get();
+            let new = 1 - old;
+            pass.draw(
+                encoder,
+                &self.pipelines.temporal,
+                scene,
+                &targets.history[old],
+                &targets.history[new],
+                false,
+            );
+            self.latest.set(new);
+            scene = &targets.history[new];
+        }
+        if settings.glow > 0.0 {
+            let mut from = scene;
+            for (i, to) in targets.glow.iter().enumerate() {
+                let pipeline = if i == 0 {
+                    &self.pipelines.first_shrink
+                } else {
+                    &self.pipelines.shrink
+                };
+                pass.draw(encoder, pipeline, from, &self.blank, to, false);
+                from = to;
+            }
+            for pair in targets.glow.windows(2).rev() {
+                pass.draw(encoder, &self.pipelines.grow, &pair[1], &self.blank, &pair[0], true);
+            }
+        }
+        if settings.glow > 0.0 || settings.sharpness > 0.0 || settings.dither > 0.0 || settings.film.is_some() {
+            let glow = if settings.glow > 0.0 {
+                &targets.glow[0]
+            } else {
+                &self.blank
+            };
+            pass.draw(encoder, &self.pipelines.finish, scene, glow, &targets.output, false);
+            scene = &targets.output;
+        }
+        scene
+    }
+}
+
+/// One frame's passes.
+struct Pass<'a> {
+    finish: &'a SceneFinish,
+    hdr: &'a HdrTarget,
+}
+
+impl Pass<'_> {
+    /// `pipeline` over all of `target`, or over what is there with `keep`.
+    fn draw(
+        &self,
+        encoder: &mut wgpu::CommandEncoder,
+        pipeline: &wgpu::RenderPipeline,
+        source: &wgpu::TextureView,
+        other: &wgpu::TextureView,
+        target: &wgpu::TextureView,
+        keep: bool,
+    ) {
+        let texture = |binding, view| wgpu::BindGroupEntry {
+            binding,
+            resource: wgpu::BindingResource::TextureView(view),
+        };
+        let bindings = self.finish.device.create_bind_group(&wgpu::BindGroupDescriptor {
+            label: Some("scene finish"),
+            layout: &self.finish.layout,
+            entries: &[
+                wgpu::BindGroupEntry {
+                    binding: 0,
+                    resource: self.finish.uniform.as_entire_binding(),
+                },
+                texture(1, source),
+                texture(2, &self.hdr.depth),
+                texture(3, other),
+                wgpu::BindGroupEntry {
+                    binding: 4,
+                    resource: wgpu::BindingResource::Sampler(&self.finish.sampler),
+                },
+            ],
+        });
+        let load = if keep {
+            wgpu::LoadOp::Load
+        } else {
+            wgpu::LoadOp::Clear(wgpu::Color::BLACK)
+        };
+        let mut pass = encoder.begin_render_pass(&wgpu::RenderPassDescriptor {
+            label: Some("scene finish"),
+            color_attachments: &[Some(wgpu::RenderPassColorAttachment {
+                view: target,
+                depth_slice: None,
+                resolve_target: None,
+                ops: wgpu::Operations {
+                    load,
+                    store: wgpu::StoreOp::Store,
+                },
+            })],
+            depth_stencil_attachment: None,
+            timestamp_writes: None,
+            occlusion_query_set: None,
+            multiview_mask: None,
+        });
+        pass.set_pipeline(pipeline);
+        pass.set_bind_group(0, &bindings, &[]);
+        pass.draw(0..3, 0..1);
+    }
+}
+
+fn pipeline(
+    device: &wgpu::Device,
+    layout: &wgpu::BindGroupLayout,
+    shader: &wgpu::ShaderModule,
+    entry: &str,
+    format: wgpu::TextureFormat,
+    blend: Option<wgpu::BlendState>,
+) -> wgpu::RenderPipeline {
+    let layout = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+        label: Some(entry),
+        bind_group_layouts: &[Some(layout)],
+        immediate_size: 0,
+    });
+    device.create_render_pipeline(&wgpu::RenderPipelineDescriptor {
+        label: Some(entry),
+        layout: Some(&layout),
+        vertex: wgpu::VertexState {
+            module: shader,
+            entry_point: Some("vs_main"),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            buffers: &[],
+        },
+        primitive: wgpu::PrimitiveState::default(),
+        depth_stencil: None,
+        multisample: wgpu::MultisampleState::default(),
+        fragment: Some(wgpu::FragmentState {
+            module: shader,
+            entry_point: Some(entry),
+            compilation_options: wgpu::PipelineCompilationOptions::default(),
+            targets: &[Some(wgpu::ColorTargetState {
+                format,
+                blend,
+                write_mask: wgpu::ColorWrites::ALL,
+            })],
+        }),
+        multiview_mask: None,
+        cache: None,
+    })
+}
+
+/// Where in the pixel frame `n` is drawn, -0.5 to 0.5: Halton's (2, 3).
+fn jitter(n: u32) -> Vec2 {
+    let halton = |base: u32| {
+        let (mut index, mut share, mut sum) = (n % JITTERS + 1, 1.0, 0.0);
+        while index > 0 {
+            share /= base as f32;
+            sum += share * (index % base) as f32;
+            index /= base;
+        }
+        sum - 0.5
+    };
+    Vec2::new(halton(2), halton(3))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::rendering::camera::Camera;
+
+    #[test]
+    fn jitter_stays_in_the_pixel_and_averages_to_its_centre() {
+        let all: Vec<Vec2> = (0..JITTERS).map(jitter).collect();
+        assert!(all.iter().all(|j| j.abs().max_element() < 0.5));
+        let mean = all.iter().sum::<Vec2>() / JITTERS as f32;
+        assert!(mean.length() < 0.05, "{mean}");
+    }
+
+    #[test]
+    fn the_shader_reads_depth_back_as_the_projection_wrote_it() {
+        let p = Camera {
+            near: 0.05,
+            far: 120.0,
+            ..Camera::default()
+        }
+        .projection(1.6);
+        for z in [0.1_f32, 3.0, 80.0] {
+            let clip = p * glam::Vec4::new(0.3, -0.2, z, 1.0);
+            let back = p.w_axis.z / (clip.z / clip.w - p.z_axis.z);
+            assert!((back - z).abs() < z * 1e-3, "{back} for {z}");
+        }
+    }
+}
