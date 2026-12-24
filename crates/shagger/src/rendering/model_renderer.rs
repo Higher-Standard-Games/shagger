@@ -211,6 +211,11 @@ pub struct SkinShading {
     pub detail_tiling: f32,
     /// How strongly the micro-normal tilts the surface; zero is off.
     pub detail_strength: f32,
+    /// The base colour is painted dark in the creases, so the material's
+    /// packed occlusion leaves the diffuse light alone. Instead it takes
+    /// away the highlights of every light, lamps included: otherwise a lamp
+    /// draws a white line in the fold of a closed eyelid.
+    pub painted_creases: bool,
 }
 
 impl Default for SkinShading {
@@ -224,6 +229,7 @@ impl Default for SkinShading {
             lobe_mix: 0.15,
             detail_tiling: 48.0,
             detail_strength: 0.5,
+            painted_creases: false,
         }
     }
 }
@@ -296,7 +302,12 @@ impl EyeShading {
 impl SkinShading {
     fn uniform(&self) -> [[f32; 4]; 4] {
         [
-            [1.0, self.detail_tiling, self.detail_strength, self.lobe_mix],
+            [
+                if self.painted_creases { 1.25 } else { 1.0 },
+                self.detail_tiling,
+                self.detail_strength,
+                self.lobe_mix,
+            ],
             [self.scatter.x, self.scatter.y, self.scatter.z, self.lobe_roughness[0]],
             [self.wrap.x, self.wrap.y, self.wrap.z, self.lobe_roughness[1]],
             [
@@ -4287,6 +4298,80 @@ mod tests {
             attachment_points: Default::default(),
             skeleton: Default::default(),
         }
+    }
+
+    #[test]
+    fn painted_creases_lose_their_highlights_and_keep_the_diffuse_light() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        // Fully occluded, facing the viewer.
+        let mut model = image_model();
+        model.images.truncate(1);
+        let mut png = std::io::Cursor::new(Vec::new());
+        image::RgbImage::from_pixel(1, 1, image::Rgb([0, 255, 255]))
+            .write_to(&mut png, image::ImageFormat::Png)
+            .unwrap();
+        model.images[0].bytes = png.into_inner();
+        model.primitives = vec![ModelPrimitive {
+            name: "fold".to_owned(),
+            node: 0,
+            node_scale: Vec3::ONE,
+            node_matrix: Mat4::IDENTITY,
+            positions: vec![[-1., -1., 0.5], [1., -1., 0.5], [1., 1., 0.5], [-1., 1., 0.5]],
+            normals: vec![[0., 0., 1.]; 4],
+            uvs: vec![[0.5; 2]; 4],
+            indices: vec![0, 2, 1, 0, 3, 2],
+            material: Some(0),
+            bounds_center: Vec3::ZERO,
+            creation_order: 0,
+            skin: None,
+        }];
+        let mut brightness = |base: f32, painted_creases: bool, light: ModelLight| {
+            model.materials = vec![ModelMaterial {
+                base_color: [base, base, base, 1.],
+                metallic: 0.,
+                roughness: 0.4,
+                metallic_roughness_image: Some(0),
+                occlusion_image: Some(0),
+                occlusion_strength: 1.,
+                double_sided: true,
+                ..Default::default()
+            }];
+            let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+            renderer.set_packed_occlusion(true);
+            renderer.set_lights(vec![light]);
+            let skin = ModelMaterialMode::Skin(SkinShading {
+                painted_creases,
+                transmission: Vec3::ZERO,
+                ..Default::default()
+            });
+            let handle = renderer.upload(&gpu, &model, |_| skin);
+            let draw = ModelDraw::new(handle, 0, Mat4::IDENTITY);
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::Z * 3., &[draw], &[]);
+            let rgba = render_to_rgba(&gpu, 8, 8, wgpu::Color::BLACK, |pass| renderer.draw_opaque(pass));
+            rgba[(4 * 8 + 4) * 4]
+        };
+        let lamp = ModelLight::Directional {
+            direction: -Vec3::Z,
+            diffuse: Vec3::ONE,
+            specular: Vec3::ZERO,
+            intensity: 1.,
+        };
+        assert!(brightness(0., false, lamp) > 5);
+        assert_eq!(brightness(0., true, lamp), 0);
+        assert!(brightness(1., true, lamp) > 50);
+        let sky = ModelLight::Hemispheric {
+            direction: Vec3::Z,
+            diffuse: Vec3::ONE,
+            specular: Vec3::ZERO,
+            ground: Vec3::ONE,
+            intensity: 1.,
+        };
+        assert_eq!(brightness(1., false, sky), 0);
+        assert!(brightness(1., true, sky) > 50);
     }
 
     #[test]
