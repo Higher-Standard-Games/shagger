@@ -1162,6 +1162,9 @@ pub struct ModelRenderer {
     lightmap_blend: [[f32; 4]; LIGHTMAP_GROUPS / 4],
     /// The tiled micro-normal skin materials uploaded from now on use.
     skin_detail: Option<wgpu::TextureView>,
+    /// Rigged models uploaded from now on get the outline's smoothed normals
+    /// ([`Self::set_outline_normals`]).
+    outline_normals: bool,
     models: Vec<GpuModel>,
     /// Decoded and uploaded images by their encoded bytes: the same weapon or
     /// player model uploads more than once (several bots, a pickup and the
@@ -1714,6 +1717,7 @@ impl ModelRenderer {
             lightmap_blend: [[0.0; 4]; LIGHTMAP_GROUPS / 4],
             skin_detail: None,
             models: Vec::new(),
+            outline_normals: true,
             images: HashMap::new(),
             bc5_normals: HashMap::new(),
             textures: Vec::new(),
@@ -1741,6 +1745,19 @@ impl ModelRenderer {
     /// The cluster's dynamic point lights for the next `prepare`.
     pub fn set_dynamic_lights(&mut self, lights: &[DynamicLight]) {
         self.dynamic = DynamicLightBlock::pack(lights);
+    }
+
+    /// Whether rigged models (and morph models) uploaded from now on get normals smoothed for
+    /// [`ModelDraw::outline`] (on by default). Working them out takes longer
+    /// than the rest of a dense body's upload, so a game that draws no
+    /// outlines can leave them out; an outline drawn anyway uses the lit
+    /// normals and may tear along hard edges.
+    pub fn set_outline_normals(&mut self, on: bool) {
+        self.outline_normals = on;
+    }
+
+    pub(super) fn outline_normals(&self) -> bool {
+        self.outline_normals
     }
 
     /// The world fog the models draw in, from the next `prepare`.
@@ -2368,6 +2385,64 @@ impl ModelRenderer {
         Ok(self.upload_inner(gpu, model, mode, lightmap, None, HashMap::new()))
     }
 
+    /// The BC5 texture that stands in for a material's normal map, if any.
+    fn bc5_normal(&self, model: &GltfModel, material: &ModelMaterial) -> Option<&wgpu::TextureView> {
+        if self.bc5_normals.is_empty() {
+            return None;
+        }
+        self.bc5_normals.get(&model.images.get(material.normal_image?)?.bytes)
+    }
+
+    /// Decodes and uploads those of `wanted` that no model brought yet. The
+    /// decoding and the mip chains are CPU work, so they run a few at a time
+    /// on threads of their own (one at a time in the browser, which has
+    /// none); no more, as a 4K image and its chain take 85 MB until uploaded.
+    fn upload_images(&mut self, gpu: &Gpu, model: &GltfModel, wanted: &[usize]) {
+        let limit = gpu.device.limits().max_texture_dimension_2d;
+        let prepare = |image: usize| {
+            let img = &model.images[image];
+            let decoded = decode_image(&img.name, &img.bytes)?;
+            let base = Rgba8Image {
+                width: decoded.width,
+                height: decoded.height,
+                pixels: decoded.pixels,
+            };
+            Some(owned_texture_levels(base, limit))
+        };
+        let mut missing: Vec<usize> = Vec::new();
+        for &image in wanted {
+            let bytes = &model.images[image].bytes;
+            if !self.images.contains_key(bytes) && !missing.iter().any(|&other| model.images[other].bytes == *bytes) {
+                missing.push(image);
+            }
+        }
+        let threads = if cfg!(target_arch = "wasm32") {
+            1
+        } else {
+            std::thread::available_parallelism().map_or(1, usize::from).clamp(1, 4)
+        };
+        for some in missing.chunks(threads) {
+            let prepared: Vec<_> = if some.len() == 1 {
+                vec![prepare(some[0])]
+            } else {
+                std::thread::scope(|scope| {
+                    let running: Vec<_> = some.iter().map(|&image| scope.spawn(move || prepare(image))).collect();
+                    running
+                        .into_iter()
+                        .map(|thread| thread.join().unwrap_or_else(|panic| std::panic::resume_unwind(panic)))
+                        .collect()
+                })
+            };
+            for (&image, levels) in some.iter().zip(prepared) {
+                let img = &model.images[image];
+                let view = levels.map(|levels| {
+                    upload_levels(gpu, &img.name, &levels).create_view(&wgpu::TextureViewDescriptor::default())
+                });
+                self.images.insert(img.bytes.clone(), view);
+            }
+        }
+    }
+
     fn upload_inner(
         &mut self,
         gpu: &Gpu,
@@ -2383,48 +2458,35 @@ impl ModelRenderer {
         let mut materials = Vec::new();
         let fallback = ModelMaterial::default();
         let count = model.materials.len().max(1);
+        // The images each material samples: all of them first, so the ones
+        // not uploaded yet can decode side by side.
+        let mut wanted = Vec::new();
         for i in 0..count {
             let m = model.materials.get(i).unwrap_or(&fallback);
-            let mode = mode(m);
-            let lit = !matches!(mode, ModelMaterialMode::Standard(_));
-            let bc5 = m
-                .normal_image
-                .filter(|_| lit && !self.bc5_normals.is_empty())
-                .and_then(|i| model.images.get(i))
-                .and_then(|img| self.bc5_normals.get(&img.bytes));
+            let lit = !matches!(mode(m), ModelMaterialMode::Standard(_));
             let maps = [
                 Some(m.base_color_image),
-                (lit && bc5.is_none()).then_some(m.normal_image),
+                (lit && self.bc5_normal(model, m).is_none()).then_some(m.normal_image),
                 lit.then_some(m.metallic_roughness_image),
                 lit.then_some(m.emissive_image),
             ];
             for image in maps.into_iter().flatten().flatten() {
-                if views.contains_key(&image) {
-                    continue;
-                }
-                let Some(img) = model.images.get(image) else {
-                    continue;
-                };
-                let view = match self.images.get(&img.bytes) {
-                    Some(view) => view.clone(),
-                    None => {
-                        let view = decode_image(&img.name, &img.bytes).map(|decoded| {
-                            let image = Rgba8Image {
-                                width: decoded.width,
-                                height: decoded.height,
-                                pixels: decoded.pixels,
-                            };
-                            let levels = owned_texture_levels(image, device.limits().max_texture_dimension_2d);
-                            upload_levels(gpu, &img.name, &levels).create_view(&wgpu::TextureViewDescriptor::default())
-                        });
-                        self.images.insert(img.bytes.clone(), view.clone());
-                        view
-                    }
-                };
-                if let Some(view) = view {
-                    views.insert(image, view);
+                if !views.contains_key(&image) && !wanted.contains(&image) && image < model.images.len() {
+                    wanted.push(image);
                 }
             }
+        }
+        self.upload_images(gpu, model, &wanted);
+        for image in wanted {
+            if let Some(Some(view)) = self.images.get(&model.images[image].bytes) {
+                views.insert(image, view.clone());
+            }
+        }
+        for i in 0..count {
+            let m = model.materials.get(i).unwrap_or(&fallback);
+            let mode = mode(m);
+            let lit = !matches!(mode, ModelMaterialMode::Standard(_));
+            let bc5 = self.bc5_normal(model, m).filter(|_| lit);
             let view = m.base_color_image.and_then(|i| views.get(&i)).unwrap_or(&self.white);
             let normal_view = bc5.or_else(|| m.normal_image.filter(|_| lit).and_then(|i| views.get(&i)));
             let mr_view = m
@@ -2605,6 +2667,7 @@ impl ModelRenderer {
                 let outline_vertex = p
                     .skin
                     .as_ref()
+                    .filter(|_| self.outline_normals)
                     .and_then(|skin| {
                         if let Some(extra) = extended.and_then(|s| s[primitive_index].as_ref()) {
                             let joints: Vec<[u32; 8]> = skin
@@ -4058,6 +4121,47 @@ fn skin_vertices(p: &ModelPrimitive) -> Option<Vec<SkinVertex>> {
 
 #[cfg(test)]
 mod tests {
+
+    /// Two triangles that share an edge with split normals, rigged.
+    #[test]
+    fn outline_normals_are_worked_out_only_when_asked() {
+        let Ok(gpu) = Gpu::headless() else {
+            eprintln!("skipped: no GPU adapter");
+            return;
+        };
+        let model = GltfModel {
+            primitives: vec![ModelPrimitive {
+                name: "split".into(),
+                node: 0,
+                node_scale: Vec3::ONE,
+                node_matrix: Mat4::IDENTITY,
+                positions: vec![[0., 0., 0.], [1., 0., 0.], [0., 0., 0.], [0., 1., 0.]],
+                normals: vec![[1., 0., 0.], [1., 0., 0.], [0., 1., 0.], [0., 1., 0.]],
+                uvs: vec![[0.; 2]; 4],
+                indices: vec![0, 1, 3, 2, 3, 1],
+                material: None,
+                bounds_center: Vec3::ZERO,
+                creation_order: 0,
+                skin: Some(crate::loader::model::gltf_model::PrimitiveSkin {
+                    skin: 0,
+                    joints: vec![[0; 4]; 4],
+                    weights: vec![[1., 0., 0., 0.]; 4],
+                }),
+            }],
+            materials: Vec::new(),
+            images: Vec::new(),
+            attachment_points: Default::default(),
+            skeleton: Default::default(),
+        };
+        let mut renderer = ModelRenderer::new(&gpu, crate::rendering::offscreen::OFFSCREEN_FORMAT);
+        let mut outlined = |on| {
+            renderer.set_outline_normals(on);
+            let ModelHandle(i) = renderer.upload(&gpu, &model, |_| ModelMaterialMode::Lit);
+            renderer.models[i].primitives[0].outline_vertex.is_some()
+        };
+        assert!(outlined(true));
+        assert!(!outlined(false));
+    }
 
     #[test]
     fn cloth_turns_pack_exactly_and_zero_means_none() {

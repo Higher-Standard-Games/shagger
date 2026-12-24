@@ -307,7 +307,8 @@ impl MorphCompute {
                     lightmap_uv: [-1.; 2],
                 })
                 .collect();
-            let outline_normals = p.skin.as_ref().and_then(|skin| {
+            let outlined = p.skin.as_ref().filter(|_| renderer.outline_normals());
+            let outline_normals = outlined.and_then(|skin| {
                 if let Some(extra) = asset.secondary_skin.get(i).and_then(Option::as_ref) {
                     let joints: Vec<[u32; 8]> = skin
                         .joints
