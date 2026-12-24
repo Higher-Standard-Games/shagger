@@ -314,6 +314,9 @@ pub struct MapOverlay {
     pub night: Option<(Rc<RgbaImage>, f64)>,
     /// Called after the overlay closes.
     pub on_close: Option<Box<dyn FnMut()>>,
+    /// SHAG's `fitMissionText` option: a mission's text that would run past the
+    /// right edge goes to the left of its ring (false: always to the right).
+    pub fit_mission_text: bool,
     options: MapOverlayOptions,
     canvas: Canvas2d,
     fog_canvas: Canvas2d,
@@ -354,6 +357,7 @@ impl MapOverlay {
             on_list_pick: None,
             night: None,
             on_close: None,
+            fit_mission_text: false,
             options,
             canvas: Canvas2d::new(300, 150),
             fog_canvas: Canvas2d::new(300, 150),
@@ -1176,7 +1180,10 @@ impl MapOverlay {
         ctx.set_font(&format!("600 {}px {font}", jn(size)));
         ctx.set_text_align("left");
         ctx.set_text_baseline("middle");
-        let tx = x + r * 1.3 + 4.0 * u;
+        let mut tx = x + r * 1.3 + 4.0 * u;
+        if self.fit_mission_text {
+            tx = fit_beside(x, tx, ctx.measure_text(&m.text), f64::from(ctx.width()), 4.0 * u);
+        }
         ctx.set_line_width(js_max(3.0, js_round(4.0 * dpr)));
         ctx.set_line_join("round");
         ctx.set_stroke_style(&halo);
@@ -1366,9 +1373,76 @@ impl MapOverlay {
     }
 }
 
+/// Where a text of `width` starts beside a point at `x`: at `right` of it
+/// where that fits, else as far to its left, else against the right edge (never past
+/// the left one). A point off the screen keeps its text to the right.
+fn fit_beside(x: f64, right: f64, width: f64, screen: f64, margin: f64) -> f64 {
+    if x < 0.0 || x > screen || right + width <= screen - margin {
+        return right;
+    }
+    let left = x - (right - x) - width;
+    if left >= margin {
+        left
+    } else {
+        js_max(margin, screen - margin - width)
+    }
+}
+
 /// `text.split("").join(gap)`, by UTF-16 code units as JavaScript splits.
 fn spaced(text: &str, gap: &str) -> String {
     let units: Vec<u16> = text.encode_utf16().collect();
     let parts: Vec<String> = units.iter().map(|u| String::from_utf16_lossy(&[*u])).collect();
     parts.join(gap)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const LETTER: f64 = 8.0;
+
+    /// Where the mission's text starts, for a mission at `x` on a 100 wide
+    /// sheet on an 800 wide screen.
+    fn start(x: f64, text: &str, fit: bool) -> f64 {
+        let mut overlay = MapOverlay::new(MapOverlayOptions {
+            image: Some(Rc::new(RgbaImage::from_rgba(100, 40, &[]))),
+            cell_size: 10.0,
+            ..Default::default()
+        });
+        overlay.set_text_measure(Some(Rc::new(|t: &str, _: &_| t.len() as f64 * LETTER)));
+        overlay.fit_mission_text = fit;
+        overlay.missions = vec![MapMissionMark {
+            x,
+            y: 20.0,
+            text: text.to_string(),
+            tracked: true,
+            search: false,
+            rects: None,
+        }];
+        overlay.canvas.record(true);
+        overlay.draw([800.0, 400.0], 1.0, &FogOfWar::new(10, 4), 0.0);
+        let calls = overlay.canvas.take_calls();
+        let call = calls
+            .iter()
+            .find(|c| c[0] == "fillText" && c[1].contains(text))
+            .expect("the text is drawn");
+        f64::from_bits(u64::from_str_radix(&call[2], 16).expect("a number's bits"))
+    }
+
+    #[test]
+    fn mission_text_stays_on_the_screen_when_asked() {
+        let text = "Find the man by the church";
+        let width = text.len() as f64 * LETTER;
+        // Off, as always: to the right, past the edge
+        assert!(start(95.0, text, false) + width > 800.0);
+        // On: to the left of the ring
+        let fitted = start(95.0, text, true);
+        assert!(fitted > 0.0 && fitted + width < 760.0, "{fitted}");
+        // Where it fits, nothing changes
+        assert_eq!(start(20.0, text, true).to_bits(), start(20.0, text, false).to_bits());
+        // No room on either side: it ends at the right edge
+        let long = "x".repeat(80);
+        let at = start(50.0, &long, true);
+        assert!(at > 0.0 && at + 640.0 < 800.0, "{at}");
+    }
 }
