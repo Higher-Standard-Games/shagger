@@ -122,9 +122,9 @@ impl LightmapMixer {
         {
             return false;
         }
-        // The sets keep the IBSP encoding whatever the map's
+        // The sets keep the IBSP encoding whatever the map's, or hold its range in even steps
         let flat: Vec<&[u8]> = sets.pages.iter().flatten().map(Vec::as_slice).collect();
-        let rgba = bsp_lightmap_array_rgba(&flat, sets.page_size, false, false);
+        let rgba = bsp_lightmap_array_rgba(&flat, sets.page_size, sets.even, false);
         // As SHAG builds its own direction pages: raw bytes, turned to Babylon axes
         self.deluxe = pages.raw && sets.directions.is_some();
         let directions = sets.directions.as_ref().filter(|_| self.deluxe).map(|d| {
@@ -310,6 +310,7 @@ mod tests {
             grid: LightmapSetsGrid::default(),
             sets: Vec::new(),
             pages: Vec::new(),
+            even: false,
             directions: None,
             grids: Vec::new(),
         });

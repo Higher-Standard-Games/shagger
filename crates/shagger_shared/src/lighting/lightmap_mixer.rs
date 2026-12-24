@@ -64,6 +64,9 @@ pub struct LightmapSets {
     pub sets: Vec<LightmapSetInfo>,
     /// Per set, its pages as RGB bytes.
     pub pages: Vec<Vec<Vec<u8>>>,
+    /// The pages hold light in even steps (a full byte is the IBSP lightmap
+    /// level, 3), not on the IBSP byte curve.
+    pub even: bool,
     /// Deluxe bakes: per set, the direction page of each page (RGB, the
     /// light's direction as `d * 0.5 + 0.5`, Q3 axes).
     pub directions: Option<Vec<Vec<Vec<u8>>>>,
@@ -164,6 +167,7 @@ pub fn parse_lightmap_sets(bytes: &[u8]) -> Option<LightmapSets> {
         },
         sets,
         pages,
+        even: matches!(header.get("even"), Some(Value::Bool(true))),
         directions,
         grids,
     })
@@ -237,5 +241,36 @@ impl LightmapMix {
         if changed {
             self.revision += 1;
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::parse_lightmap_sets;
+
+    /// A one-texel sidecar with a sky set, `extra` in its header.
+    fn sidecar(extra: &str) -> Vec<u8> {
+        let header = format!(
+            concat!(
+                r#"{{"version":1,"pageSize":1,"pageCount":1,"moon":0.3,{}"#,
+                r#""grid":{{"origin":[0,0,0],"size":[1,1,1],"count":[1,1,1]}},"#,
+                r#""sets":[{{"name":"sky","kind":"sky","hour":12,"toSun":[0,0,1],"lightmaps":[0,3],"grid":[3,8]}}]}}"#
+            ),
+            extra
+        );
+        let mut bytes = b"DCYC".to_vec();
+        bytes.extend(u32::try_from(header.len()).expect("short").to_le_bytes());
+        bytes.extend(header.as_bytes());
+        bytes.resize(bytes.len().div_ceil(4) * 4, 0);
+        bytes.extend([4, 32, 120, 0, 0, 0, 0, 0, 0, 0, 0]);
+        bytes
+    }
+
+    #[test]
+    fn even_pages_say_so() {
+        let even = parse_lightmap_sets(&sidecar(r#""even":true,"#)).expect("a sidecar");
+        assert!(even.even);
+        assert_eq!(even.pages[0][0], [4, 32, 120]);
+        assert!(!parse_lightmap_sets(&sidecar("")).expect("a sidecar").even);
     }
 }
