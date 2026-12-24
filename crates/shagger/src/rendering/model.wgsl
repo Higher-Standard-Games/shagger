@@ -125,7 +125,7 @@ struct Material {
     // rgb: emissiveColor, w: 1 with an emissive texture.
     emissive: vec4f,
     // Skin shading (SkinShading), all zero for other materials.
-    // x: 1 skin, y: micro-normal tiling, z: its strength, w: second lobe's share.
+    // x: 1 skin (1.25 with painted creases), y: micro-normal tiling, z: its strength, w: second lobe's share.
     skin: vec4f,
     // rgb: how far each channel's diffuse normal blurs, w: first lobe's roughness scale.
     skin_scatter: vec4f,
@@ -907,7 +907,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // Ambient occlusion (glTF's occlusionTexture packed in the
         // metallic-roughness map's red): it darkens the sky's light and
         // the reflections, which reach into creases only in part.
-        let occlusion = (1.0 - material.maps.w * (1.0 - metal_rough.r)) * eye_shade;
+        let open = (1.0 - material.maps.w * (1.0 - metal_rough.r)) * eye_shade;
+        // SkinShading::painted_creases: the base colour is dark there already.
+        let painted = skin && material.skin.x > 1.125;
+        let occlusion = select(open, 1.0, painted);
         for (var i = 0; i < 4; i++) {
             let light = globals.lights[i];
             if light.kind.x == 1.0 {
@@ -1025,6 +1028,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
             diffuse += ambient * globals.environment.y * occlusion;
         }
+        if painted {
+            specular *= open;
+        }
         // MS_BRDF_ENERGY_CONSERVATION: the default BRDF lookup is always
         // bound, so direct specular and radiance gain back the energy a
         // single scattering loses (getEnergyConservationFactor; Babylon's
@@ -1050,7 +1056,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let r = reflect(-v, n);
             let brdf = environment_brdf(n_dot_v, roughness);
             let reflectance = f0 * brdf.x + vec3f(brdf.y);
-            color += reflection_fill(r, roughness) * draw.reflection.rgb * reflectance * draw.reflection.w * energy * occlusion;
+            color += reflection_fill(r, roughness) * draw.reflection.rgb * reflectance * draw.reflection.w * energy * open;
         } else if globals.image.x > 0.0 {
             // The supplied mip chain is prefiltered in linear light with
             // perceptual roughness spaced uniformly from zero to one.
@@ -1064,7 +1070,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             }
             let radiance = textureSampleLevel(specular_probe, probe_sampler, r, clamp(roughness, 0.0, 1.0) * globals.image.y).rgb;
             let reflectance = f0 * lookup.x + vec3f(lookup.y);
-            color += radiance * reflectance * globals.image.x * energy * occlusion;
+            color += radiance * reflectance * globals.image.x * energy * open;
         }
     }
     // The opt-in planar mirror (ModelDraw::mirror): the mirror view at this
