@@ -236,6 +236,7 @@ fn mixer_mixes_and_samples_as_shag_does() {
                 })
                 .collect(),
             pages: vec![Vec::new(); set_count],
+            even: false,
             directions: None,
             grids,
         });
