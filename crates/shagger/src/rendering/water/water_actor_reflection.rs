@@ -373,13 +373,11 @@ impl WaterActorReflection {
     #[must_use]
     pub fn bound(&self, patch: Option<usize>) -> Option<(&wgpu::TextureView, Mat4, [f32; 2])> {
         let target = self.target.as_ref()?;
-        (patch.is_some() && patch == self.patch).then(|| {
-            (
-                &target.colour,
-                self.matrix,
-                [1.0 / target.size.0 as f32, 1.0 / target.size.1 as f32],
-            )
-        })
+        (patch.is_some() && patch == self.patch).then_some((
+            &target.colour,
+            self.matrix,
+            [1.0 / target.size.0 as f32, 1.0 / target.size.1 as f32],
+        ))
     }
 
     /// The capture texture, once one exists (for binding).
