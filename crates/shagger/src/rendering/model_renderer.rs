@@ -2980,6 +2980,21 @@ impl ModelRenderer {
         normals: &[[f32; 3]],
         uvs: &[[f32; 2]],
     ) {
+        self.update_vertices_with_lightmap(gpu, model, primitive, positions, normals, uvs, &[]);
+    }
+
+    /// Like `update_vertices`, retaining the second UV set for a baked mesh.
+    #[allow(clippy::too_many_arguments)]
+    pub fn update_vertices_with_lightmap(
+        &mut self,
+        gpu: &Gpu,
+        model: ModelHandle,
+        primitive: usize,
+        positions: &[[f32; 3]],
+        normals: &[[f32; 3]],
+        uvs: &[[f32; 2]],
+        lightmap_uvs: &[[f32; 2]],
+    ) {
         let Some(p) = self
             .models
             .get_mut(model.0)
@@ -2994,7 +3009,7 @@ impl ModelRenderer {
             position,
             normal: normals.get(i).copied().unwrap_or([0.0, 1.0, 0.0]),
             uv: uvs.get(i).copied().unwrap_or([0.0, 0.0]),
-            lightmap_uv: [-1.0, -1.0],
+            lightmap_uv: lightmap_uvs.get(i).copied().unwrap_or([-1.0, -1.0]),
         }));
         let bytes: &[u8] = bytemuck::cast_slice(vertices);
         if bytes.len() as u64 <= p.vertex.size() {
