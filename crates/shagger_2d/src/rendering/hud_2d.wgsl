@@ -27,7 +27,13 @@ fn vs_main(@location(0) position: vec2<f32>, @location(1) uv: vec2<f32>, @locati
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4<f32> {
-    let coverage = textureSample(atlas, atlas_sampler, in.uv).r;
+    // Letters mostly lie on whole pixels: each pixel is one texel then, and
+    // not what the filter's rounding makes of it and its neighbours, by
+    // where the letter lies in the atlas.
+    let at = in.uv * vec2<f32>(textureDimensions(atlas));
+    let whole = all(abs(fract(at) - 0.5) < vec2<f32>(0.03125));
+    let between = textureSample(atlas, atlas_sampler, in.uv).r;
+    let coverage = select(between, textureLoad(atlas, vec2<i32>(at), 0).r, whole);
     return vec4<f32>(in.color.rgb, in.color.a * coverage);
 }
 
