@@ -1099,6 +1099,11 @@ impl ModelImages {
 
 static NEXT_RENDERER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A resident second set of room probes for a different area of a level.
+/// Switching sets reuses GPU textures and the same five shader bindings.
+#[derive(Default)]
+pub struct LocalProbeSet([Option<(wgpu::TextureView, [[f32; 4]; 3])>; 5]);
+
 pub struct ModelRenderer {
     identity: u64,
     gpu_serial: u64,
@@ -2124,6 +2129,11 @@ impl ModelRenderer {
             }
         }
         gpu.queue.submit([encoder.finish()]);
+    }
+
+    pub fn exchange_local_probes(&mut self, gpu: &Gpu, other: &mut LocalProbeSet) {
+        std::mem::swap(&mut self.local_probes, &mut other.0);
+        self.rebind_globals(gpu);
     }
 
     /// Install a bounded, box-projected reflection probe. Slots 0 through 4 are
