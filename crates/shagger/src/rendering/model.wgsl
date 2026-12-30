@@ -89,7 +89,7 @@ struct Globals {
     // How far each group of lightmap texels is toward the other atlas
     // (ModelRenderer::set_lightmap_blend), four groups to a row.
     lightmap_blend: array<vec4f, 8>,
-    local_boxes: array<LocalBox, 4>,
+    local_boxes: array<LocalBox, 5>,
 };
 
 struct Draw {
@@ -154,6 +154,7 @@ struct Material {
 @group(0) @binding(7) var local_probe_b: texture_cube<f32>;
 @group(0) @binding(8) var local_probe_c: texture_cube<f32>;
 @group(0) @binding(9) var local_probe_d: texture_cube<f32>;
+@group(0) @binding(10) var local_probe_e: texture_cube<f32>;
 
 fn inside_probe(volume: LocalBox, at: vec3f) -> bool {
     return volume.position.w > 0.0 && all(at > volume.lo.xyz) && all(at < volume.hi.xyz);
@@ -1087,6 +1088,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
         } else if local && inside_probe(globals.local_boxes[3], in.world_position) {
             let rad = local_radiance(local_probe_d, globals.local_boxes[3], in.world_position, reflect(-v, n), roughness);
+            color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
+        } else if local && inside_probe(globals.local_boxes[4], in.world_position) {
+            let rad = local_radiance(local_probe_e, globals.local_boxes[4], in.world_position, reflect(-v, n), roughness);
             color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
         } else if draw.reflection.w > 0.0 {
             let r = reflect(-v, n);

@@ -706,7 +706,7 @@ struct Globals {
     shadow_soft: [f32; 4],
     /// How far each lightmap group is toward the other atlas.
     lightmap_blend: [[f32; 4]; LIGHTMAP_GROUPS / 4],
-    local_boxes: [[[f32; 4]; 3]; 4],
+    local_boxes: [[[f32; 4]; 3]; 5],
 }
 
 #[repr(C)]
@@ -1116,7 +1116,7 @@ pub struct ModelRenderer {
     probe_sampler: wgpu::Sampler,
     /// The bound specular probe (the black one without).
     probe_view: wgpu::TextureView,
-    local_probes: [Option<(wgpu::TextureView, [[f32; 4]; 3])>; 4],
+    local_probes: [Option<(wgpu::TextureView, [[f32; 4]; 3])>; 5],
     black_probe: wgpu::TextureView,
     /// The opt-in shadow map ([`Self::set_shadow`]), its depth texture (a
     /// 1x1 stand-in when off) and comparison sampler.
@@ -1305,7 +1305,7 @@ fn uniform_entry(binding: u32, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
 /// probe and its sampler, the shadow map and its comparison sampler.
 struct GlobalsViews<'a> {
     probe: &'a wgpu::TextureView,
-    local: [&'a wgpu::TextureView; 4],
+    local: [&'a wgpu::TextureView; 5],
     sampler: &'a wgpu::Sampler,
     shadow: &'a wgpu::TextureView,
     shadow_sampler: &'a wgpu::Sampler,
@@ -1369,6 +1369,10 @@ fn model_globals_bind_group(
             wgpu::BindGroupEntry {
                 binding: 9,
                 resource: wgpu::BindingResource::TextureView(local[3]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(local[4]),
             },
         ],
     })
@@ -1503,6 +1507,7 @@ impl ModelRenderer {
                 texture_entry(7, wgpu::TextureViewDimension::Cube),
                 texture_entry(8, wgpu::TextureViewDimension::Cube),
                 texture_entry(9, wgpu::TextureViewDimension::Cube),
+                texture_entry(10, wgpu::TextureViewDimension::Cube),
                 sampler_entry(2),
                 // The shadow map and its comparison sampler.
                 wgpu::BindGroupLayoutEntry {
@@ -1617,7 +1622,7 @@ impl ModelRenderer {
         let mirror_stand_in = mirror_stand_in(gpu, color_format);
         let globals_views = GlobalsViews {
             probe: &black_probe,
-            local: [&black_probe; 4],
+            local: [&black_probe; 5],
             sampler: &probe_sampler,
             shadow: &shadow_map,
             shadow_sampler: &shadow_sampler,
@@ -1713,7 +1718,7 @@ impl ModelRenderer {
             globals_bind_group,
             probe_sampler,
             probe_view: black_probe.clone(),
-            local_probes: [None, None, None, None],
+            local_probes: std::array::from_fn(|_| None),
             black_probe,
             shadow: None,
             shadow_map,
@@ -2121,7 +2126,7 @@ impl ModelRenderer {
         gpu.queue.submit([encoder.finish()]);
     }
 
-    /// Install a bounded, box-projected reflection probe. Slots 0 through 3 are
+    /// Install a bounded, box-projected reflection probe. Slots 0 through 4 are
     /// shared by the main and reflected views. Only opted-in draws sample them.
     pub fn set_local_specular_probe(
         &mut self,
