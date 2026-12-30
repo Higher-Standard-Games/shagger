@@ -4739,10 +4739,12 @@ mod tests {
         };
         assert!(decal.uniform()[0][0] > 3.5, "the shader cuts it out");
         let Ok(gpu) = Gpu::headless() else { return };
-        // A quad facing the viewer whose normals run from up to down.
+        // A quad facing the viewer, who looks along +z, whose normals run from
+        // up to down.
         let mut mesh = MeshData::default();
         quad(&mut mesh, -1.0, 1.0, [1.0; 4]);
-        mesh.normals = mesh.positions.iter().map(|p| [0.0, p[1] * 0.9, 1.0]).collect();
+        mesh.indices.reverse();
+        mesh.normals = mesh.positions.iter().map(|p| [0.0, p[1] * 0.9, -1.0]).collect();
         mesh.uvs = vec![[0.0; 2]; mesh.positions.len()];
         // The scene's one light shines from below: the shade does not care.
         let picture = |mode| {
@@ -4761,7 +4763,7 @@ mod tests {
                 .upload_mesh(&gpu, &mesh, &material, MeshTextures::default(), mode)
                 .unwrap();
             let draw = ModelDraw::new(handle, 0, Mat4::IDENTITY);
-            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::Z * 9.0, &[draw], &[]);
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::NEG_Z * 9.0, &[draw], &[]);
             let rgba = render_to_rgba(&gpu, 8, 32, wgpu::Color::BLACK, |pass| renderer.draw_opaque(pass));
             (0..32).map(|y| rgba[(y * 8 + 4) * 4]).collect::<Vec<u8>>()
         };
