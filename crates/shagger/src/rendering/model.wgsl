@@ -89,7 +89,7 @@ struct Globals {
     // How far each group of lightmap texels is toward the other atlas
     // (ModelRenderer::set_lightmap_blend), four groups to a row.
     lightmap_blend: array<vec4f, 8>,
-    local_boxes: array<LocalBox, 2>,
+    local_boxes: array<LocalBox, 4>,
 };
 
 struct Draw {
@@ -152,6 +152,8 @@ struct Material {
 @group(0) @binding(5) var mirror_texture: texture_2d<f32>;
 @group(0) @binding(6) var local_probe_a: texture_cube<f32>;
 @group(0) @binding(7) var local_probe_b: texture_cube<f32>;
+@group(0) @binding(8) var local_probe_c: texture_cube<f32>;
+@group(0) @binding(9) var local_probe_d: texture_cube<f32>;
 
 fn inside_probe(volume: LocalBox, at: vec3f) -> bool {
     return volume.position.w > 0.0 && all(at > volume.lo.xyz) && all(at < volume.hi.xyz);
@@ -1080,6 +1082,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         } else if local && inside_probe(globals.local_boxes[1], in.world_position) {
             let rad = local_radiance(local_probe_b, globals.local_boxes[1], in.world_position, reflect(-v, n), roughness);
             color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
+        } else if local && inside_probe(globals.local_boxes[2], in.world_position) {
+            let rad = local_radiance(local_probe_c, globals.local_boxes[2], in.world_position, reflect(-v, n), roughness);
+            color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
+        } else if local && inside_probe(globals.local_boxes[3], in.world_position) {
+            let rad = local_radiance(local_probe_d, globals.local_boxes[3], in.world_position, reflect(-v, n), roughness);
+            color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
         } else if draw.reflection.w > 0.0 {
             let r = reflect(-v, n);
             let brdf = environment_brdf(n_dot_v, roughness);
@@ -1119,7 +1127,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         reflected /= 9.0;
         let facing = clamp(abs(dot(n, normalize(globals.eye.xyz - in.world_position))), 0.0, 1.0);
-        let strength = draw.mirror.x * (0.35 + 0.65 * pow(1.0 - facing, 3.0));
+        // Limit the horizontal projection to the polished face of a slab.
+        let planar = smoothstep(0.55, 0.96, abs(geometric_normal.y));
+        let strength = draw.mirror.x * planar * (0.35 + 0.65 * pow(1.0 - facing, 3.0));
         color = mix(color, reflected.rgb, clamp(strength * reflected.a, 0.0, 1.0));
     }
     // The material's emissive: emissiveColor times its texture, which
