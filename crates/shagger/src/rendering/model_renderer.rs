@@ -117,6 +117,9 @@ pub enum ModelMaterialMode {
     /// Lit as an eye ([`EyeShading`]): opaque, with texels below half
     /// alpha (a cornea shell) cut away.
     Eye(EyeShading),
+    /// Lit as a drawing ([`ToonShading`]): opaque unless its glTF alpha
+    /// mode blends.
+    Toon(ToonShading),
 }
 
 /// An opt-in shadow map for one directional light ([`ModelRenderer::set_shadow`]):
@@ -295,6 +298,83 @@ impl EyeShading {
             [a[0], a[1], a[2], self.cornea_roughness],
             [b[0], b[1], b[2], self.sclera_roughness],
             [self.socket_shadow, self.limbal_ring, self.lid_shadow, self.cornea_bulge],
+        ]
+    }
+}
+
+/// Opt-in cartoon shading for a lit material: one lit tone and one shaded
+/// with a hard edge between, one shine and a rim of light.
+///
+/// How bright and what colour comes from the scene (hemispheric and
+/// directional lights, dynamic lights, the environment or a lightmap), but
+/// evened out so that it has no side. Where the shade falls comes from a key
+/// that stands by the viewer, so a face is never lost to a lamp behind it.
+/// Metallic reflections, the specular probe and `ModelDraw::reflection` are
+/// left out; the planar mirror, emissive light, fog and outlines work as on
+/// any lit material.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ToonShading {
+    /// Where the key stands seen from the surface, a unit ball's front half:
+    /// to the viewer's right and up, the rest toward the viewer.
+    pub key: [f32; 2],
+    /// The cosine to the key at which light turns to shade: 0 for half a
+    /// ball, lower for less shade.
+    pub terminator: f32,
+    /// Half the width of the edge between them, in the same cosine.
+    pub edge: f32,
+    /// What the shade leaves of the light, per channel.
+    pub shade: Vec3,
+    /// 0 to 1: how much of the environment's own direction is evened out.
+    pub evenness: f32,
+    /// 0 to 1: how much of the scene's shadow map falls on it, as shade.
+    pub received: f32,
+    /// The rim's colour times strength; zero is none.
+    pub rim: Vec3,
+    /// How far in from the silhouette the rim reaches, 0 to 1.
+    pub rim_width: f32,
+    /// The shine's strength; 0 is none.
+    pub shine: f32,
+    /// The cosine at which the shine starts: nearer 1 is smaller.
+    pub shine_size: f32,
+    /// Whether it lies on another surface: texels below half alpha are cut
+    /// away, and it is drawn a few pixels' slope nearer the viewer, before
+    /// the depth an outline under it leaves.
+    pub decal: bool,
+}
+
+impl Default for ToonShading {
+    fn default() -> Self {
+        Self {
+            key: [-0.45, 0.6],
+            terminator: 0.12,
+            edge: 0.03,
+            shade: Vec3::new(0.46, 0.44, 0.58),
+            evenness: 0.75,
+            received: 0.0,
+            rim: Vec3::splat(0.6),
+            rim_width: 0.32,
+            shine: 0.0,
+            shine_size: 0.97,
+            decal: false,
+        }
+    }
+}
+
+impl ToonShading {
+    fn uniform(&self) -> [[f32; 4]; 4] {
+        // The key stays on the front half.
+        let [x, y] = self.key;
+        let out = x.hypot(y).max(1.0);
+        [
+            [
+                if self.decal { 4.0 } else { 3.0 },
+                self.terminator,
+                self.edge,
+                self.received,
+            ],
+            [self.shade.x, self.shade.y, self.shade.z, self.evenness],
+            [self.rim.x, self.rim.y, self.rim.z, self.rim_width],
+            [x / out, y / out, self.shine, self.shine_size],
         ]
     }
 }
@@ -728,6 +808,8 @@ struct PipelineKey {
     depth_write: bool,
     /// `depthFunction = ALWAYS`: drawn over whatever is there.
     depth_always: bool,
+    /// Laid on another surface ([`ToonShading::decal`]).
+    decal: bool,
     /// Drawn with `standard.wgsl`.
     standard: bool,
     /// Clockwise faces front: the world matrix mirrors.
@@ -750,6 +832,7 @@ impl PipelineKey {
             && self.blend == BlendKind::Opaque
             && self.depth_write
             && !self.depth_always
+            && !self.decal
             && !self.standard
             && !self.skinned
     }
@@ -773,6 +856,7 @@ fn pipeline_keys(
         cull: if material.two_sided { Cull::None } else { Cull::Back },
         depth_write: material.depth_write,
         depth_always: material.depth_always,
+        decal: material.decal,
         standard: material.standard,
         mirrored,
         skinned,
@@ -991,6 +1075,8 @@ struct GpuMaterial {
     standard: bool,
     depth_write: bool,
     depth_always: bool,
+    /// Laid on another surface ([`ToonShading::decal`]).
+    decal: bool,
     /// Back faces, then front faces (`separateCullingPass`).
     separate_culling: bool,
     /// Drawn into the shadow map when opaque: an eye's cut-away cornea
@@ -2528,6 +2614,7 @@ impl ModelRenderer {
                     // turns depth writes off (`setAlphaMode`).
                     depth_write: !params.disable_depth_write && !params.blends(),
                     depth_always: params.depth_always,
+                    decal: false,
                     separate_culling: params.separate_culling_pass && !params.back_face_culling,
                     casts_shadow: false,
                 });
@@ -2557,7 +2644,7 @@ impl ModelRenderer {
                 ModelMaterialMode::AddedLight => (BlendKind::Add, true, 1.0, 1.0),
                 ModelMaterialMode::Glass(alpha) => (BlendKind::Alpha, true, alpha, 0.0),
                 ModelMaterialMode::Eye(_) => (BlendKind::Opaque, m.double_sided, 1.0, 0.0),
-                ModelMaterialMode::Skin(_) => (
+                ModelMaterialMode::Skin(_) | ModelMaterialMode::Toon(_) => (
                     if m.alpha_mode == AlphaMode::Blend {
                         BlendKind::Alpha
                     } else {
@@ -2576,6 +2663,7 @@ impl ModelRenderer {
             let shading = match mode {
                 ModelMaterialMode::Skin(shading) => Some(shading.uniform()),
                 ModelMaterialMode::Eye(eye) => Some(eye.uniform()),
+                ModelMaterialMode::Toon(toon) => Some(toon.uniform()),
                 _ => None,
             };
             let uniform = MaterialUniform {
@@ -2639,6 +2727,7 @@ impl ModelRenderer {
                 standard: false,
                 depth_write: blend == BlendKind::Opaque,
                 depth_always: false,
+                decal: matches!(mode, ModelMaterialMode::Toon(toon) if toon.decal),
                 separate_culling: false,
                 casts_shadow: !matches!(mode, ModelMaterialMode::Eye(_)),
             });
@@ -3239,6 +3328,13 @@ impl ModelRenderer {
                         wgpu::DepthBiasState {
                             constant: -4,
                             slope_scale: -1.0,
+                            clamp: 0.0,
+                        }
+                    } else if key.decal {
+                        // Past the depth of an outline a few pixels wide.
+                        wgpu::DepthBiasState {
+                            constant: -16,
+                            slope_scale: -6.0,
                             clamp: 0.0,
                         }
                     } else {
@@ -4625,6 +4721,69 @@ mod tests {
         assert_eq!(skin[3][3], 0.028);
         assert_eq!(skin[1][3], 0.75);
         assert_eq!(skin[2][3], 1.3);
+    }
+
+    #[test]
+    fn toon_shades_in_two_tones_from_the_viewers_side() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+        let mark = ToonShading {
+            key: [3.0, 4.0],
+            ..Default::default()
+        }
+        .uniform();
+        assert_eq!(mark[0][0], 3.0);
+        assert_eq!(mark[3][..2], [0.6, 0.8]);
+        let decal = ToonShading {
+            decal: true,
+            ..Default::default()
+        };
+        assert!(decal.uniform()[0][0] > 3.5, "the shader cuts it out");
+        let Ok(gpu) = Gpu::headless() else { return };
+        // A quad facing the viewer whose normals run from up to down.
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 1.0, [1.0; 4]);
+        mesh.normals = mesh.positions.iter().map(|p| [0.0, p[1] * 0.9, 1.0]).collect();
+        mesh.uvs = vec![[0.0; 2]; mesh.positions.len()];
+        // The scene's one light shines from below: the shade does not care.
+        let picture = |mode| {
+            let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+            renderer.set_lights(vec![ModelLight::Directional {
+                direction: Vec3::Y,
+                diffuse: Vec3::splat(3.0),
+                specular: Vec3::ZERO,
+                intensity: 1.0,
+            }]);
+            let material = ModelMaterial {
+                double_sided: true,
+                ..Default::default()
+            };
+            let handle = renderer
+                .upload_mesh(&gpu, &mesh, &material, MeshTextures::default(), mode)
+                .unwrap();
+            let draw = ModelDraw::new(handle, 0, Mat4::IDENTITY);
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::Z * 9.0, &[draw], &[]);
+            let rgba = render_to_rgba(&gpu, 8, 32, wgpu::Color::BLACK, |pass| renderer.draw_opaque(pass));
+            (0..32).map(|y| rgba[(y * 8 + 4) * 4]).collect::<Vec<u8>>()
+        };
+        let toon = picture(ModelMaterialMode::Toon(ToonShading {
+            key: [0.0, 0.9],
+            rim: Vec3::ZERO,
+            ..Default::default()
+        }));
+        let (top, bottom) = (toon[2], toon[29]);
+        assert!(top > bottom && bottom > 0, "{toon:?}");
+        let between = toon.iter().filter(|c| **c != top && **c != bottom).count();
+        assert!(between <= 4, "two tones and an edge: {toon:?}");
+        // An untextured surface is opaque, so a decal of it is the same picture.
+        let decal = picture(ModelMaterialMode::Toon(ToonShading {
+            key: [0.0, 0.9],
+            rim: Vec3::ZERO,
+            decal: true,
+            ..Default::default()
+        }));
+        assert_eq!(decal, toon);
+        let lit = picture(ModelMaterialMode::Lit);
+        assert!(lit[2] < lit[29], "{lit:?}");
     }
 
     #[test]

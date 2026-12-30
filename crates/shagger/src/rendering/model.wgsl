@@ -125,6 +125,8 @@ struct Material {
     // rgb: emissiveColor, w: 1 with an emissive texture.
     emissive: vec4f,
     // Skin shading (SkinShading), all zero for other materials.
+    // A cartoon (ToonShading, x 3 or 4) and an eye (x 2) keep their own settings in
+    // these four; see toon_shade and eye_iris_uv.
     // x: 1 skin (1.25 with painted creases), y: micro-normal tiling, z: its strength, w: second lobe's share.
     skin: vec4f,
     // rgb: how far each channel's diffuse normal blurs, w: first lobe's roughness scale.
@@ -764,11 +766,39 @@ fn eye_iris_uv(in: VertexOut, uv: vec2f) -> vec3f {
 
 override SKIP_UNUSED_SHADING: bool = false;
 
+// A cartoon's picture (ToonShading) of a surface in `flat_light`, light that
+// has no side: one lit tone and one shaded, a hard-edged shine and a rim.
+// `reached` is how much of the shadowed light arrives.
+fn toon_shade(albedo: vec3f, n: vec3f, v: vec3f, flat_light: vec3f, reached: f32) -> vec3f {
+    // The key stands by the viewer, not in the scene: to their right, above.
+    let right = normalize(cross(vec3f(0.0, 1.0, 0.0), v) + vec3f(1e-5, 0.0, 0.0));
+    let up = cross(v, right);
+    let side = material.skin_transmission.xy;
+    let key = normalize(right * side.x + up * side.y + v * sqrt(max(1.0 - dot(side, side), 0.0)));
+    let edge = max(material.skin.z, 1e-3);
+    // An edge no thinner than a pixel, or it crawls.
+    let facing = dot(n, key);
+    let soft = max(edge, fwidth(facing) * 0.75);
+    let lit = smoothstep(material.skin.y - soft, material.skin.y + soft, facing)
+        * mix(1.0, smoothstep(0.3, 0.7, reached), material.skin.w);
+    var color = albedo * flat_light * mix(material.skin_scatter.rgb, vec3f(1.0), lit);
+    let shine = dot(n, normalize(key + v));
+    let shine_soft = max(0.006, fwidth(shine) * 0.75);
+    let size = material.skin_transmission.w;
+    color += flat_light * material.skin_transmission.z * lit * smoothstep(size - shine_soft, size + shine_soft, shine);
+    // The rim is light from above and behind: none under a chin or an arm.
+    let grazing = 1.0 - clamp(dot(n, v), 0.0, 1.0);
+    let width = material.skin_wrap.w;
+    let rim = smoothstep(1.0 - width, 1.0 - width * 0.6, grazing) * smoothstep(-0.2, 0.3, n.y);
+    return color + (albedo * 0.7 + vec3f(0.3)) * flat_light * material.skin_wrap.rgb * rim;
+}
+
 @fragment
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let mapped_uv = in.uv.x * draw.uv_rows.xy + in.uv.y * draw.uv_rows.zw + draw.uv_origin.xy;
     // Eyes (EyeShading): the iris seen through the refracting cornea.
-    let eye = material.skin.x > 1.5 && material.params.z < 0.5;
+    let eye = material.skin.x > 1.5 && material.skin.x < 2.5 && material.params.z < 0.5;
+    let toon = material.skin.x > 2.5 && material.params.z < 0.5;
     var uv = mapped_uv;
     var iris_distance = 4.0;
     var cornea_bulge = vec3f(0.0);
@@ -805,6 +835,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let frame = cotangent_frame(normalize(in.normal), in.world_position, uv, NORMAL_MAP_SIGNS);
     let albedo_color = select(material.base_color.rgb, draw.tint.rgb, draw.tint.w > 0.5);
     var albedo = pow(texel.rgb, vec3f(2.2)) * albedo_color * in.color.rgb;
+    // ToonShading.decal.
+    if toon && material.skin.x > 3.5 && texel.a < 0.5 {
+        discard;
+    }
     // The eye's lids and socket shade it away from the iris, and a dark
     // limbal ring closes the iris.
     var eye_shade = 1.0;
@@ -911,12 +945,17 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // SkinShading::painted_creases: the base colour is dark there already.
         let painted = skin && material.skin.x > 1.125;
         let occlusion = select(open, 1.0, painted);
+        // ToonShading: the light with no side to it, and the shadow cast here.
+        var flat_light = vec3f(0.0);
+        var reached = 1.0;
         for (var i = 0; i < 4; i++) {
             let light = globals.lights[i];
             if light.kind.x == 1.0 {
                 let ndl = clamp(dot(n, light.direction.xyz) * 0.5 + 0.5, 1e-6, 1.0);
                 let l = normalize(light.direction.xyz);
-                if skin {
+                if toon {
+                    flat_light += (light.ground.rgb + light.diffuse.rgb) * 0.5 * occlusion;
+                } else if skin {
                     diffuse += mix(light.ground.rgb, light.diffuse.rgb, skin_half_cosines(light.direction.xyz))
                         * occlusion;
                     specular += skin_specular(n, v, l, ndl, n_dot_v, roughness, f0) * light.diffuse.rgb * occlusion;
@@ -933,7 +972,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 if globals.shadow.x == f32(i + 1) {
                     visible = shadow_visibility(in.world_position, geometric_normal, in.clip.xy);
                 }
-                if skin {
+                if toon {
+                    reached = min(reached, visible);
+                    // What a ball turned every way takes of it on its lit half.
+                    flat_light += light.diffuse.rgb * (0.5 / PI);
+                } else if skin {
                     // Scattered light reaches a little way into the shadow:
                     // its penumbra turns red before it falls dark.
                     let penumbra = visible * (1.0 - visible) * 4.0;
@@ -947,7 +990,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 }
             }
         }
-        if draw.key_light.w > 0.0 {
+        if draw.key_light.w > 0.0 && toon {
+            flat_light += vec3f(draw.key_light.w * 0.5) * occlusion;
+        } else if draw.key_light.w > 0.0 {
             let ndl = clamp(dot(n, draw.key_light.xyz) * 0.5 + 0.5, 1e-6, 1.0);
             let light = vec3f(draw.key_light.w);
             if skin {
@@ -994,7 +1039,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let vdh = clamp(dot(v, h), 0.0, 1.0);
             let attenuation = 1.0 / max(distance_squared, 1e-6);
             let light_color = globals.dynamic.lights[3u * i + 1u].rgb * attenuation;
-            if skin {
+            if toon {
+                flat_light += light_color * (smoothstep(-0.1, 0.2, dot(n, l)) * 0.6 / PI);
+            } else if skin {
                 diffuse += light_color * (skin_cosines(l) * diffuse_brdf(ndl, n_dot_v, vdh, roughness)
                     + skin_transmission(v, l) / PI);
                 specular += skin_specular(n, v, l, ndl, n_dot_v, roughness, f0) * light_color;
@@ -1012,7 +1059,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // millimetres of scattering shows.
         if globals.environment.x > 0.5 {
             var ambient: vec3f;
-            if skin {
+            if toon {
+                // The mean of what arrives from everywhere, and as much of its
+                // direction as the material keeps.
+                ambient = mix(environment_irradiance(n), globals.irradiance[0].rgb * 0.282095, material.skin_scatter.w);
+                flat_light += ambient * globals.environment.y * occlusion;
+            } else if skin {
                 let w = material.skin_wrap.rgb;
                 let along = vec3f(
                     environment_irradiance(skin_normals[0]).r,
@@ -1027,6 +1079,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
                 ambient = environment_irradiance(n);
             }
             diffuse += ambient * globals.environment.y * occlusion;
+        }
+        if toon && has_irradiance && inspection < 7u {
+            flat_light = irradiance;
         }
         if painted {
             specular *= open;
@@ -1049,15 +1104,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             specular += vec3f(catchlight * material.skin.w * eye_shade);
         }
         color = diffuse * albedo * (1.0 - metallic) + specular * energy;
+        if toon {
+            color = toon_shade(albedo, n, v, flat_light, reached);
+        }
         // A reflection texture with no irradiance (its spherical polynomial
         // is empty): specular only, the fill along the reflected view ray,
         // times reflectionColor and environmentIntensity.
-        if draw.reflection.w > 0.0 {
+        if draw.reflection.w > 0.0 && !toon {
             let r = reflect(-v, n);
             let brdf = environment_brdf(n_dot_v, roughness);
             let reflectance = f0 * brdf.x + vec3f(brdf.y);
             color += reflection_fill(r, roughness) * draw.reflection.rgb * reflectance * draw.reflection.w * energy * open;
-        } else if globals.image.x > 0.0 {
+        } else if globals.image.x > 0.0 && !toon {
             // The supplied mip chain is prefiltered in linear light with
             // perceptual roughness spaced uniformly from zero to one.
             var r = reflect(-v, n);
