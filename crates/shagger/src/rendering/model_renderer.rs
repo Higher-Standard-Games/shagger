@@ -508,6 +508,8 @@ pub struct ModelDraw {
     /// ([`ModelRenderer::set_mirror_texture`]), 0 to 1; 0 (none) by
     /// default. Not SHAG's: an opt-in for an ice sheet.
     pub mirror: f32,
+    /// Fade the mirror on steep faces of a horizontal slab, such as a table rim.
+    pub horizontal_mirror: bool,
     /// The outline's width is in target pixels
     /// ([`ModelRenderer::set_target_size`]) rather than bind-space units,
     /// so it stays one weight at any distance. Not SHAG's; off by default.
@@ -609,6 +611,7 @@ impl ModelDraw {
             key_light: None,
             pole_ripple: None,
             mirror: 0.0,
+            horizontal_mirror: false,
             outline_in_pixels: false,
             material: None,
         }
@@ -3770,7 +3773,7 @@ impl ModelRenderer {
                     draw.mirror.max(0.0),
                     f32::from(u8::from(draw.outline_in_pixels)),
                     f32::from(u8::from(draw.local_reflections)),
-                    0.0,
+                    f32::from(u8::from(draw.horizontal_mirror)),
                 ],
             };
             bytes[at..at + size].copy_from_slice(bytemuck::bytes_of(&uniform));
@@ -5000,6 +5003,18 @@ mod tests {
             let right = wall[(4 * 32 + 29) * 4];
             assert_eq!((left, right), if normal.x > 0.0 { (255, 0) } else { (0, 255) });
         }
+        // A vertical face on a tabletop mesh must not pick up its top reflection.
+        let rim = ModelDraw {
+            mirror: 1.0,
+            horizontal_mirror: true,
+            cull: false,
+            ..ModelDraw::new(floor, 0, Mat4::IDENTITY)
+        };
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &[rim], &[]);
+        let rgba = crate::rendering::offscreen::render_to_rgba(&gpu, 32, 32, wgpu::Color::BLACK, |pass| {
+            renderer.draw_opaque(pass);
+        });
+        assert!(rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]));
         // Unbound, the floor is its own black again.
         renderer.set_mirror_texture(&gpu, None);
         renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws[..1], &[]);

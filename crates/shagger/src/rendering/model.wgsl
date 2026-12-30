@@ -118,7 +118,7 @@ struct Draw {
     ripple_tint: vec4f,
     ripple_rings: vec4f,
     // x: the planar mirror's strength (0 none); y: 1 when the outline's
-    // width is in target pixels; z enables local reflections.
+    // width is in target pixels; z enables local reflections; w masks slab edges.
     mirror: vec4f,
 };
 
@@ -1128,7 +1128,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         reflected /= 9.0;
         let facing = clamp(abs(dot(n, normalize(globals.eye.xyz - in.world_position))), 0.0, 1.0);
         // Limit the horizontal projection to the polished face of a slab.
-        let planar = smoothstep(0.55, 0.96, abs(geometric_normal.y));
+        let planar = select(1.0, smoothstep(0.55, 0.96, abs(geometric_normal.y)), draw.mirror.w > 0.5);
         let strength = draw.mirror.x * planar * (0.35 + 0.65 * pow(1.0 - facing, 3.0));
         color = mix(color, reflected.rgb, clamp(strength * reflected.a, 0.0, 1.0));
     }
