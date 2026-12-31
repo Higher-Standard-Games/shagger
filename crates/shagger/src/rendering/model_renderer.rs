@@ -573,6 +573,9 @@ pub struct ModelDraw {
     pub outline: Option<Outline>,
     /// A lit material's reflection fill (the blade's `BladeEnvironment`).
     pub reflection: Option<ReflectionFill>,
+    /// Prefer a local reflection within its box. The first containing volume
+    /// wins, falling back to the fill or scene probe everywhere else.
+    pub local_reflections: bool,
     /// Left out when its box is outside the view (Babylon's frustum
     /// culling of an active mesh). False for a draw its joints carry away
     /// from `world` (a ragdoll's bones), whose box says nothing.
@@ -585,6 +588,8 @@ pub struct ModelDraw {
     /// ([`ModelRenderer::set_mirror_texture`]), 0 to 1; 0 (none) by
     /// default. Not SHAG's: an opt-in for an ice sheet.
     pub mirror: f32,
+    /// Fade the mirror on steep faces of a horizontal slab, such as a table rim.
+    pub horizontal_mirror: bool,
     /// The outline's width is in target pixels
     /// ([`ModelRenderer::set_target_size`]) rather than bind-space units,
     /// so it stays one weight at any distance. Not SHAG's; off by default.
@@ -681,10 +686,12 @@ impl ModelDraw {
             cloth: None,
             outline: None,
             reflection: None,
+            local_reflections: false,
             cull: true,
             key_light: None,
             pole_ripple: None,
             mirror: 0.0,
+            horizontal_mirror: false,
             outline_in_pixels: false,
             material: None,
         }
@@ -779,6 +786,7 @@ struct Globals {
     shadow_soft: [f32; 4],
     /// How far each lightmap group is toward the other atlas.
     lightmap_blend: [[f32; 4]; LIGHTMAP_GROUPS / 4],
+    local_boxes: [[[f32; 4]; 3]; 5],
 }
 
 #[repr(C)]
@@ -1177,6 +1185,11 @@ impl ModelImages {
 
 static NEXT_RENDERER: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
 
+/// A resident second set of room probes for a different area of a level.
+/// Switching sets reuses GPU textures and the same five shader bindings.
+#[derive(Default)]
+pub struct LocalProbeSet([Option<(wgpu::TextureView, [[f32; 4]; 3])>; 5]);
+
 pub struct ModelRenderer {
     identity: u64,
     gpu_serial: u64,
@@ -1194,6 +1207,7 @@ pub struct ModelRenderer {
     probe_sampler: wgpu::Sampler,
     /// The bound specular probe (the black one without).
     probe_view: wgpu::TextureView,
+    local_probes: [Option<(wgpu::TextureView, [[f32; 4]; 3])>; 5],
     black_probe: wgpu::TextureView,
     /// The opt-in shadow map ([`Self::set_shadow`]), its depth texture (a
     /// 1x1 stand-in when off) and comparison sampler.
@@ -1382,6 +1396,7 @@ fn uniform_entry(binding: u32, dynamic: bool) -> wgpu::BindGroupLayoutEntry {
 /// probe and its sampler, the shadow map and its comparison sampler.
 struct GlobalsViews<'a> {
     probe: &'a wgpu::TextureView,
+    local: [&'a wgpu::TextureView; 5],
     sampler: &'a wgpu::Sampler,
     shadow: &'a wgpu::TextureView,
     shadow_sampler: &'a wgpu::Sampler,
@@ -1396,6 +1411,7 @@ fn model_globals_bind_group(
 ) -> wgpu::BindGroup {
     let GlobalsViews {
         probe,
+        local,
         sampler,
         shadow,
         shadow_sampler,
@@ -1428,6 +1444,26 @@ fn model_globals_bind_group(
             wgpu::BindGroupEntry {
                 binding: 5,
                 resource: wgpu::BindingResource::TextureView(mirror),
+            },
+            wgpu::BindGroupEntry {
+                binding: 6,
+                resource: wgpu::BindingResource::TextureView(local[0]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 7,
+                resource: wgpu::BindingResource::TextureView(local[1]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 8,
+                resource: wgpu::BindingResource::TextureView(local[2]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 9,
+                resource: wgpu::BindingResource::TextureView(local[3]),
+            },
+            wgpu::BindGroupEntry {
+                binding: 10,
+                resource: wgpu::BindingResource::TextureView(local[4]),
             },
         ],
     })
@@ -1558,6 +1594,11 @@ impl ModelRenderer {
             entries: &[
                 uniform_entry(0, false),
                 texture_entry(1, wgpu::TextureViewDimension::Cube),
+                texture_entry(6, wgpu::TextureViewDimension::Cube),
+                texture_entry(7, wgpu::TextureViewDimension::Cube),
+                texture_entry(8, wgpu::TextureViewDimension::Cube),
+                texture_entry(9, wgpu::TextureViewDimension::Cube),
+                texture_entry(10, wgpu::TextureViewDimension::Cube),
                 sampler_entry(2),
                 // The shadow map and its comparison sampler.
                 wgpu::BindGroupLayoutEntry {
@@ -1672,6 +1713,7 @@ impl ModelRenderer {
         let mirror_stand_in = mirror_stand_in(gpu, color_format);
         let globals_views = GlobalsViews {
             probe: &black_probe,
+            local: [&black_probe; 5],
             sampler: &probe_sampler,
             shadow: &shadow_map,
             shadow_sampler: &shadow_sampler,
@@ -1767,6 +1809,7 @@ impl ModelRenderer {
             globals_bind_group,
             probe_sampler,
             probe_view: black_probe.clone(),
+            local_probes: std::array::from_fn(|_| None),
             black_probe,
             shadow: None,
             shadow_map,
@@ -1983,6 +2026,10 @@ impl ModelRenderer {
         self.invalidate_bundles();
         let views = GlobalsViews {
             probe: &self.probe_view,
+            local: self
+                .local_probes
+                .each_ref()
+                .map(|p| p.as_ref().map_or(&self.black_probe, |entry| &entry.0)),
             sampler: &self.probe_sampler,
             shadow: &self.shadow_map,
             shadow_sampler: &self.shadow_sampler,
@@ -2168,6 +2215,44 @@ impl ModelRenderer {
             }
         }
         gpu.queue.submit([encoder.finish()]);
+    }
+
+    pub fn exchange_local_probes(&mut self, gpu: &Gpu, other: &mut LocalProbeSet) {
+        std::mem::swap(&mut self.local_probes, &mut other.0);
+        self.rebind_globals(gpu);
+    }
+
+    /// Install a bounded, box-projected reflection probe. Slots 0 through 4 are
+    /// shared by the main and reflected views. Only opted-in draws sample them.
+    pub fn set_local_specular_probe(
+        &mut self,
+        gpu: &Gpu,
+        slot: usize,
+        probe: &SpecularProbe,
+        position: Vec3,
+        min: Vec3,
+        max: Vec3,
+    ) -> Result<(), &'static str> {
+        let entry = self.local_probes.get_mut(slot).ok_or("invalid local probe slot")?;
+        if !position.is_finite()
+            || !min.is_finite()
+            || !max.is_finite()
+            || !position.cmpgt(min).all()
+            || !position.cmplt(max).all()
+        {
+            return Err("invalid local probe box");
+        }
+        let view = probe.upload(gpu)?;
+        *entry = Some((
+            view,
+            [
+                position.extend(probe.intensity).into(),
+                min.extend((probe.levels.len() - 1) as f32).into(),
+                max.extend(0.).into(),
+            ],
+        ));
+        self.rebind_globals(gpu);
+        Ok(())
     }
 
     /// Bind one box-projected cubemap. Points outside the box use its original direction.
@@ -3541,6 +3626,10 @@ impl ModelRenderer {
             irradiance: self.irradiance,
             shadow_soft: [0.0; 4],
             lightmap_blend: self.lightmap_blend,
+            local_boxes: self
+                .local_probes
+                .each_ref()
+                .map(|p| p.as_ref().map_or([[0.; 4]; 3], |entry| entry.1)),
         };
         // The shadow, when its light is a directional one.
         let shadow = self.shadow.and_then(|shadow| match self.lights.get(shadow.light) {
@@ -3794,8 +3883,8 @@ impl ModelRenderer {
                 mirror: [
                     draw.mirror.max(0.0),
                     f32::from(u8::from(draw.outline_in_pixels)),
-                    0.0,
-                    0.0,
+                    f32::from(u8::from(draw.local_reflections)),
+                    f32::from(u8::from(draw.horizontal_mirror)),
                 ],
             };
             bytes[at..at + size].copy_from_slice(bytemuck::bytes_of(&uniform));
@@ -5090,6 +5179,18 @@ mod tests {
             let right = wall[(4 * 32 + 29) * 4];
             assert_eq!((left, right), if normal.x > 0.0 { (255, 0) } else { (0, 255) });
         }
+        // A vertical face on a tabletop mesh must not pick up its top reflection.
+        let rim = ModelDraw {
+            mirror: 1.0,
+            horizontal_mirror: true,
+            cull: false,
+            ..ModelDraw::new(floor, 0, Mat4::IDENTITY)
+        };
+        renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &[rim], &[]);
+        let rgba = crate::rendering::offscreen::render_to_rgba(&gpu, 32, 32, wgpu::Color::BLACK, |pass| {
+            renderer.draw_opaque(pass);
+        });
+        assert!(rgba.chunks(4).all(|p| p[..3] == [0, 0, 0]));
         // Unbound, the floor is its own black again.
         renderer.set_mirror_texture(&gpu, None);
         renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &draws[..1], &[]);

@@ -50,6 +50,12 @@ struct DynamicLights {
     lights: array<vec4f, 48>,
 };
 
+struct LocalBox {
+    position: vec4f, // w is intensity, zero when unused
+    lo: vec4f,       // w is maximum roughness mip
+    hi: vec4f,
+};
+
 struct Globals {
     view_proj: mat4x4f,
     eye: vec4f,
@@ -83,6 +89,7 @@ struct Globals {
     // How far each group of lightmap texels is toward the other atlas
     // (ModelRenderer::set_lightmap_blend), four groups to a row.
     lightmap_blend: array<vec4f, 8>,
+    local_boxes: array<LocalBox, 5>,
 };
 
 struct Draw {
@@ -111,7 +118,7 @@ struct Draw {
     ripple_tint: vec4f,
     ripple_rings: vec4f,
     // x: the planar mirror's strength (0 none); y: 1 when the outline's
-    // width is in target pixels.
+    // width is in target pixels; z enables local reflections; w masks slab edges.
     mirror: vec4f,
 };
 
@@ -145,6 +152,23 @@ struct Material {
 // The opt-in planar mirror's view (ModelRenderer::set_mirror_texture),
 // drawn flipped left to right ([`mirror_view_projection`]).
 @group(0) @binding(5) var mirror_texture: texture_2d<f32>;
+@group(0) @binding(6) var local_probe_a: texture_cube<f32>;
+@group(0) @binding(7) var local_probe_b: texture_cube<f32>;
+@group(0) @binding(8) var local_probe_c: texture_cube<f32>;
+@group(0) @binding(9) var local_probe_d: texture_cube<f32>;
+@group(0) @binding(10) var local_probe_e: texture_cube<f32>;
+
+fn inside_probe(volume: LocalBox, at: vec3f) -> bool {
+    return volume.position.w > 0.0 && all(at > volume.lo.xyz) && all(at < volume.hi.xyz);
+}
+
+fn local_radiance(probe: texture_cube<f32>, volume: LocalBox, at: vec3f, r: vec3f, roughness: f32) -> vec3f {
+    let wall = select(volume.lo.xyz, volume.hi.xyz, r >= vec3f(0.0));
+    let distances = abs(wall - at) / max(abs(r), vec3f(1e-5));
+    let distance = min(distances.x, min(distances.y, distances.z));
+    let ray = at + r * distance - volume.position.xyz;
+    return textureSampleLevel(probe, probe_sampler, ray, clamp(roughness, 0.0, 1.0) * volume.lo.w).rgb * volume.position.w;
+}
 
 // How much of the shadowed light reaches `p` (1 lit, 0 shadowed): the map
 // compared over a disc of taps, each filtered bilinearly. Outside the map,
@@ -1110,7 +1134,23 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // A reflection texture with no irradiance (its spherical polynomial
         // is empty): specular only, the fill along the reflected view ray,
         // times reflectionColor and environmentIntensity.
-        if draw.reflection.w > 0.0 && !toon {
+        let local = draw.mirror.z > 0.5 && !toon;
+        if local && inside_probe(globals.local_boxes[0], in.world_position) {
+            let rad = local_radiance(local_probe_a, globals.local_boxes[0], in.world_position, reflect(-v, n), roughness);
+            color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
+        } else if local && inside_probe(globals.local_boxes[1], in.world_position) {
+            let rad = local_radiance(local_probe_b, globals.local_boxes[1], in.world_position, reflect(-v, n), roughness);
+            color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
+        } else if local && inside_probe(globals.local_boxes[2], in.world_position) {
+            let rad = local_radiance(local_probe_c, globals.local_boxes[2], in.world_position, reflect(-v, n), roughness);
+            color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
+        } else if local && inside_probe(globals.local_boxes[3], in.world_position) {
+            let rad = local_radiance(local_probe_d, globals.local_boxes[3], in.world_position, reflect(-v, n), roughness);
+            color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
+        } else if local && inside_probe(globals.local_boxes[4], in.world_position) {
+            let rad = local_radiance(local_probe_e, globals.local_boxes[4], in.world_position, reflect(-v, n), roughness);
+            color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
+        } else if draw.reflection.w > 0.0 && !toon {
             let r = reflect(-v, n);
             let brdf = environment_brdf(n_dot_v, roughness);
             let reflectance = f0 * brdf.x + vec3f(brdf.y);
@@ -1149,7 +1189,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         }
         reflected /= 9.0;
         let facing = clamp(abs(dot(n, normalize(globals.eye.xyz - in.world_position))), 0.0, 1.0);
-        let strength = draw.mirror.x * (0.35 + 0.65 * pow(1.0 - facing, 3.0));
+        // Limit the horizontal projection to the polished face of a slab.
+        let planar = select(1.0, smoothstep(0.55, 0.96, abs(geometric_normal.y)), draw.mirror.w > 0.5);
+        let strength = draw.mirror.x * planar * (0.35 + 0.65 * pow(1.0 - facing, 3.0));
         color = mix(color, reflected.rgb, clamp(strength * reflected.a, 0.0, 1.0));
     }
     // The material's emissive: emissiveColor times its texture, which
