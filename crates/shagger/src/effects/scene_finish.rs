@@ -74,6 +74,7 @@ struct Frame {
     occlusion: [f32; 4],
     finish: [f32; 4],
     grade: [f32; 4],
+    temporal_weights: [[f32; 4]; 3],
 }
 
 // All passes share the frame uniform and sampler. Keep the finite set of
@@ -251,6 +252,11 @@ impl SceneFinish {
                 grade: settings
                     .film
                     .map_or([0.0; 4], |f| [f.exposure, f.contrast, f.saturation, f.dark_saturation]),
+                temporal_weights: if settings.temporal {
+                    temporal_weights(jitter * Vec2::new(0.5, -0.5) * Vec2::new(size.0 as f32, size.1 as f32))
+                } else {
+                    [[0.0; 4]; 3]
+                },
             }),
         );
         self.frames = self.frames.wrapping_add(1);
@@ -470,6 +476,19 @@ fn pipeline(
     })
 }
 
+// The temporal reconstruction kernel depends only on the pixel shift.
+// The fourth lane of each row pads the uniform to a vec4.
+fn temporal_weights(shift: Vec2) -> [[f32; 4]; 3] {
+    let mut rows = [[0.0; 4]; 3];
+    for (y, row) in rows.iter_mut().enumerate() {
+        for (x, weight) in row[..3].iter_mut().enumerate() {
+            let off = Vec2::new(x as f32 - 1.0, y as f32 - 1.0) - shift;
+            *weight = (-2.29 * off.length_squared()).exp();
+        }
+    }
+    rows
+}
+
 /// Where in the pixel frame `n` is drawn, -0.5 to 0.5: Halton's (2, 3).
 fn jitter(n: u32) -> Vec2 {
     let halton = |base: u32| {
@@ -523,6 +542,17 @@ mod tests {
             assert!(changed.iter().all(|b| !both.contains(b)));
         }
         gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
+
+    #[test]
+    fn temporal_kernel_tracks_subpixel_shift() {
+        let centre = temporal_weights(Vec2::ZERO);
+        assert_eq!(centre[1][1], 1.0);
+        assert_eq!(centre[0][1], centre[1][2]);
+        let shifted = temporal_weights(Vec2::new(0.375, -0.125));
+        assert!(shifted[1][2] > shifted[1][0]);
+        assert!(shifted[0][1] > shifted[2][1]);
+        assert_eq!(shifted[0][3], 0.0);
     }
 
     #[test]

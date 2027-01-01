@@ -14,6 +14,7 @@ struct Frame {
     // x: exposure, or 0 to leave the light as it is; y: contrast; z: colour;
     // w: the share of the colour that is left in the dark.
     grade: vec4f,
+    temporal_weights: array<vec4f, 3>,
 }
 
 @group(0) @binding(0) var<uniform> frame: Frame;
@@ -46,11 +47,14 @@ fn linear_depth(d: f32) -> f32 {
 // ---- Ambient occlusion (Jimenez et al., Practical Realtime Strategies for
 // Accurate Indirect Occlusion), at half size from the depth alone. ----
 
-fn view_position(pixel: vec2i, size: vec2i) -> vec3f {
-    let at = clamp(pixel, vec2i(0), size - 1);
-    let z = linear_depth(textureLoad(depth, at, 0));
+fn reconstruct(at: vec2i, size: vec2i, z: f32) -> vec3f {
     let ndc = (vec2f(at) + 0.5) / vec2f(size) * vec2f(2.0, -2.0) + vec2f(-1.0, 1.0);
     return vec3f((ndc - frame.jitter.xy) * frame.lens.xy * z, z);
+}
+
+fn view_position(pixel: vec2i, size: vec2i) -> vec3f {
+    let at = clamp(pixel, vec2i(0), size - 1);
+    return reconstruct(at, size, linear_depth(textureLoad(depth, at, 0)));
 }
 
 // The shorter side at an outline, so that a normal never spans two surfaces.
@@ -74,17 +78,17 @@ fn occlusion_main(@builtin(position) screen: vec4f) -> @location(0) vec4f {
     if d >= 1.0 {
         return vec4f(1.0, 65000.0, 0.0, 0.0);
     }
-    let p = view_position(pixel, size);
-    let dx = nearer(view_position(pixel + vec2i(1, 0), size) - p, p - view_position(pixel - vec2i(1, 0), size));
-    let dy = nearer(view_position(pixel - vec2i(0, 1), size) - p, p - view_position(pixel + vec2i(0, 1), size));
-    let v = normalize(-p);
-    var n = normalize(cross(dy, dx) + vec3f(0.0, 0.0, -1e-9));
-    n = select(-n, n, dot(n, v) > 0.0);
+    let p = reconstruct(min(pixel, size - 1), size, linear_depth(d));
     let radius = frame.occlusion.x;
     let wide = min(radius / (frame.lens.y * p.z) * 0.5 * f32(size.y), 0.22 * f32(size.y));
     if wide < 1.5 {
         return vec4f(1.0, p.z, 0.0, 0.0);
     }
+    let dx = nearer(view_position(pixel + vec2i(1, 0), size) - p, p - view_position(pixel - vec2i(1, 0), size));
+    let dy = nearer(view_position(pixel - vec2i(0, 1), size) - p, p - view_position(pixel + vec2i(0, 1), size));
+    let v = normalize(-p);
+    var n = normalize(cross(dy, dx) + vec3f(0.0, 0.0, -1e-9));
+    n = select(-n, n, dot(n, v) > 0.0);
     let noise = fract(block_noise(vec2u(screen.xy)) + frame.jitter.z * 0.61803399);
     let along = fract(block_noise(vec2u(screen.yx) + vec2u(1u, 2u)) + frame.jitter.z * 0.75487767);
     let slices = i32(frame.occlusion.z);
@@ -130,6 +134,9 @@ fn occlude_main(@builtin(position) screen: vec4f) -> @location(0) vec4f {
         return vec4f(1.0);
     }
     let z = linear_depth(d);
+    if z >= 60.0 {
+        return vec4f(1.0);
+    }
     let limit = vec2i(textureDimensions(other)) - 1;
     let corner = vec2i(floor(screen.xy * 0.5 - 0.5)) - 1;
     var sum = 0.0;
@@ -200,8 +207,6 @@ fn temporal_main(@builtin(position) screen: vec4f) -> @location(0) vec4f {
     let dims = vec2i(textureDimensions(source));
     let size = vec2f(dims);
     let pixel = vec2i(screen.xy);
-    // Where this pixel's centre was drawn, in pixels.
-    let shift = frame.jitter.xy * vec2f(0.5, -0.5) * size;
     var near = 1.0;
     var near_at = vec2i(0);
     var sum = vec3f(0.0);
@@ -217,8 +222,7 @@ fn temporal_main(@builtin(position) screen: vec4f) -> @location(0) vec4f {
                 near_at = vec2i(x, y);
             }
             let c = to_ycocg(squeeze(textureLoad(source, at, 0).rgb));
-            let off = vec2f(vec2i(x, y)) - shift;
-            let w = exp(-2.29 * dot(off, off));
+            let w = frame.temporal_weights[y + 1][x + 1];
             sum += c * w;
             weight += w;
             mean += c;
