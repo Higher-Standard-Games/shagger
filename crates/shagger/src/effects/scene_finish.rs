@@ -15,7 +15,7 @@
 //! Every effect is off until its setting asks for it, and with all of them
 //! off nothing is drawn and the frame is the scene's own.
 
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 
 use bytemuck::{Pod, Zeroable};
 use glam::{Mat4, Vec2, Vec3};
@@ -76,7 +76,16 @@ struct Frame {
     grade: [f32; 4],
 }
 
+// All passes share the frame uniform and sampler. Keep the finite set of
+// source pairs (including both temporal histories) for the current HDR views.
+struct Inputs {
+    color: wgpu::TextureView,
+    depth: wgpu::TextureView,
+    groups: Vec<(wgpu::TextureView, wgpu::TextureView, wgpu::BindGroup)>,
+}
+
 struct Targets {
+    inputs: RefCell<Option<Inputs>>,
     size: (u32, u32),
     occlusion: wgpu::TextureView,
     history: [wgpu::TextureView; 2],
@@ -89,6 +98,7 @@ impl Targets {
         let hdr = |label, size| render_target(gpu, label, size, HDR_FORMAT);
         let part = |by: u32| (size.0.div_ceil(by), size.1.div_ceil(by));
         Self {
+            inputs: RefCell::default(),
             size,
             occlusion: render_target(gpu, "occlusion", part(2), OCCLUSION_FORMAT),
             history: [hdr("history a", size), hdr("history b", size)],
@@ -258,7 +268,7 @@ impl SceneFinish {
         let Some(targets) = self.targets_of(hdr).filter(|_| self.settings.occlusion > 0.0) else {
             return;
         };
-        let pass = Pass { finish: self, hdr };
+        let mut pass = Pass::new(self, targets, hdr);
         pass.draw(
             encoder,
             &self.pipelines.occlusion,
@@ -284,7 +294,7 @@ impl SceneFinish {
         let Some(targets) = self.targets_of(hdr) else {
             return &hdr.color;
         };
-        let pass = Pass { finish: self, hdr };
+        let mut pass = Pass::new(self, targets, hdr);
         let mut scene = &hdr.color;
         if settings.temporal {
             let old = self.latest.get();
@@ -331,13 +341,30 @@ impl SceneFinish {
 /// One frame's passes.
 struct Pass<'a> {
     finish: &'a SceneFinish,
-    hdr: &'a HdrTarget,
+    inputs: std::cell::RefMut<'a, Inputs>,
 }
 
-impl Pass<'_> {
+impl<'a> Pass<'a> {
+    fn new(finish: &'a SceneFinish, targets: &'a Targets, hdr: &HdrTarget) -> Self {
+        let inputs = std::cell::RefMut::map(targets.inputs.borrow_mut(), |slot| {
+            if slot
+                .as_ref()
+                .is_some_and(|i| i.color != hdr.color || i.depth != hdr.depth)
+            {
+                *slot = None;
+            }
+            slot.get_or_insert_with(|| Inputs {
+                color: hdr.color.clone(),
+                depth: hdr.depth.clone(),
+                groups: Vec::new(),
+            })
+        });
+        Self { finish, inputs }
+    }
+
     /// `pipeline` over all of `target`, or over what is there with `keep`.
     fn draw(
-        &self,
+        &mut self,
         encoder: &mut wgpu::CommandEncoder,
         pipeline: &wgpu::RenderPipeline,
         source: &wgpu::TextureView,
@@ -345,27 +372,37 @@ impl Pass<'_> {
         target: &wgpu::TextureView,
         keep: bool,
     ) {
-        let texture = |binding, view| wgpu::BindGroupEntry {
-            binding,
-            resource: wgpu::BindingResource::TextureView(view),
-        };
-        let bindings = self.finish.device.create_bind_group(&wgpu::BindGroupDescriptor {
-            label: Some("scene finish"),
-            layout: &self.finish.layout,
-            entries: &[
-                wgpu::BindGroupEntry {
-                    binding: 0,
-                    resource: self.finish.uniform.as_entire_binding(),
-                },
-                texture(1, source),
-                texture(2, &self.hdr.depth),
-                texture(3, other),
-                wgpu::BindGroupEntry {
-                    binding: 4,
-                    resource: wgpu::BindingResource::Sampler(&self.finish.sampler),
-                },
-            ],
+        let cached = self
+            .inputs
+            .groups
+            .iter()
+            .position(|(a, b, _)| a == source && b == other);
+        let index = cached.unwrap_or_else(|| {
+            let texture = |binding, view| wgpu::BindGroupEntry {
+                binding,
+                resource: wgpu::BindingResource::TextureView(view),
+            };
+            let bindings = self.finish.device.create_bind_group(&wgpu::BindGroupDescriptor {
+                label: Some("scene finish"),
+                layout: &self.finish.layout,
+                entries: &[
+                    wgpu::BindGroupEntry {
+                        binding: 0,
+                        resource: self.finish.uniform.as_entire_binding(),
+                    },
+                    texture(1, source),
+                    texture(2, &self.inputs.depth),
+                    texture(3, other),
+                    wgpu::BindGroupEntry {
+                        binding: 4,
+                        resource: wgpu::BindingResource::Sampler(&self.finish.sampler),
+                    },
+                ],
+            });
+            self.inputs.groups.push((source.clone(), other.clone(), bindings));
+            self.inputs.groups.len() - 1
         });
+        let bindings = &self.inputs.groups[index].2;
         let load = if keep {
             wgpu::LoadOp::Load
         } else {
@@ -388,7 +425,7 @@ impl Pass<'_> {
             multiview_mask: None,
         });
         pass.set_pipeline(pipeline);
-        pass.set_bind_group(0, &bindings, &[]);
+        pass.set_bind_group(0, bindings, &[]);
         pass.draw(0..3, 0..1);
     }
 }
@@ -451,6 +488,42 @@ fn jitter(n: u32) -> Vec2 {
 mod tests {
     use super::*;
     use crate::rendering::camera::Camera;
+
+    #[test]
+    fn finish_reuses_both_history_bindings_and_replaces_the_hdr_views() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let settings = SceneFinishSettings {
+            temporal: true,
+            glow: 0.1,
+            occlusion: 0.5,
+            ..Default::default()
+        };
+        let mut finish = SceneFinish::new(&gpu, settings);
+        let record = |finish: &mut SceneFinish, hdr: &HdrTarget| {
+            let _ = finish.begin(&gpu, hdr.size, Camera::default().projection(1.0), Mat4::IDENTITY);
+            let mut encoder = gpu.device.create_command_encoder(&Default::default());
+            finish.occlude(&mut encoder, hdr);
+            let _ = finish.finish(&mut encoder, hdr);
+            gpu.queue.submit([encoder.finish()]);
+            let inputs = finish.targets.as_ref().unwrap().inputs.borrow();
+            let inputs = inputs.as_ref().unwrap();
+            assert_eq!(inputs.color, hdr.color);
+            assert_eq!(inputs.depth, hdr.depth);
+            inputs.groups.iter().map(|(_, _, b)| b.clone()).collect::<Vec<_>>()
+        };
+        let hdr = HdrTarget::new(&gpu, 64, 64);
+        let first = record(&mut finish, &hdr);
+        let both = record(&mut finish, &hdr);
+        assert!(both.len() > first.len());
+        assert_eq!(record(&mut finish, &hdr), both);
+        for size in [64, 96] {
+            let new = HdrTarget::new(&gpu, size, size);
+            let changed = record(&mut finish, &new);
+            assert_eq!(first.len(), changed.len());
+            assert!(changed.iter().all(|b| !both.contains(b)));
+        }
+        gpu.device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
+    }
 
     #[test]
     fn jitter_stays_in_the_pixel_and_averages_to_its_centre() {

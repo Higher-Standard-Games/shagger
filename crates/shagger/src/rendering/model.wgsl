@@ -1033,22 +1033,24 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // Constant indices: looking lights up one by one costs more than the
         // lights that reach here do.
         var reach = 0u;
-        reach |= light_reaches(globals.dynamic.lights[0u], in.world_position) << 0u;
-        reach |= light_reaches(globals.dynamic.lights[3u], in.world_position) << 1u;
-        reach |= light_reaches(globals.dynamic.lights[6u], in.world_position) << 2u;
-        reach |= light_reaches(globals.dynamic.lights[9u], in.world_position) << 3u;
-        reach |= light_reaches(globals.dynamic.lights[12u], in.world_position) << 4u;
-        reach |= light_reaches(globals.dynamic.lights[15u], in.world_position) << 5u;
-        reach |= light_reaches(globals.dynamic.lights[18u], in.world_position) << 6u;
-        reach |= light_reaches(globals.dynamic.lights[21u], in.world_position) << 7u;
-        reach |= light_reaches(globals.dynamic.lights[24u], in.world_position) << 8u;
-        reach |= light_reaches(globals.dynamic.lights[27u], in.world_position) << 9u;
-        reach |= light_reaches(globals.dynamic.lights[30u], in.world_position) << 10u;
-        reach |= light_reaches(globals.dynamic.lights[33u], in.world_position) << 11u;
-        reach |= light_reaches(globals.dynamic.lights[36u], in.world_position) << 12u;
-        reach |= light_reaches(globals.dynamic.lights[39u], in.world_position) << 13u;
-        reach |= light_reaches(globals.dynamic.lights[42u], in.world_position) << 14u;
-        reach |= light_reaches(globals.dynamic.lights[45u], in.world_position) << 15u;
+        if !SKIP_UNUSED_SHADING || draw.skin.y != 0u {
+            reach |= light_reaches(globals.dynamic.lights[0u], in.world_position) << 0u;
+            reach |= light_reaches(globals.dynamic.lights[3u], in.world_position) << 1u;
+            reach |= light_reaches(globals.dynamic.lights[6u], in.world_position) << 2u;
+            reach |= light_reaches(globals.dynamic.lights[9u], in.world_position) << 3u;
+            reach |= light_reaches(globals.dynamic.lights[12u], in.world_position) << 4u;
+            reach |= light_reaches(globals.dynamic.lights[15u], in.world_position) << 5u;
+            reach |= light_reaches(globals.dynamic.lights[18u], in.world_position) << 6u;
+            reach |= light_reaches(globals.dynamic.lights[21u], in.world_position) << 7u;
+            reach |= light_reaches(globals.dynamic.lights[24u], in.world_position) << 8u;
+            reach |= light_reaches(globals.dynamic.lights[27u], in.world_position) << 9u;
+            reach |= light_reaches(globals.dynamic.lights[30u], in.world_position) << 10u;
+            reach |= light_reaches(globals.dynamic.lights[33u], in.world_position) << 11u;
+            reach |= light_reaches(globals.dynamic.lights[36u], in.world_position) << 12u;
+            reach |= light_reaches(globals.dynamic.lights[39u], in.world_position) << 13u;
+            reach |= light_reaches(globals.dynamic.lights[42u], in.world_position) << 14u;
+            reach |= light_reaches(globals.dynamic.lights[45u], in.world_position) << 15u;
+        }
         for (var near = draw.skin.y & reach; near != 0u; near &= near - 1u) {
             let i = firstTrailingBit(near);
             let data = globals.dynamic.lights[3u * i];
