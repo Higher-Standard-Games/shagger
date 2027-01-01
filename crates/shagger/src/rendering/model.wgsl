@@ -1043,8 +1043,11 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // touches the draw's box are looked at.
         // Constant indices: looking lights up one by one costs more than the
         // lights that reach here do.
-        var reach = 0u;
-        if !SKIP_UNUSED_SHADING || draw.skin.y != 0u {
+        // A single candidate already has its exact range test in the
+        // loop below. Avoid testing the other fifteen lights first.
+        var reach = draw.skin.y;
+        if !SKIP_UNUSED_SHADING || countOneBits(draw.skin.y) > 1u {
+            reach = 0u;
             reach |= light_reaches(globals.dynamic.lights[0u], in.world_position) << 0u;
             reach |= light_reaches(globals.dynamic.lights[3u], in.world_position) << 1u;
             reach |= light_reaches(globals.dynamic.lights[6u], in.world_position) << 2u;
@@ -1067,7 +1070,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let data = globals.dynamic.lights[3u * i];
             let offset = data.xyz - in.world_position;
             let distance_squared = dot(offset, offset);
-            if distance_squared >= data.w * data.w {
+            if !(distance_squared < data.w * data.w) {
                 continue;
             }
             let l = normalize(offset);
@@ -1094,7 +1097,9 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         // the silhouette: a broad surface seen face on (a thigh, a back)
         // lets none through, as an offline random walk with skin's few
         // millimetres of scattering shows.
-        if globals.environment.x > 0.5 {
+        // Baked diffuse replaces the entire ambient term below. The
+        // specular probes are still evaluated on baked surfaces.
+        if globals.environment.x > 0.5 && !(has_irradiance && inspection < 7u) {
             var ambient: vec3f;
             if toon {
                 // The mean of what arrives from everywhere, and as much of its
@@ -1165,8 +1170,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             color += rad * (f0 * lookup.x + vec3f(lookup.y)) * energy * open;
         } else if draw.reflection.w > 0.0 && !toon {
             let r = reflect(-v, n);
-            let brdf = environment_brdf(n_dot_v, roughness);
-            let reflectance = f0 * brdf.x + vec3f(brdf.y);
+            let reflectance = f0 * lookup.x + vec3f(lookup.y);
             color += reflection_fill(r, roughness) * draw.reflection.rgb * reflectance * draw.reflection.w * energy * open;
         } else if globals.image.x > 0.0 && !toon {
             // The supplied mip chain is prefiltered in linear light with
