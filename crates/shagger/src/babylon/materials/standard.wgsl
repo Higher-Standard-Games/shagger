@@ -168,11 +168,11 @@ fn compute_fresnel_term(view_direction: vec3f, world_normal: vec3f, bias: f32, p
 override SKIP_UNUSED_SHADING: bool = false;
 // Set where the blend scales the colour by its alpha.
 override SKIP_CLEAR: bool = false;
+// Lit diffuse cards have no opacity or emissive texture or Fresnel terms.
+override DIFFUSE_ALPHA: bool = false;
 
 @fragment
 fn fs_main(in: VertexOut) -> @location(0) vec4f {
-    let view_direction = normalize(globals.eye.xyz - in.world_position);
-    let normal = normalize(in.normal);
     let uses = u32(material.params.z);
     let uv = in.uv.x * draw.uv_rows.xy + in.uv.y * draw.uv_rows.zw + draw.uv_origin.xy;
     let sampled = textureSample(tex, tex_sampler, uv);
@@ -183,21 +183,23 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
     var base_color = vec4f(1.0);
     // A draw's alpha override (a fade) is stored plus one in uv_origin.w.
     var alpha = select(material.params.x, draw.uv_origin.w - 1.0, draw.uv_origin.w > 0.5);
-    if (uses & USE_DIFFUSE) != 0u {
+    if DIFFUSE_ALPHA || (uses & USE_DIFFUSE) != 0u {
         base_color = texel;
-        if (uses & ALPHA_FROM_DIFFUSE) != 0u {
+        if DIFFUSE_ALPHA || (uses & ALPHA_FROM_DIFFUSE) != 0u {
             alpha *= base_color.a;
         }
     }
     // The clear part of a leaf card blends to nothing: leave before lighting it.
-    if SKIP_CLEAR && alpha == 0.0 && material.fresnel.y <= 0.5 {
+    if SKIP_CLEAR && alpha == 0.0 && (DIFFUSE_ALPHA || material.fresnel.y <= 0.5) {
         discard;
     }
 
+    let view_direction = normalize(globals.eye.xyz - in.world_position);
+    let normal = normalize(in.normal);
     let glossiness = material.specular.a;
     var diffuse_base = vec3f(0.0);
     var specular_base = vec3f(0.0);
-    if material.params.y > 0.5 {
+    if DIFFUSE_ALPHA || material.params.y > 0.5 {
         for (var i = 0; i < 4; i++) {
             let light = globals.lights[i];
             if light.kind.x == 1.0 {
@@ -245,21 +247,21 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
     }
 
     // defaultFragmentAlpha
-    if (uses & USE_OPACITY_RGB) != 0u {
+    if !DIFFUSE_ALPHA && (uses & USE_OPACITY_RGB) != 0u {
         let o = texel.rgb * vec3f(0.3, 0.59, 0.11);
         alpha *= o.x + o.y + o.z;
     }
-    if material.fresnel.y > 0.5 {
+    if !DIFFUSE_ALPHA && material.fresnel.y > 0.5 {
         let p = material.opacity_parts;
         let term = compute_fresnel_term(view_direction, normal, p.z, p.w);
         alpha += p.x * (1.0 - term) + term * p.y;
     }
 
     var emissive = select(material.emissive.rgb, draw.emissive.rgb, draw.emissive.w > 0.5);
-    if (uses & USE_EMISSIVE) != 0u {
+    if !DIFFUSE_ALPHA && (uses & USE_EMISSIVE) != 0u {
         emissive += texel.rgb;
     }
-    if material.fresnel.x > 0.5 {
+    if !DIFFUSE_ALPHA && material.fresnel.x > 0.5 {
         let term = compute_fresnel_term(view_direction, normal, material.emissive_right.a, material.emissive_left.a);
         emissive *= material.emissive_left.rgb * (1.0 - term) + term * material.emissive_right.rgb;
     }
@@ -268,7 +270,7 @@ fn fs_main(in: VertexOut) -> @location(0) vec4f {
     let diffuse_color = select(material.diffuse.rgb, draw.tint.rgb, draw.tint.w > 0.5);
     let final_specular = specular_base * material.specular.rgb;
     var color: vec3f;
-    if material.params.w > 0.5 {
+    if !DIFFUSE_ALPHA && material.params.w > 0.5 {
         // EMISSIVEASILLUMINATION
         let final_diffuse = clamp(diffuse_base * diffuse_color + material.ambient.rgb, vec3f(0.0), vec3f(1.0)) * base_color.rgb;
         color = clamp(final_diffuse + final_specular + emissive, vec3f(0.0), vec3f(1.0));

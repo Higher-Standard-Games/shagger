@@ -824,6 +824,8 @@ struct PipelineKey {
     standard: bool,
     /// Ordinary lit materials, including glass, cannot shade skin, eyes or cartoons.
     plain_pbr: bool,
+    /// Lit standard material with only diffuse texture alpha (e.g. leaf cards).
+    diffuse_alpha: bool,
     /// Clockwise faces front: the world matrix mirrors.
     mirrored: bool,
     skinned: bool,
@@ -871,6 +873,7 @@ fn pipeline_keys(
         decal: material.decal,
         standard: material.standard,
         plain_pbr: material.plain_pbr,
+        diffuse_alpha: material.diffuse_alpha,
         mirrored,
         skinned,
         extended_skin,
@@ -988,6 +991,7 @@ struct Command {
 struct Group {
     commands: Vec<Command>,
     bundle: Option<wgpu::RenderBundle>,
+    depth_bundle: Option<wgpu::RenderBundle>,
     stable: u8,
 }
 
@@ -1087,6 +1091,7 @@ struct GpuMaterial {
     two_sided: bool,
     standard: bool,
     plain_pbr: bool,
+    diffuse_alpha: bool,
     depth_write: bool,
     depth_always: bool,
     /// Laid on another surface ([`ToonShading::decal`]).
@@ -2702,6 +2707,17 @@ impl ModelRenderer {
                     two_sided: !params.back_face_culling,
                     standard: true,
                     plain_pbr: false,
+                    diffuse_alpha: self.skip_unused_shading
+                        && params.blends()
+                        && params.alpha_mode != StandardAlphaMode::OneOne
+                        && params.texture.diffuse
+                        && params.texture.alpha_from_diffuse
+                        && !params.texture.opacity_rgb
+                        && !params.texture.emissive
+                        && !params.disable_lighting
+                        && !params.emissive_as_illumination
+                        && params.emissive_fresnel.is_none()
+                        && params.opacity_fresnel.is_none(),
                     // Babylon's transparent pass sets the alpha mode, which
                     // turns depth writes off (`setAlphaMode`).
                     depth_write: !params.disable_depth_write && !params.blends(),
@@ -2818,6 +2834,7 @@ impl ModelRenderer {
                 blend,
                 two_sided,
                 standard: false,
+                diffuse_alpha: false,
                 plain_pbr: self.skip_unused_shading
                     && matches!(
                         mode,
@@ -3309,17 +3326,20 @@ impl ModelRenderer {
             BlendKind::Add | BlendKind::OneOne => 1.0,
         };
         // Where the blend scales the source by its alpha, a clear texel adds
-        // nothing. Only the standard shader knows the last of these.
+        // nothing. Pass only the overrides declared by the selected shader.
         let scaled = matches!(key.blend, BlendKind::Alpha | BlendKind::Add);
-        let constants = [
-            ("FOG_KIND", fog_kind),
-            ("SKIP_UNUSED_SHADING", f64::from(self.skip_unused_shading)),
-            if key.standard {
-                ("SKIP_CLEAR", f64::from(scaled && self.skip_unused_shading))
-            } else {
-                ("PLAIN_PBR", f64::from(key.plain_pbr))
-            },
-        ];
+        let fog = ("FOG_KIND", fog_kind);
+        let skip = ("SKIP_UNUSED_SHADING", f64::from(self.skip_unused_shading));
+        let constants: &[(&str, f64)] = if key.standard {
+            &[
+                fog,
+                skip,
+                ("SKIP_CLEAR", f64::from(scaled && self.skip_unused_shading)),
+                ("DIFFUSE_ALPHA", f64::from(key.diffuse_alpha)),
+            ]
+        } else {
+            &[fog, skip, ("PLAIN_PBR", f64::from(key.plain_pbr))]
+        };
         let vertex_entry = match (outline, key.skinned, key.extended_skin) {
             (false, false, _) if key.instanced => "vs_instanced",
             (false, false, _) if key.colored => "vs_colored",
@@ -3458,7 +3478,7 @@ impl ModelRenderer {
                         "fs_main"
                     }),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: if depth { &[] } else { &constants },
+                        constants: if depth { &[] } else { constants },
                         ..Default::default()
                     },
                     targets: &[Some(wgpu::ColorTargetState {
@@ -3979,6 +3999,7 @@ impl ModelRenderer {
             }
             if !eligible || count < 4 || group.stable == 0 {
                 group.bundle = None;
+                group.depth_bundle = None;
                 group.stable = u8::from(eligible && count >= 4);
                 continue;
             }
@@ -3989,26 +4010,38 @@ impl ModelRenderer {
             if group.stable < 3 {
                 continue;
             }
-            let mut encoder = gpu
-                .device
-                .create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
-                    label: Some("opaque models"),
-                    color_formats: &[Some(self.color_format)],
-                    depth_stencil: Some(wgpu::RenderBundleDepthStencil {
-                        format: DEPTH_FORMAT,
-                        depth_read_only: false,
-                        stencil_read_only: true,
-                    }),
-                    sample_count: 1,
-                    multiview: None,
-                });
-            encoder.set_bind_group(0, &self.globals_bind_group, &[]);
-            let mut bound = Bound::default();
-            for cmd in &group.commands {
+            group.bundle = Some(self.record_bundle(gpu, &group.commands, false));
+            if group.commands.iter().any(|cmd| cmd.pipeline.has_depth_pass()) {
+                group.depth_bundle = Some(self.record_bundle(gpu, &group.commands, true));
+            }
+        }
+    }
+
+    fn record_bundle(&self, gpu: &Gpu, commands: &[Command], depth: bool) -> wgpu::RenderBundle {
+        let mut encoder = gpu
+            .device
+            .create_render_bundle_encoder(&wgpu::RenderBundleEncoderDescriptor {
+                label: Some(if depth { "opaque depth" } else { "opaque models" }),
+                color_formats: &[Some(self.color_format)],
+                depth_stencil: Some(wgpu::RenderBundleDepthStencil {
+                    format: DEPTH_FORMAT,
+                    depth_read_only: false,
+                    stencil_read_only: true,
+                }),
+                sample_count: 1,
+                multiview: None,
+            });
+        encoder.set_bind_group(0, &self.globals_bind_group, &[]);
+        let mut bound = Bound {
+            depth,
+            ..Bound::default()
+        };
+        for cmd in commands {
+            if !depth || cmd.pipeline.has_depth_pass() {
                 self.record(Encoder::Bundle(&mut encoder), &mut bound, cmd.run.clone());
             }
-            group.bundle = Some(encoder.finish(&Default::default()));
         }
+        encoder.finish(&Default::default())
     }
 
     /// Records this frame's opaque draws.
@@ -4016,16 +4049,34 @@ impl ModelRenderer {
         let Some(groups) = self.opaque_groups.as_ref().filter(|g| !g.is_empty()) else {
             return self.draw_range(pass, true);
         };
+        self.draw_groups(pass, groups, false);
+    }
+
+    // Both passes use the same visible runs. Changes invalidate the two
+    // bundles together, and dynamic groups keep the original draw order.
+    fn draw_groups(&self, pass: &mut wgpu::RenderPass<'_>, groups: &[Group], depth: bool) {
         let mut bound = None;
-        for group in groups {
-            if let Some(bundle) = &group.bundle {
-                pass.execute_bundles(std::iter::once(bundle));
+        for batch in groups.chunk_by(|a, b| a.bundle.is_some() == b.bundle.is_some()) {
+            if batch[0].bundle.is_some() {
+                pass.execute_bundles(batch.iter().filter_map(|group| {
+                    if depth {
+                        group.depth_bundle.as_ref()
+                    } else {
+                        group.bundle.as_ref()
+                    }
+                }));
                 bound = None;
             } else {
-                for cmd in &group.commands {
+                for cmd in batch.iter().flat_map(|group| &group.commands) {
+                    if depth && !cmd.pipeline.has_depth_pass() {
+                        continue;
+                    }
                     let state = bound.get_or_insert_with(|| {
                         pass.set_bind_group(0, &self.globals_bind_group, &[]);
-                        Bound::default()
+                        Bound {
+                            depth,
+                            ..Bound::default()
+                        }
                     });
                     self.record(Encoder::Pass(pass), state, cmd.run.clone());
                 }
@@ -4037,6 +4088,9 @@ impl ModelRenderer {
     /// `draw_opaque`, called next in the same pass, shades only what stays
     /// visible. Worth it where shading costs more than the triangles.
     pub fn draw_opaque_depth(&self, pass: &mut wgpu::RenderPass<'_>) {
+        if let Some(groups) = self.opaque_groups.as_ref().filter(|g| !g.is_empty()) {
+            return self.draw_groups(pass, groups, true);
+        }
         pass.set_bind_group(0, &self.globals_bind_group, &[]);
         let mut bound = Bound {
             depth: true,
@@ -4556,7 +4610,10 @@ mod tests {
             .collect();
         let render = |renderer: &mut ModelRenderer, draws: &[ModelDraw]| {
             renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, draws, &[]);
-            render_to_rgba(&gpu, 50, 2, wgpu::Color::BLACK, |pass| renderer.draw_opaque(pass))
+            render_to_rgba(&gpu, 50, 2, wgpu::Color::BLACK, |pass| {
+                renderer.draw_opaque_depth(pass);
+                renderer.draw_opaque(pass);
+            })
         };
         let original = render(&mut renderer, &draws);
         renderer.set_opaque_bundles(true);
@@ -4564,6 +4621,14 @@ mod tests {
             assert_eq!(render(&mut renderer, &draws), original);
         }
         assert_eq!(renderer.bundled_draw_count(), draws.len());
+        assert!(
+            renderer
+                .opaque_groups
+                .as_ref()
+                .unwrap()
+                .iter()
+                .all(|g| g.depth_bundle.is_some())
+        );
         // Uniform updates do not need new commands.
         draws.last_mut().unwrap().emissive = Some(Vec3::X);
         let changed = render(&mut renderer, &draws);
@@ -4573,6 +4638,7 @@ mod tests {
         draws.last_mut().unwrap().world = Mat4::from_translation(Vec3::X * 100.);
         assert_eq!(render(&mut renderer, &draws), original);
         assert_eq!(renderer.bundled_draw_count(), BUNDLE_SLOTS);
+        assert!(renderer.opaque_groups.as_ref().unwrap()[1].depth_bundle.is_none());
         renderer.rebind_globals(&gpu);
         assert_eq!(renderer.bundled_draw_count(), 0);
         renderer.set_opaque_instancing(true);
@@ -4933,6 +4999,93 @@ mod tests {
             mesh.colors.push(color);
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+    }
+
+    #[test]
+    fn diffuse_alpha_preserves_filtered_edges_fades_and_other_blends() {
+        use crate::babylon::materials::standard_material::{FresnelParameters, TextureUse};
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 1.0, [1.; 4]);
+        mesh.normals = vec![[0., 0., 1.]; 4];
+        mesh.uvs = vec![[0., 0.], [1., 0.], [1., 1.], [0., 1.]];
+        let render = |skip| {
+            let mut r = ModelRenderer::with_shading_options(&gpu, OFFSCREEN_FORMAT, 1, skip);
+            let mut image = solid([80, 210, 60, 255]);
+            image.pixels[3] = 0;
+            image.pixels[7] = 96;
+            let textures = MeshTextures {
+                base: r.add_texture(&gpu, &image).ok(),
+                ..Default::default()
+            };
+            assert!(textures.base.is_some());
+            let mut images = Vec::new();
+            let leaf = StandardMaterialParams {
+                alpha_blend: true,
+                back_face_culling: false,
+                ambient_color: Vec3::splat(0.25),
+                texture: TextureUse {
+                    diffuse: true,
+                    alpha_from_diffuse: true,
+                    ..Default::default()
+                },
+                ..Default::default()
+            };
+            let opacity = FresnelParameters {
+                left_color: Vec3::X,
+                right_color: Vec3::Y,
+                bias: 0.,
+                power: 1.,
+            };
+            for (params, specialized) in [
+                (leaf, true),
+                (
+                    StandardMaterialParams {
+                        alpha_mode: StandardAlphaMode::Add,
+                        ..leaf
+                    },
+                    true,
+                ),
+                (
+                    StandardMaterialParams {
+                        alpha_mode: StandardAlphaMode::OneOne,
+                        ..leaf
+                    },
+                    false,
+                ),
+                (
+                    StandardMaterialParams {
+                        opacity_fresnel: Some(opacity),
+                        ..leaf
+                    },
+                    false,
+                ),
+            ] {
+                let handle = r
+                    .upload_mesh(
+                        &gpu,
+                        &mesh,
+                        &ModelMaterial::default(),
+                        textures,
+                        ModelMaterialMode::Standard(params),
+                    )
+                    .unwrap();
+                for alpha in [None, Some(0.4)] {
+                    let mut draw = ModelDraw::new(handle, 0, Mat4::IDENTITY);
+                    draw.alpha = alpha;
+                    r.prepare(&gpu, Mat4::IDENTITY, Vec3::Z * 2., &[draw], &[]);
+                    assert_eq!(r.frame[0].1.diffuse_alpha, skip && specialized);
+                    images.push(render_to_rgba(&gpu, 18, 18, wgpu::Color::BLACK, |pass| {
+                        r.draw_blended(pass)
+                    }));
+                }
+            }
+            images
+        };
+        let reference = render(false);
+        assert!(reference[0] != reference[1]);
+        assert!(reference == render(true));
     }
 
     #[test]
