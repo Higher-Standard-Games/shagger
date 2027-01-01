@@ -837,6 +837,50 @@ mod tests {
     }
 
     #[test]
+    fn bundled_morphs_follow_the_bound_instance_and_its_updates() {
+        let Ok(gpu) = Gpu::headless() else { return };
+        let asset = MorphModel::from_glb(&fixture(|_| {})).unwrap();
+        let compute = MorphCompute::new(&gpu);
+        let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        let model = compute
+            .upload(&gpu, &mut renderer, &asset, |_| ModelMaterialMode::LitTwoSided)
+            .unwrap();
+        let mut a = compute.create_instance(&gpu, &model, 0).unwrap();
+        let mut b = compute.create_instance(&gpu, &model, 0).unwrap();
+        let update = |instance: &mut MorphInstance, weights: &[f32]| {
+            compute.update(&gpu, &mut [MorphUpdate { instance, weights }]).unwrap();
+        };
+        update(&mut a, &[0., 0.]);
+        update(&mut b, &[0.5, 0.25]);
+        let world = Mat4::from_scale_rotation_translation(Vec3::splat(0.5), Quat::IDENTITY, Vec3::new(-0.5, -0.5, 0.5));
+        let mut draw = ModelDraw::new(model.model(), 0, world);
+        draw.emissive = Some(Vec3::splat(0.4));
+        let render = |renderer: &mut ModelRenderer, instance: &MorphInstance| {
+            renderer
+                .prepare_with_morphs(&gpu, Mat4::IDENTITY, -Vec3::Z, &[draw; 4], &[], &[Some(instance); 4])
+                .unwrap();
+            render_to_rgba(&gpu, 64, 64, wgpu::Color::BLACK, |pass| {
+                renderer.draw_opaque_depth(pass);
+                renderer.draw_opaque(pass);
+            })
+        };
+        let left = render(&mut renderer, &a);
+        let right = render(&mut renderer, &b);
+        assert_ne!(left, right);
+        renderer.set_opaque_bundles(true);
+        for _ in 0..3 {
+            assert_eq!(render(&mut renderer, &a), left);
+        }
+        assert_eq!(renderer.bundled_draw_count(), 4);
+        update(&mut a, &[0.5, 0.25]);
+        assert_eq!(render(&mut renderer, &a), right);
+        assert_eq!(renderer.bundled_draw_count(), 4);
+        update(&mut b, &[0., 0.]);
+        assert_eq!(render(&mut renderer, &b), left);
+        assert_eq!(renderer.bundled_draw_count(), 0);
+    }
+
+    #[test]
     fn gpu_morph_opaque_outline_and_second_view() {
         use crate::rendering::model_renderer::{ModelLight, Outline};
         let Ok(gpu) = Gpu::headless() else {

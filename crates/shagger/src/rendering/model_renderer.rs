@@ -522,14 +522,17 @@ pub struct MeshTextures {
 
 /// A buffer of at least `bytes`, kept when big enough: a mesh rewritten each
 /// frame grows to its largest frame and then reuses its buffers.
-fn fit_buffer(gpu: &Gpu, buffer: &mut wgpu::Buffer, label: &str, usage: wgpu::BufferUsages, bytes: &[u8]) {
-    if (bytes.len() as u64) > buffer.size() {
+/// Returns whether commands referencing the previous buffer need recording again.
+fn fit_buffer(gpu: &Gpu, buffer: &mut wgpu::Buffer, label: &str, usage: wgpu::BufferUsages, bytes: &[u8]) -> bool {
+    let grew = bytes.len() as u64 > buffer.size();
+    if grew {
         let size = (bytes.len() as u64).next_power_of_two().max(256);
         *buffer = create_buffer(gpu, label, size, usage | wgpu::BufferUsages::COPY_DST);
     }
     if !bytes.is_empty() {
         gpu.queue.write_buffer(buffer, 0, bytes);
     }
+    grew
 }
 
 /// An uploaded model (the default is the first, for tests).
@@ -985,6 +988,8 @@ struct Command {
     model: ModelHandle,
     primitive: usize,
     material: usize,
+    // Two actors can draw the same primitive with different morph streams.
+    morph: Option<wgpu::Buffer>,
 }
 
 #[derive(Default)]
@@ -1125,6 +1130,16 @@ struct FrameMorph {
     vertex: wgpu::Buffer,
     outline: Option<wgpu::Buffer>,
     bounds: (Vec3, Vec3),
+}
+
+impl FrameMorph {
+    fn stream(&self, outline: bool) -> &wgpu::Buffer {
+        if outline {
+            self.outline.as_ref().unwrap_or(&self.vertex)
+        } else {
+            &self.vertex
+        }
+    }
 }
 
 // Keep the full ModelDraw in the input slice until its final slot is known.
@@ -1300,6 +1315,8 @@ pub struct ModelRenderer {
     /// The dynamic lights that reach each draw of `frame`, one bit each.
     frame_lights: Vec<u32>,
     opaque_groups: Option<Vec<Group>>,
+    // Keep a second layout for edges that alternate under temporal jitter.
+    alternate_groups: Vec<Group>,
     /// Opaque colour slots in frame order, before the caller's per-pass filter.
     second_visible: Vec<usize>,
     second_blended: Vec<PendingBlend>,
@@ -1869,6 +1886,7 @@ impl ModelRenderer {
             frame_visible: Vec::new(),
             frame_lights: Vec::new(),
             opaque_groups: None,
+            alternate_groups: Vec::new(),
             second_visible: Vec::new(),
             second_blended: Vec::new(),
             second_prepared: false,
@@ -1939,6 +1957,7 @@ impl ModelRenderer {
             contents: bytemuck::cast_slice(centers),
             usage: wgpu::BufferUsages::VERTEX,
         }));
+        self.invalidate_bundles();
         Ok(())
     }
 
@@ -1949,6 +1968,9 @@ impl ModelRenderer {
     /// `STORAGE` usage; a game may write them from a compute pass. Takes
     /// effect from the next frame's draws.
     pub fn set_cloth_buffers(&mut self, gpu: &Gpu, bindings: &wgpu::Buffer, offsets: &wgpu::Buffer) {
+        if self.cloth.bindings == *bindings && self.cloth.offsets == *offsets {
+            return;
+        }
         self.cloth = ClothBuffers {
             bindings: bindings.clone(),
             offsets: offsets.clone(),
@@ -3146,7 +3168,7 @@ impl ModelRenderer {
             return Err("a rewritten mesh takes no skin");
         }
         let usage = wgpu::BufferUsages::VERTEX | wgpu::BufferUsages::COPY_DST;
-        fit_buffer(
+        let mut changed = fit_buffer(
             gpu,
             &mut p.vertex,
             "model vertices",
@@ -3154,21 +3176,36 @@ impl ModelRenderer {
             bytemuck::cast_slice(&mesh.vertices()),
         );
         if let Some(colors) = &mut p.colors {
-            fit_buffer(gpu, colors, "mesh colours", usage, bytemuck::cast_slice(&mesh.colors()));
+            changed |= fit_buffer(gpu, colors, "mesh colours", usage, bytemuck::cast_slice(&mesh.colors()));
         }
         let index_usage = wgpu::BufferUsages::INDEX | wgpu::BufferUsages::COPY_DST;
-        fit_buffer(
+        changed |= fit_buffer(
             gpu,
             &mut p.index,
             "mesh indices",
             index_usage,
             bytemuck::cast_slice(&mesh.indices),
         );
+        changed |= p.count != mesh.indices.len() as u32;
         p.count = mesh.indices.len() as u32;
         let (min, max) = position_bounds(&mesh.positions);
         p.bounds_center = (min + max) * 0.5;
         p.bounds_min = min;
         p.bounds_max = max;
+        if changed {
+            for group in self
+                .opaque_groups
+                .iter_mut()
+                .flatten()
+                .chain(&mut self.alternate_groups)
+            {
+                if group.commands.iter().any(|cmd| cmd.model == model) {
+                    group.bundle = None;
+                    group.depth_bundle = None;
+                    group.stable = 0;
+                }
+            }
+        }
         Ok(())
     }
 
@@ -3771,7 +3808,15 @@ impl ModelRenderer {
         for draw in &self.blended_scratch {
             append(draw.source, draw.key);
         }
-        self.opaque_count = self.frame.len() - self.blended_scratch.len();
+        let opaque_count = self.frame.len() - self.blended_scratch.len();
+        // A single extra culled slot shifts every later uniform offset. The
+        // count only picks a candidate. prepare_groups checks every command.
+        if opaque_count != self.opaque_count
+            && let Some(groups) = &mut self.opaque_groups
+        {
+            std::mem::swap(groups, &mut self.alternate_groups);
+        }
+        self.opaque_count = opaque_count;
         self.continues_instance.clear();
         if self.instancing {
             self.continues_instance.resize(self.frame.len(), false);
@@ -3946,10 +3991,12 @@ impl ModelRenderer {
             self.opaque_groups.get_or_insert_with(Vec::new);
         } else {
             self.opaque_groups = None;
+            self.alternate_groups = Vec::new();
         }
     }
 
     fn invalidate_bundles(&mut self) {
+        self.alternate_groups.clear();
         if let Some(groups) = &mut self.opaque_groups {
             groups.clear();
         }
@@ -3971,20 +4018,26 @@ impl ModelRenderer {
         let mut runs = self.main_runs(true).peekable();
         for (slot, group) in groups.iter_mut().enumerate() {
             let mut count = 0;
-            let mut eligible = true;
             while let Some(run) = runs.next_if(|r| r.start / BUNDLE_SLOTS == slot) {
                 let i = run.start;
                 let (d, pipeline) = &self.frame[i];
                 let model = &self.models[d.model.0];
-                // Mutable mesh streams and per-frame morph buffers stay inline.
-                eligible &=
-                    !pipeline.skinned && !pipeline.colored && !self.frame_morphs.get(i).is_some_and(Option::is_some);
+                let primitive = &model.primitives[d.primitive];
+                // Skin palettes and vertex contents update in place. Buffer
+                // replacements and index count changes invalidate the group.
+                let outline = pipeline.pass != PassKind::Color && primitive.outline_vertex.is_some();
+                let morph = self
+                    .frame_morphs
+                    .get(i)
+                    .and_then(Option::as_ref)
+                    .map(|m| m.stream(outline).clone());
                 let cmd = Command {
                     run,
                     pipeline: *pipeline,
                     model: d.model,
                     primitive: d.primitive,
-                    material: model.material_index(d, &model.primitives[d.primitive]),
+                    material: model.material_index(d, primitive),
+                    morph,
                 };
                 if group.commands.get(count) != Some(&cmd) {
                     group.commands.truncate(count);
@@ -3997,10 +4050,10 @@ impl ModelRenderer {
                 group.commands.truncate(count);
                 group.stable = 0;
             }
-            if !eligible || count < 4 || group.stable == 0 {
+            if count < 4 || group.stable == 0 {
                 group.bundle = None;
                 group.depth_bundle = None;
-                group.stable = u8::from(eligible && count >= 4);
+                group.stable = u8::from(count >= 4);
                 continue;
             }
             if group.bundle.is_some() {
@@ -4195,6 +4248,9 @@ impl ModelRenderer {
     /// unbinds it. Takes effect from the next [`Self::prepare`], with
     /// [`Self::set_target_size`] set. Not SHAG's: an opt-in for an ice sheet.
     pub fn set_mirror_texture(&mut self, gpu: &Gpu, view: Option<&wgpu::TextureView>) {
+        if self.mirror_view.as_ref() == view {
+            return;
+        }
         self.mirror_view = view.cloned();
         self.rebind_globals(gpu);
     }
@@ -4296,11 +4352,7 @@ impl ModelRenderer {
         let buffers = (draw.model.0, draw.primitive, outline, morph.map(|_| i));
         if bound.buffers != Some(buffers) {
             let vertex = if let Some(morph) = morph {
-                if outline {
-                    morph.outline.as_ref().unwrap_or(&morph.vertex)
-                } else {
-                    &morph.vertex
-                }
+                morph.stream(outline)
             } else {
                 match (&primitive.outline_vertex, outline) {
                     (Some(smoothed), true) => smoothed,
@@ -4584,6 +4636,52 @@ mod tests {
         renderer.set_opaque_instancing(false);
         assert_eq!(render(&mut renderer), original);
         assert_eq!(renderer.opaque_draw_count(), 5);
+    }
+
+    #[test]
+    fn alternating_slots_reuse_bundles_until_the_mesh_changes() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 0.0, [1.; 4]);
+        let model = renderer
+            .upload_mesh(
+                &gpu,
+                &mesh,
+                &ModelMaterial::default(),
+                MeshTextures::default(),
+                ModelMaterialMode::LitTwoSided,
+            )
+            .unwrap();
+        let mut draws = [ModelDraw::new(model, 0, Mat4::IDENTITY); 5];
+        draws[0].world = Mat4::from_translation(Vec3::X * 100.);
+        for d in &mut draws[1..] {
+            d.emissive = Some(Vec3::X);
+        }
+        let render = |renderer: &mut ModelRenderer, start| {
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::Z, &draws[start..], &[]);
+            render_to_rgba(&gpu, 8, 2, wgpu::Color::BLACK, |pass| {
+                renderer.draw_opaque_depth(pass);
+                renderer.draw_opaque(pass);
+            })
+        };
+        let before = render(&mut renderer, 0);
+        renderer.set_opaque_bundles(true);
+        for i in 0..8 {
+            assert_eq!(render(&mut renderer, i % 2), before);
+            assert_eq!(renderer.bundled_draw_count(), if i < 4 { 0 } else { 4 });
+        }
+        renderer.rewrite_mesh(&gpu, model, &mesh).unwrap();
+        assert_eq!(renderer.bundled_draw_count(), 4);
+        quad(&mut mesh, 0., 1., [1.; 4]);
+        renderer.rewrite_mesh(&gpu, model, &mesh).unwrap();
+        assert_eq!(renderer.bundled_draw_count(), 0);
+        let after = render(&mut renderer, 0);
+        assert_ne!(before, after);
+        assert_eq!(renderer.bundled_draw_count(), 0);
+        assert_eq!(render(&mut renderer, 1), after);
+        assert_eq!(renderer.bundled_draw_count(), 0);
     }
 
     #[test]
@@ -5720,6 +5818,37 @@ mod tests {
         assert!(left > 250 && right < 5, "{left} {right}");
         // A skinned draw needs its palette, as a loaded rig does.
         assert_eq!(pixels(None, Mat4::IDENTITY), [0, 0]);
+
+        // A new palette uses the same buffers even when the pose changes.
+        let body = renderer
+            .upload_mesh(&gpu, &mesh, &material, textures, ModelMaterialMode::LitTwoSided)
+            .unwrap();
+        let draws = [ModelDraw {
+            cull: false,
+            skin: Some(0),
+            emissive: Some(Vec3::ONE),
+            ..ModelDraw::new(body, 0, Mat4::IDENTITY)
+        }; 4];
+        let render = |renderer: &mut ModelRenderer, joint| {
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::Z, &draws, &[joint]);
+            crate::rendering::offscreen::render_to_rgba(&gpu, 4, 1, wgpu::Color::BLACK, |pass| {
+                renderer.draw_opaque_depth(pass);
+                renderer.draw_opaque(pass);
+            })
+        };
+        let shifted = Mat4::from_translation(Vec3::X);
+        let left = render(&mut renderer, Mat4::IDENTITY);
+        let right = render(&mut renderer, shifted);
+        assert_ne!(left, right);
+        renderer.set_opaque_bundles(true);
+        for _ in 0..3 {
+            assert_eq!(render(&mut renderer, Mat4::IDENTITY), left);
+        }
+        assert_eq!(renderer.bundled_draw_count(), draws.len());
+        assert_eq!(render(&mut renderer, shifted), right);
+        assert_eq!(renderer.bundled_draw_count(), draws.len());
+        // The group participates only in color. A depth-only replay is empty.
+        assert!(renderer.opaque_groups.as_ref().unwrap()[0].depth_bundle.is_none());
     }
 
     #[test]
