@@ -142,6 +142,8 @@ struct Material {
     skin_wrap: vec4f,
     // rgb: light through thin edges, w: specular reflectance.
     skin_transmission: vec4f,
+    // x: base colour map, y: metallic-roughness map. Absent maps bind white.
+    textures: vec4u,
 };
 
 @group(0) @binding(0) var<uniform> globals: Globals;
@@ -789,6 +791,9 @@ fn eye_iris_uv(in: VertexOut, uv: vec2f) -> vec3f {
 }
 
 override SKIP_UNUSED_SHADING: bool = false;
+// Set only for opaque Lit and LitTwoSided. Mesh animation and material
+// choice are independent, including when a draw overrides its material.
+override OPAQUE_PBR: bool = false;
 
 // A cartoon's picture (ToonShading) of a surface in `flat_light`, light that
 // has no side: one lit tone and one shaded, a hard-edged shine and a rim.
@@ -821,8 +826,8 @@ fn toon_shade(albedo: vec3f, n: vec3f, v: vec3f, flat_light: vec3f, reached: f32
 fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) vec4f {
     let mapped_uv = in.uv.x * draw.uv_rows.xy + in.uv.y * draw.uv_rows.zw + draw.uv_origin.xy;
     // Eyes (EyeShading): the iris seen through the refracting cornea.
-    let eye = material.skin.x > 1.5 && material.skin.x < 2.5 && material.params.z < 0.5;
-    let toon = material.skin.x > 2.5 && material.params.z < 0.5;
+    let eye = !OPAQUE_PBR && material.skin.x > 1.5 && material.skin.x < 2.5 && material.params.z < 0.5;
+    let toon = !OPAQUE_PBR && material.skin.x > 2.5 && material.params.z < 0.5;
     var uv = mapped_uv;
     var iris_distance = 4.0;
     var cornea_bulge = vec3f(0.0);
@@ -834,9 +839,12 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         cornea_bulge = eye_cornea_bulge(in, mapped_uv);
         catchlight = eye_catchlight(in, mapped_uv);
     }
-    let texel = textureSample(base_texture, base_sampler, uv);
+    var texel = vec4f(1.0);
+    if !OPAQUE_PBR || material.textures.x != 0u {
+        texel = textureSample(base_texture, base_sampler, uv);
+    }
     // Material uniforms keep implicit derivatives in uniform control flow.
-    let skin = material.skin.x > 0.5 && material.skin.x < 1.5 && material.params.z < 0.5;
+    let skin = !OPAQUE_PBR && material.skin.x > 0.5 && material.skin.x < 1.5 && material.params.z < 0.5;
     var bump = vec3f(0.0, 0.0, 1.0);
     if !SKIP_UNUSED_SHADING || material.maps.x > 0.5 {
         bump = textureSample(normal_texture, base_sampler, uv).xyz * 2.0 - 1.0;
@@ -844,7 +852,10 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             bump.z = sqrt(max(0.0, 1.0 - dot(bump.xy, bump.xy)));
         }
     }
-    let metal_rough = textureSample(metallic_roughness_texture, base_sampler, uv);
+    var metal_rough = vec4f(1.0);
+    if !OPAQUE_PBR || material.textures.y != 0u {
+        metal_rough = textureSample(metallic_roughness_texture, base_sampler, uv);
+    }
     var emissive_texel = vec3f(1.0);
     if !SKIP_UNUSED_SHADING || material.emissive.w > 0.5 {
         emissive_texel = textureSample(emissive_texture, base_sampler, uv).rgb;
@@ -936,7 +947,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
         default: {}
     }
     var color: vec3f;
-    if material.params.z > 0.5 {
+    if !OPAQUE_PBR && material.params.z > 0.5 {
         color = albedo;
     } else {
         var roughness = material_roughness;

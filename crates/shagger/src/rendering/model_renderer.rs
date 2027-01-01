@@ -803,6 +803,8 @@ struct MaterialUniform {
     emissive: [f32; 4],
     /// [`SkinShading::uniform`]; all zero for any other material.
     skin: [[f32; 4]; 4],
+    /// Present base colour and metallic-roughness textures, then padding.
+    textures: [u32; 4],
 }
 
 /// Dynamic uniform offsets must be 256-byte aligned.
@@ -820,6 +822,8 @@ struct PipelineKey {
     decal: bool,
     /// Drawn with `standard.wgsl`.
     standard: bool,
+    /// Ordinary opaque lit materials cannot shade skin, eyes or cartoons.
+    opaque_pbr: bool,
     /// Clockwise faces front: the world matrix mirrors.
     mirrored: bool,
     skinned: bool,
@@ -866,6 +870,7 @@ fn pipeline_keys(
         depth_always: material.depth_always,
         decal: material.decal,
         standard: material.standard,
+        opaque_pbr: material.opaque_pbr,
         mirrored,
         skinned,
         extended_skin,
@@ -1081,6 +1086,7 @@ struct GpuMaterial {
     blend: BlendKind,
     two_sided: bool,
     standard: bool,
+    opaque_pbr: bool,
     depth_write: bool,
     depth_always: bool,
     /// Laid on another surface ([`ToonShading::decal`]).
@@ -1578,8 +1584,8 @@ impl ModelRenderer {
         Self::with_shading_options(gpu, color_format, anisotropy, false)
     }
 
-    /// As with material filtering, optionally skip unused texture reads,
-    /// inactive pole ripples and zero-attenuation standard lights. Fixed
+    /// As with material filtering, optionally specialize opaque PBR materials
+    /// and skip unused textures, inactive ripples and unreachable lights. Fixed
     /// at creation so existing pipeline caches need no invalidation.
     pub fn with_shading_options(
         gpu: &Gpu,
@@ -2695,6 +2701,7 @@ impl ModelRenderer {
                     },
                     two_sided: !params.back_face_culling,
                     standard: true,
+                    opaque_pbr: false,
                     // Babylon's transparent pass sets the alpha mode, which
                     // turns depth writes off (`setAlphaMode`).
                     depth_write: !params.disable_depth_write && !params.blends(),
@@ -2785,6 +2792,7 @@ impl ModelRenderer {
                     f32::from(u8::from(emissive_view.is_some())),
                 ],
                 skin: shading.unwrap_or([[0.0; 4]; 4]),
+                textures: [u32::from(view != &self.white), u32::from(mr_view != &self.white), 0, 0],
             };
             let buffer = device.create_buffer_init(&wgpu::util::BufferInitDescriptor {
                 label: Some("model material"),
@@ -2810,6 +2818,9 @@ impl ModelRenderer {
                 blend,
                 two_sided,
                 standard: false,
+                opaque_pbr: self.skip_unused_shading
+                    && blend == BlendKind::Opaque
+                    && matches!(mode, ModelMaterialMode::Lit | ModelMaterialMode::LitTwoSided),
                 depth_write: blend == BlendKind::Opaque,
                 depth_always: false,
                 decal: matches!(mode, ModelMaterialMode::Toon(toon) if toon.decal),
@@ -3301,7 +3312,11 @@ impl ModelRenderer {
         let constants = [
             ("FOG_KIND", fog_kind),
             ("SKIP_UNUSED_SHADING", f64::from(self.skip_unused_shading)),
-            ("SKIP_CLEAR", f64::from(scaled && self.skip_unused_shading)),
+            if key.standard {
+                ("SKIP_CLEAR", f64::from(scaled && self.skip_unused_shading))
+            } else {
+                ("OPAQUE_PBR", f64::from(key.opaque_pbr))
+            },
         ];
         let vertex_entry = match (outline, key.skinned, key.extended_skin) {
             (false, false, _) if key.instanced => "vs_instanced",
@@ -3441,13 +3456,7 @@ impl ModelRenderer {
                         "fs_main"
                     }),
                     compilation_options: wgpu::PipelineCompilationOptions {
-                        constants: &constants[..if depth {
-                            0
-                        } else if key.standard && !outline {
-                            3
-                        } else {
-                            2
-                        }],
+                        constants: if depth { &[] } else { &constants },
                         ..Default::default()
                     },
                     targets: &[Some(wgpu::ColorTargetState {
@@ -4922,6 +4931,64 @@ mod tests {
             mesh.colors.push(color);
         }
         mesh.indices.extend([0, 1, 2, 0, 2, 3].map(|i| base + i));
+    }
+
+    #[test]
+    fn opaque_specialization_follows_the_draw_material() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1.0, 1.0, [1.; 4]);
+        mesh.normals = vec![[0., 0., 1.]; 4];
+        let mat = ModelMaterial {
+            double_sided: true,
+            roughness: 0.6,
+            metallic: 0.4,
+            ..Default::default()
+        };
+        let render = |skip| {
+            let mut r = ModelRenderer::with_shading_options(&gpu, OFFSCREEN_FORMAT, 1, skip);
+            r.set_lights(vec![ModelLight::Hemispheric {
+                direction: Vec3::Z,
+                diffuse: Vec3::ONE,
+                specular: Vec3::ZERO,
+                ground: Vec3::ONE,
+                intensity: 1.,
+            }]);
+            let handle = r
+                .upload_mesh(&gpu, &mesh, &mat, MeshTextures::default(), ModelMaterialMode::Lit)
+                .unwrap();
+            let base = r.add_texture(&gpu, &solid([190, 130, 90, 255])).unwrap();
+            let packed = r.add_texture(&gpu, &solid([255, 40, 20, 255])).unwrap();
+            let mut images = Vec::new();
+            for (mode, plain) in [
+                (ModelMaterialMode::LitTwoSided, true),
+                (ModelMaterialMode::Skin(Default::default()), false),
+                (ModelMaterialMode::Eye(Default::default()), false),
+                (ModelMaterialMode::Toon(Default::default()), false),
+            ] {
+                let textures = MeshTextures {
+                    base: Some(base),
+                    metallic_roughness: Some(packed),
+                    ..Default::default()
+                };
+                let index = r.add_material(&gpu, handle, &mat, textures, mode).unwrap();
+                for material in [Some(index), None] {
+                    let mut draw = ModelDraw::new(handle, 0, Mat4::IDENTITY);
+                    draw.material = material;
+                    r.prepare(&gpu, Mat4::IDENTITY, Vec3::Z * 2., &[draw], &[]);
+                    assert_eq!(r.frame[0].1.opaque_pbr, skip && (plain || material.is_none()));
+                    images.push(render_to_rgba(&gpu, 16, 16, wgpu::Color::BLACK, |pass| {
+                        r.draw_opaque_depth(pass);
+                        r.draw_opaque(pass);
+                    }));
+                }
+            }
+            images
+        };
+        let reference = render(false);
+        assert_ne!(reference[0], reference[1]);
+        assert_eq!(reference, render(true));
     }
 
     #[test]
