@@ -827,6 +827,8 @@ struct PipelineKey {
     standard: bool,
     /// Ordinary lit materials, including glass, cannot shade skin, eyes or cartoons.
     plain_pbr: bool,
+    /// Lit surface with no normal, metallic-roughness or emissive texture.
+    simple_surface: bool,
     /// Lit standard material with only diffuse texture alpha (e.g. leaf cards).
     diffuse_alpha: bool,
     /// Clockwise faces front: the world matrix mirrors.
@@ -876,6 +878,7 @@ fn pipeline_keys(
         decal: material.decal,
         standard: material.standard,
         plain_pbr: material.plain_pbr,
+        simple_surface: material.simple_surface,
         diffuse_alpha: material.diffuse_alpha,
         mirrored,
         skinned,
@@ -1107,6 +1110,9 @@ struct GpuMaterial {
     two_sided: bool,
     standard: bool,
     plain_pbr: bool,
+    simple_surface: bool,
+    /// An alpha override of zero guarantees this draw cannot contribute.
+    skip_faded: bool,
     diffuse_alpha: bool,
     depth_write: bool,
     depth_always: bool,
@@ -2737,6 +2743,11 @@ impl ModelRenderer {
                     two_sided: !params.back_face_culling,
                     standard: true,
                     plain_pbr: false,
+                    simple_surface: false,
+                    skip_faded: self.skip_unused_shading
+                        && params.blends()
+                        && params.alpha_mode != StandardAlphaMode::OneOne
+                        && params.opacity_fresnel.is_none(),
                     diffuse_alpha: self.skip_unused_shading
                         && params.blends()
                         && params.alpha_mode != StandardAlphaMode::OneOne
@@ -2846,6 +2857,11 @@ impl ModelRenderer {
                 usage: wgpu::BufferUsages::UNIFORM,
             });
             let blended = lightmap.as_ref().and_then(|(.., blended)| blended.as_ref());
+            let plain_pbr = self.skip_unused_shading
+                && matches!(
+                    mode,
+                    ModelMaterialMode::Lit | ModelMaterialMode::LitTwoSided | ModelMaterialMode::Glass(_)
+                );
             materials.push(GpuMaterial {
                 bind_group: self.material_bind_group(
                     gpu,
@@ -2865,11 +2881,9 @@ impl ModelRenderer {
                 two_sided,
                 standard: false,
                 diffuse_alpha: false,
-                plain_pbr: self.skip_unused_shading
-                    && matches!(
-                        mode,
-                        ModelMaterialMode::Lit | ModelMaterialMode::LitTwoSided | ModelMaterialMode::Glass(_)
-                    ),
+                plain_pbr,
+                simple_surface: plain_pbr && normal_view.is_none() && mr_view == &self.white && emissive_view.is_none(),
+                skip_faded: self.skip_unused_shading && matches!(blend, BlendKind::Alpha | BlendKind::Add),
                 depth_write: blend == BlendKind::Opaque,
                 depth_always: false,
                 decal: matches!(mode, ModelMaterialMode::Toon(toon) if toon.decal),
@@ -3382,7 +3396,12 @@ impl ModelRenderer {
                 ("DIFFUSE_ALPHA", f64::from(key.diffuse_alpha)),
             ]
         } else {
-            &[fog, skip, ("PLAIN_PBR", f64::from(key.plain_pbr))]
+            &[
+                fog,
+                skip,
+                ("PLAIN_PBR", f64::from(key.plain_pbr)),
+                ("SIMPLE_SURFACE", f64::from(key.simple_surface)),
+            ]
         };
         let vertex_entry = match (outline, key.skinned, key.extended_skin) {
             (false, false, _) if key.instanced => "vs_instanced",
@@ -4324,6 +4343,12 @@ impl ModelRenderer {
         let (draw, key) = &self.frame[i];
         let model = &self.models[draw.model.0];
         let primitive = &model.primitives[draw.primitive];
+        let index = model.material_index(draw, primitive);
+        // Keep the frame slots and blend ordering, including in the mirror.
+        // Only skip before changing pass state, and never skip a depth writer.
+        if draw.alpha.is_some_and(|a| a <= 0.) && model.materials[index].skip_faded {
+            return;
+        }
         if bound.pipeline != Some(*key) {
             emit!(set_pipeline(if bound.depth {
                 &self.depth_pipelines[key]
@@ -4340,7 +4365,6 @@ impl ModelRenderer {
             &self.draw_bind_group,
             &[(i as u64 * DRAW_STRIDE) as u32]
         ));
-        let index = model.material_index(draw, primitive);
         let material = (draw.model.0, index);
         if bound.material != Some(material) {
             emit!(set_bind_group(2, &model.materials[index].bind_group, &[]));
@@ -5207,7 +5231,8 @@ mod tests {
                         ModelMaterialMode::Standard(params),
                     )
                     .unwrap();
-                for alpha in [None, Some(0.4)] {
+                assert_eq!(r.models[handle.0].materials[0].skip_faded, skip && specialized);
+                for alpha in [None, Some(0.4), Some(0.)] {
                     let mut draw = ModelDraw::new(handle, 0, Mat4::IDENTITY);
                     draw.alpha = alpha;
                     r.prepare(&gpu, Mat4::IDENTITY, Vec3::Z * 2., &[draw], &[]);
@@ -5272,11 +5297,13 @@ mod tests {
                     ..Default::default()
                 };
                 let index = r.add_material(&gpu, handle, &mat, textures, mode).unwrap();
-                for material in [Some(index), None] {
+                for (material, fade) in [(Some(index), None), (None, None), (Some(index), Some(0.))] {
                     let mut draw = ModelDraw::new(handle, 0, Mat4::IDENTITY);
                     draw.material = material;
+                    draw.alpha = fade;
                     r.prepare(&gpu, Mat4::IDENTITY, Vec3::Z * 2., &[draw], &[]);
                     assert_eq!(r.frame[0].1.plain_pbr, skip && (plain || material.is_none()));
+                    assert_eq!(r.frame[0].1.simple_surface, skip && material.is_none());
                     images.push(render_to_rgba(&gpu, 16, 16, wgpu::Color::BLACK, |pass| {
                         r.draw_opaque_depth(pass);
                         r.draw_opaque(pass);
@@ -5289,8 +5316,13 @@ mod tests {
         let reference = render(false);
         assert_ne!(reference[0], reference[1]);
         // The same textured surface at full, blended and glass opacity.
-        assert!(reference[0][0] > reference[2][0] && reference[2][0] > reference[4][0]);
-        assert!(reference[4][0] > 0);
+        assert!(reference[0][0] > reference[3][0] && reference[3][0] > reference[6][0]);
+        assert!(reference[6][0] > 0);
+        // An opaque draw still writes its colour and the overridden alpha.
+        assert_eq!(&reference[0][..3], &reference[2][..3]);
+        assert_eq!(reference[2][3], 0);
+        assert_eq!(reference[5][0], 0);
+        assert_eq!(reference[8][0], 0);
         assert_eq!(reference, render(true));
     }
 

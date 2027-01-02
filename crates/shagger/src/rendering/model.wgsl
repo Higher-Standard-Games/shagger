@@ -794,6 +794,7 @@ override SKIP_UNUSED_SHADING: bool = false;
 // Set only for Lit, LitTwoSided and Glass. Mesh animation and material
 // choice are independent, including when a draw overrides its material.
 override PLAIN_PBR: bool = false;
+override SIMPLE_SURFACE: bool = false;
 
 // A cartoon's picture (ToonShading) of a surface in `flat_light`, light that
 // has no side: one lit tone and one shaded, a hard-edged shine and a rim.
@@ -846,18 +847,18 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // Material uniforms keep implicit derivatives in uniform control flow.
     let skin = !PLAIN_PBR && material.skin.x > 0.5 && material.skin.x < 1.5 && material.params.z < 0.5;
     var bump = vec3f(0.0, 0.0, 1.0);
-    if !SKIP_UNUSED_SHADING || material.maps.x > 0.5 {
+    if !SIMPLE_SURFACE && (!SKIP_UNUSED_SHADING || material.maps.x > 0.5) {
         bump = textureSample(normal_texture, base_sampler, uv).xyz * 2.0 - 1.0;
         if material.maps.x > 1.5 {
             bump.z = sqrt(max(0.0, 1.0 - dot(bump.xy, bump.xy)));
         }
     }
     var metal_rough = vec4f(1.0);
-    if !PLAIN_PBR || material.textures.y != 0u {
+    if !SIMPLE_SURFACE && (!PLAIN_PBR || material.textures.y != 0u) {
         metal_rough = textureSample(metallic_roughness_texture, base_sampler, uv);
     }
     var emissive_texel = vec3f(1.0);
-    if !SKIP_UNUSED_SHADING || material.emissive.w > 0.5 {
+    if !SIMPLE_SURFACE && (!SKIP_UNUSED_SHADING || material.emissive.w > 0.5) {
         emissive_texel = textureSample(emissive_texture, base_sampler, uv).rgb;
     }
     var skin_detail = vec3f(0.0, 0.0, 1.0);
@@ -895,7 +896,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     let face_sign = select(1.0, -1.0, !front && material.maps.y > 0.5);
     let geometric_normal = normalize(in.normal) * face_sign;
     var n = geometric_normal;
-    if material.maps.x > 0.5 && inspection != 6u && inspection != 8u {
+    if !SIMPLE_SURFACE && material.maps.x > 0.5 && inspection != 6u && inspection != 8u {
         n = normalize(frame * bump) * face_sign;
     }
     if skin && inspection != 6u && inspection != 8u {
@@ -956,7 +957,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
             let cornea = 1.0 - smoothstep(0.95, 1.15, iris_distance);
             roughness = mix(material.skin_wrap.w, material.skin_scatter.w, cornea);
         }
-        if globals.eye.w > 0.5 && material.maps.x > 0.5 && inspection != 6u && inspection != 8u {
+        if !SIMPLE_SURFACE && globals.eye.w > 0.5 && material.maps.x > 0.5 && inspection != 6u && inspection != 8u {
             // Linear normal mips retain unresolved variation as vector shortening.
             let variance = max(0.0, 1.0 - length(bump));
             roughness = sqrt(min(1.0, roughness * roughness + variance));
@@ -1214,7 +1215,7 @@ fn fs_main(in: VertexOut, @builtin(front_facing) front: bool) -> @location(0) ve
     // The material's emissive: emissiveColor times its texture, which
     // glTF stores in gamma space (GAMMAEMISSIVE).
     var material_emissive = material.emissive.rgb;
-    if material.emissive.w > 0.5 {
+    if !SIMPLE_SURFACE && material.emissive.w > 0.5 {
         material_emissive *= pow(emissive_texel, vec3f(2.2));
     }
     color += material_emissive;

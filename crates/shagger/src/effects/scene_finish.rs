@@ -566,6 +566,78 @@ mod tests {
     use crate::rendering::camera::Camera;
 
     #[test]
+    fn occlusion_resolve_keeps_the_clamped_depth_weighted_footprint() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_encoded_to_rgba};
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut finish = SceneFinish::new(
+            &gpu,
+            SceneFinishSettings {
+                occlusion: 1.,
+                ..Default::default()
+            },
+        );
+        let hdr = HdrTarget::new(&gpu, 13, 9);
+        // Zero-initialized depth projects to one. The second channel puts
+        // some taps on a different surface, including at the clamped edges.
+        let camera = Camera {
+            near: 1.,
+            far: 2.,
+            ..Default::default()
+        };
+        let _ = finish.begin(&gpu, hdr.size, camera.projection(1.), Mat4::IDENTITY);
+        let targets = finish.targets_of(&hdr).unwrap();
+        let shader = gpu.device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("occlusion fixture"),
+            source: wgpu::ShaderSource::Wgsl(
+                concat!(
+                    include_str!("scene_finish.wgsl"),
+                    "
+                @fragment fn fixture(@builtin(position) p: vec4f) -> @location(0) vec4f {
+                    let i = u32(p.y) * 7u + u32(p.x);
+                    return vec4f(f32(i % 8u) / 8.0, select(1.0, 2.0, i % 3u == 0u), 0.0, 0.0);
+                }"
+                )
+                .into(),
+            ),
+        });
+        let fill = pipeline(&gpu.device, &finish.layout, &shader, "fixture", OCCLUSION_FORMAT, None);
+        let resolve = pipeline(
+            &gpu.device,
+            &finish.layout,
+            &shader,
+            "occlude_main",
+            OFFSCREEN_FORMAT,
+            None,
+        );
+        let pixels = render_encoded_to_rgba(&gpu, 13, 9, wgpu::Color::BLACK, |encoder, out| {
+            let mut pass = Pass::new(&finish, targets, &hdr);
+            pass.draw(encoder, &fill, &finish.blank, &finish.blank, &targets.occlusion, false);
+            pass.draw(encoder, &resolve, &finish.blank, &targets.occlusion, out, false);
+        });
+        for (index, pixel) in pixels.as_chunks::<4>().0.iter().enumerate() {
+            let x = (index as i32 % 13 + 1) / 2 - 2;
+            let y = (index as i32 / 13 + 1) / 2 - 2;
+            let mut sum = 0_f32;
+            let mut weight = 1e-4;
+            for row in y..y + 4 {
+                for col in x..x + 4 {
+                    let i = row.clamp(0, 4) * 7 + col.clamp(0, 6);
+                    let w = if i % 3 == 0 { 1e-4 } else { 1.0001 };
+                    sum += (i % 8) as f32 / 8. * w;
+                    weight += w;
+                }
+            }
+            let raw = sum / weight;
+            let bounced = ((raw * 0.42 - 0.62) * raw + 1.2) * raw;
+            let expected = (raw.max(bounced) * 255.).round() as u8;
+            assert!(
+                pixel[0].abs_diff(expected) <= 1,
+                "pixel {index}: {pixel:?} vs {expected}"
+            );
+        }
+    }
+
+    #[test]
     fn direct_display_matches_the_intermediate_film_target() {
         use crate::rendering::offscreen::{OFFSCREEN_FORMAT, begin_main_pass, render_encoded_to_rgba};
         let Ok(gpu) = Gpu::headless() else { return };

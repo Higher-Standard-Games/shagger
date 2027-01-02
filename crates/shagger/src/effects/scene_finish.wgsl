@@ -137,16 +137,28 @@ fn occlude_main(@builtin(position) screen: vec4f) -> @location(0) vec4f {
     if z >= 60.0 {
         return vec4f(1.0);
     }
-    let limit = vec2i(textureDimensions(other)) - 1;
+    let size = vec2f(textureDimensions(other));
     let corner = vec2i(floor(screen.xy * 0.5 - 0.5)) - 1;
     var sum = 0.0;
     var weight = 1e-4;
-    for (var y = 0; y < 4; y++) {
-        for (var x = 0; x < 4; x++) {
-            let s = textureLoad(other, clamp(corner + vec2i(x, y), vec2i(0), limit), 0).xy;
-            let w = max(0.0, 1.0 - abs(s.y - z) / (0.03 * z + 0.01)) + 1e-4;
-            sum += s.x * w;
-            weight += w;
+    // Read two rows of the RG half-resolution target at once. Each gather
+    // returns the lower pair then the upper pair in reverse. Keep the
+    // original row-major sum and the clamp sampler's repeated edge pixels.
+    for (var y = 0; y < 4; y += 2) {
+        let left = vec2f(corner + vec2i(1, y + 1)) / size;
+        let right = vec2f(corner + vec2i(3, y + 1)) / size;
+        let a = textureGather(0, other, smooth_clamp, left);
+        let b = textureGather(0, other, smooth_clamp, right);
+        let da = textureGather(1, other, smooth_clamp, left);
+        let db = textureGather(1, other, smooth_clamp, right);
+        for (var row = 0; row < 2; row++) {
+            let values = select(vec4f(a.wz, b.wz), vec4f(a.xy, b.xy), row == 1);
+            let depths = select(vec4f(da.wz, db.wz), vec4f(da.xy, db.xy), row == 1);
+            let w = max(vec4f(0.0), 1.0 - abs(depths - z) / (0.03 * z + 0.01)) + 1e-4;
+            for (var x = 0; x < 4; x++) {
+                sum += values[x] * w[x];
+                weight += w[x];
+            }
         }
     }
     let raw = mix(1.0, sum / weight, frame.occlusion.y * (1.0 - smoothstep(35.0, 60.0, z)));
