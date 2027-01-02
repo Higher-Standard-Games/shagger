@@ -4179,6 +4179,30 @@ impl ModelRenderer {
         self.draw_range(pass, false);
     }
 
+    /// Like [`Self::draw_blended`], but allow the main view to omit hidden
+    /// triangles without splitting a primitive into separately sorted draws.
+    /// For each visible draw, append the retained index ranges in source
+    /// order to the empty scratch vector. The second argument is the full
+    /// index count. No ranges skips the draw. Other views are unaffected.
+    pub fn draw_blended_ranges(
+        &self,
+        pass: &mut wgpu::RenderPass<'_>,
+        mut select: impl FnMut(&ModelDraw, u32, &mut Vec<std::ops::Range<u32>>),
+    ) {
+        pass.set_bind_group(0, &self.globals_bind_group, &[]);
+        let mut bound = Bound::default();
+        let mut ranges = Vec::new();
+        for run in self.main_runs(false) {
+            let draw = &self.frame[run.start].0;
+            let count = self.models[draw.model.0].primitives[draw.primitive].count;
+            ranges.clear();
+            select(draw, count, &mut ranges);
+            if !ranges.is_empty() {
+                self.record_ranges(Encoder::Pass(pass), &mut bound, run, Some(&ranges));
+            }
+        }
+    }
+
     /// Enable adjacent opaque lit mesh instancing from the next prepare.
     /// Off by default. Visibility, per-view filters and draw order are preserved.
     pub fn set_opaque_instancing(&mut self, enabled: bool) {
@@ -4329,7 +4353,17 @@ impl ModelRenderer {
 
     /// Records one draw, setting only what differs from the one before (an
     /// outlined primitive's three passes share its buffers and material).
-    fn record<'a>(&'a self, mut target: Encoder<'_, 'a, '_>, bound: &mut Bound, run: std::ops::Range<usize>) {
+    fn record<'a>(&'a self, target: Encoder<'_, 'a, '_>, bound: &mut Bound, run: std::ops::Range<usize>) {
+        self.record_ranges(target, bound, run, None);
+    }
+
+    fn record_ranges<'a>(
+        &'a self,
+        mut target: Encoder<'_, 'a, '_>,
+        bound: &mut Bound,
+        run: std::ops::Range<usize>,
+        ranges: Option<&[std::ops::Range<u32>]>,
+    ) {
         // RenderPass and RenderBundleEncoder have different resource lifetimes.
         macro_rules! emit {
             ($method:ident($($arg:expr),*)) => {
@@ -4403,7 +4437,13 @@ impl ModelRenderer {
         } else {
             0..1
         };
-        emit!(draw_indexed(0..primitive.count, 0, instances));
+        if let Some(ranges) = ranges {
+            for range in ranges {
+                emit!(draw_indexed(range.clone(), 0, instances.clone()));
+            }
+        } else {
+            emit!(draw_indexed(0..primitive.count, 0, instances));
+        }
     }
 
     fn main_runs(&self, opaque: bool) -> impl Iterator<Item = std::ops::Range<usize>> + '_ {
@@ -5386,6 +5426,39 @@ mod tests {
         assert!(reference[0] != reference[1]);
         assert!(reference[2] != reference[3]);
         assert!(reference == render(true));
+    }
+
+    #[test]
+    fn blended_ranges_keep_disjoint_spans_and_leave_the_full_draw_intact() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut r = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -1., -0.5, [1., 0., 0., 1.]);
+        quad(&mut mesh, -0.5, 0.5, [0., 1., 0., 1.]);
+        quad(&mut mesh, 0.5, 1., [0., 0., 1., 1.]);
+        let handle = r
+            .upload_mesh(
+                &gpu,
+                &mesh,
+                &ModelMaterial::default(),
+                MeshTextures::default(),
+                ModelMaterialMode::AddedLight,
+            )
+            .unwrap();
+        let draw = ModelDraw::new(handle, 0, Mat4::IDENTITY);
+        r.prepare(&gpu, Mat4::IDENTITY, Vec3::ZERO, &[draw], &[]);
+        let partial = render_to_rgba(&gpu, 8, 2, wgpu::Color::BLACK, |pass| {
+            r.draw_blended_ranges(pass, |d, count, ranges| {
+                assert_eq!((d.model, count), (handle, 18));
+                ranges.extend([0..6, 12..18]);
+            });
+        });
+        let full = render_to_rgba(&gpu, 8, 2, wgpu::Color::BLACK, |pass| r.draw_blended(pass));
+        assert_eq!(&partial[..3], &[255, 0, 0]);
+        assert_eq!(&partial[16..19], &[0, 0, 0]);
+        assert_eq!(&partial[28..31], &[0, 0, 255]);
+        assert_eq!(&full[16..19], &[0, 255, 0]);
     }
 
     #[test]
