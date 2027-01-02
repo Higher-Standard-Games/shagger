@@ -605,7 +605,7 @@ pub struct ModelDraw {
 }
 
 /// wash-fps `client/bomb/EmpCorePlugin.ts`: a disc of light on each pole of
-/// a model (its own ±Z), found by each fragment's position in model space,
+/// a model (its own Â±Z), found by each fragment's position in model space,
 /// so it stays on the disc whatever the texture atlas. The base texture is
 /// sampled again at a rippling offset, tinted and added before fog: the
 /// picture wobbles in place and bright rings run outward from the centre.
@@ -979,7 +979,18 @@ struct GpuPrimitive {
 
 // A bundle owns bindings and draw ranges, never a snapshot of uniform contents.
 // Partition by draw slot so a visibility change need not evict distant groups.
-const BUNDLE_SLOTS: usize = 128;
+const BUNDLE_SLOTS: usize = 32;
+// Recording a new pair of depth and colour bundles belongs to preparation.
+// Spread cold starts and large visibility changes over successive frames.
+const NEW_GROUPS_PER_FRAME: usize = 3;
+
+// Visibility changes locally as the camera moves. Keep recent layouts per
+// group, most recent first, so a change elsewhere cannot evict this one.
+#[derive(Default)]
+struct OpaqueGroups {
+    slots: Vec<[Group; 3]>,
+    scratch: Vec<Command>,
+}
 
 #[derive(PartialEq)]
 struct Command {
@@ -1314,9 +1325,7 @@ pub struct ModelRenderer {
     frame_visible: Vec<bool>,
     /// The dynamic lights that reach each draw of `frame`, one bit each.
     frame_lights: Vec<u32>,
-    opaque_groups: Option<Vec<Group>>,
-    // Keep a second layout for edges that alternate under temporal jitter.
-    alternate_groups: Vec<Group>,
+    opaque_groups: Option<OpaqueGroups>,
     /// Opaque colour slots in frame order, before the caller's per-pass filter.
     second_visible: Vec<usize>,
     second_blended: Vec<PendingBlend>,
@@ -1886,7 +1895,6 @@ impl ModelRenderer {
             frame_visible: Vec::new(),
             frame_lights: Vec::new(),
             opaque_groups: None,
-            alternate_groups: Vec::new(),
             second_visible: Vec::new(),
             second_blended: Vec::new(),
             second_prepared: false,
@@ -3196,8 +3204,7 @@ impl ModelRenderer {
             for group in self
                 .opaque_groups
                 .iter_mut()
-                .flatten()
-                .chain(&mut self.alternate_groups)
+                .flat_map(|groups| groups.slots.iter_mut().flatten())
             {
                 if group.commands.iter().any(|cmd| cmd.model == model) {
                     group.bundle = None;
@@ -3808,15 +3815,7 @@ impl ModelRenderer {
         for draw in &self.blended_scratch {
             append(draw.source, draw.key);
         }
-        let opaque_count = self.frame.len() - self.blended_scratch.len();
-        // A single extra culled slot shifts every later uniform offset. The
-        // count only picks a candidate. prepare_groups checks every command.
-        if opaque_count != self.opaque_count
-            && let Some(groups) = &mut self.opaque_groups
-        {
-            std::mem::swap(groups, &mut self.alternate_groups);
-        }
-        self.opaque_count = opaque_count;
+        self.opaque_count = self.frame.len() - self.blended_scratch.len();
         self.continues_instance.clear();
         if self.instancing {
             self.continues_instance.resize(self.frame.len(), false);
@@ -3988,17 +3987,15 @@ impl ModelRenderer {
     /// pass's bindings, so subsequent drawing must set its own state.
     pub fn set_opaque_bundles(&mut self, enabled: bool) {
         if enabled {
-            self.opaque_groups.get_or_insert_with(Vec::new);
+            self.opaque_groups.get_or_insert_default();
         } else {
             self.opaque_groups = None;
-            self.alternate_groups = Vec::new();
         }
     }
 
     fn invalidate_bundles(&mut self) {
-        self.alternate_groups.clear();
         if let Some(groups) = &mut self.opaque_groups {
-            groups.clear();
+            groups.slots.clear();
         }
     }
 
@@ -4007,17 +4004,21 @@ impl ModelRenderer {
     pub fn bundled_draw_count(&self) -> usize {
         self.opaque_groups
             .iter()
-            .flatten()
+            .flat_map(|g| &g.slots)
+            .map(|slot| &slot[0])
             .filter(|g| g.bundle.is_some())
             .map(|g| g.commands.len())
             .sum()
     }
 
-    fn prepare_groups(&self, gpu: &Gpu, groups: &mut Vec<Group>) {
-        groups.resize_with(self.opaque_count.div_ceil(BUNDLE_SLOTS), Group::default);
+    fn prepare_groups(&self, gpu: &Gpu, groups: &mut OpaqueGroups) {
+        groups
+            .slots
+            .resize_with(self.opaque_count.div_ceil(BUNDLE_SLOTS), Default::default);
         let mut runs = self.main_runs(true).peekable();
-        for (slot, group) in groups.iter_mut().enumerate() {
-            let mut count = 0;
+        let commands = &mut groups.scratch;
+        let mut budget = NEW_GROUPS_PER_FRAME;
+        for (slot, recent) in groups.slots.iter_mut().enumerate() {
             while let Some(run) = runs.next_if(|r| r.start / BUNDLE_SLOTS == slot) {
                 let i = run.start;
                 let (d, pipeline) = &self.frame[i];
@@ -4031,38 +4032,36 @@ impl ModelRenderer {
                     .get(i)
                     .and_then(Option::as_ref)
                     .map(|m| m.stream(outline).clone());
-                let cmd = Command {
+                commands.push(Command {
                     run,
                     pipeline: *pipeline,
                     model: d.model,
                     primitive: d.primitive,
                     material: model.material_index(d, primitive),
                     morph,
-                };
-                if group.commands.get(count) != Some(&cmd) {
-                    group.commands.truncate(count);
-                    group.commands.push(cmd);
-                    group.stable = 0;
-                }
-                count += 1;
+                });
             }
-            if group.commands.len() != count {
-                group.commands.truncate(count);
-                group.stable = 0;
-            }
-            if count < 4 || group.stable == 0 {
+            // Compare the entire sequence, including absolute uniform offsets.
+            // On a miss recycle the least recent command allocation.
+            let hit = recent.iter().position(|g| g.commands == *commands);
+            let index = hit.unwrap_or(recent.len() - 1);
+            recent[..=index].rotate_right(1);
+            let group = &mut recent[0];
+            if hit.is_none() {
+                std::mem::swap(commands, &mut group.commands);
                 group.bundle = None;
                 group.depth_bundle = None;
-                group.stable = u8::from(count >= 4);
+                group.stable = 0;
+            }
+            commands.clear();
+            if group.commands.len() < 4 || group.bundle.is_some() {
                 continue;
             }
-            if group.bundle.is_some() {
+            group.stable = group.stable.saturating_add(1);
+            if group.stable < 3 || budget == 0 {
                 continue;
             }
-            group.stable += 1;
-            if group.stable < 3 {
-                continue;
-            }
+            budget -= 1;
             group.bundle = Some(self.record_bundle(gpu, &group.commands, false));
             if group.commands.iter().any(|cmd| cmd.pipeline.has_depth_pass()) {
                 group.depth_bundle = Some(self.record_bundle(gpu, &group.commands, true));
@@ -4099,19 +4098,19 @@ impl ModelRenderer {
 
     /// Records this frame's opaque draws.
     pub fn draw_opaque(&self, pass: &mut wgpu::RenderPass<'_>) {
-        let Some(groups) = self.opaque_groups.as_ref().filter(|g| !g.is_empty()) else {
+        let Some(groups) = self.opaque_groups.as_ref().filter(|g| !g.slots.is_empty()) else {
             return self.draw_range(pass, true);
         };
-        self.draw_groups(pass, groups, false);
+        self.draw_groups(pass, &groups.slots, false);
     }
 
     // Both passes use the same visible runs. Changes invalidate the two
     // bundles together, and dynamic groups keep the original draw order.
-    fn draw_groups(&self, pass: &mut wgpu::RenderPass<'_>, groups: &[Group], depth: bool) {
+    fn draw_groups(&self, pass: &mut wgpu::RenderPass<'_>, groups: &[[Group; 3]], depth: bool) {
         let mut bound = None;
-        for batch in groups.chunk_by(|a, b| a.bundle.is_some() == b.bundle.is_some()) {
-            if batch[0].bundle.is_some() {
-                pass.execute_bundles(batch.iter().filter_map(|group| {
+        for batch in groups.chunk_by(|a, b| a[0].bundle.is_some() == b[0].bundle.is_some()) {
+            if batch[0][0].bundle.is_some() {
+                pass.execute_bundles(batch.iter().filter_map(|[group, ..]| {
                     if depth {
                         group.depth_bundle.as_ref()
                     } else {
@@ -4120,7 +4119,7 @@ impl ModelRenderer {
                 }));
                 bound = None;
             } else {
-                for cmd in batch.iter().flat_map(|group| &group.commands) {
+                for cmd in batch.iter().flat_map(|[group, ..]| &group.commands) {
                     if depth && !cmd.pipeline.has_depth_pass() {
                         continue;
                     }
@@ -4141,8 +4140,8 @@ impl ModelRenderer {
     /// `draw_opaque`, called next in the same pass, shades only what stays
     /// visible. Worth it where shading costs more than the triangles.
     pub fn draw_opaque_depth(&self, pass: &mut wgpu::RenderPass<'_>) {
-        if let Some(groups) = self.opaque_groups.as_ref().filter(|g| !g.is_empty()) {
-            return self.draw_groups(pass, groups, true);
+        if let Some(groups) = self.opaque_groups.as_ref().filter(|g| !g.slots.is_empty()) {
+            return self.draw_groups(pass, &groups.slots, true);
         }
         pass.set_bind_group(0, &self.globals_bind_group, &[]);
         let mut bound = Bound {
@@ -4685,6 +4684,40 @@ mod tests {
     }
 
     #[test]
+    fn opaque_groups_keep_independent_histories_and_limit_recording() {
+        use crate::rendering::offscreen::OFFSCREEN_FORMAT;
+        let Ok(gpu) = Gpu::headless() else { return };
+        let mut renderer = ModelRenderer::new(&gpu, OFFSCREEN_FORMAT);
+        let mut mesh = MeshData::default();
+        quad(&mut mesh, -0.5, 0.5, [1.; 4]);
+        let model = renderer
+            .upload_mesh(
+                &gpu,
+                &mesh,
+                &ModelMaterial::default(),
+                MeshTextures::default(),
+                ModelMaterialMode::LitTwoSided,
+            )
+            .unwrap();
+        renderer.set_opaque_bundles(true);
+        let stable = BUNDLE_SLOTS * (NEW_GROUPS_PER_FRAME + 1);
+        let mut draws = vec![ModelDraw::new(model, 0, Mat4::IDENTITY); stable + 8];
+        for i in 0..12 {
+            // Same total count, different hidden slot within the tail.
+            draws[stable + (i + 2) % 3].world = Mat4::IDENTITY;
+            draws[stable + i % 3].world = Mat4::from_translation(Vec3::X * 100.);
+            renderer.prepare(&gpu, Mat4::IDENTITY, Vec3::Z, &draws, &[]);
+            let expected = match i {
+                0 | 1 => 0,
+                2 => NEW_GROUPS_PER_FRAME * BUNDLE_SLOTS,
+                3..=5 => stable,
+                _ => stable + 7,
+            };
+            assert_eq!(renderer.bundled_draw_count(), expected);
+        }
+    }
+
+    #[test]
     fn opaque_bundles_refresh_bindings_visibility_and_uniforms() {
         use crate::rendering::offscreen::{OFFSCREEN_FORMAT, render_to_rgba};
         let Ok(gpu) = Gpu::headless() else { return };
@@ -4724,8 +4757,9 @@ mod tests {
                 .opaque_groups
                 .as_ref()
                 .unwrap()
+                .slots
                 .iter()
-                .all(|g| g.depth_bundle.is_some())
+                .all(|g| g[0].depth_bundle.is_some())
         );
         // Uniform updates do not need new commands.
         draws.last_mut().unwrap().emissive = Some(Vec3::X);
@@ -4736,7 +4770,11 @@ mod tests {
         draws.last_mut().unwrap().world = Mat4::from_translation(Vec3::X * 100.);
         assert_eq!(render(&mut renderer, &draws), original);
         assert_eq!(renderer.bundled_draw_count(), BUNDLE_SLOTS);
-        assert!(renderer.opaque_groups.as_ref().unwrap()[1].depth_bundle.is_none());
+        assert!(
+            renderer.opaque_groups.as_ref().unwrap().slots[1][0]
+                .depth_bundle
+                .is_none()
+        );
         renderer.rebind_globals(&gpu);
         assert_eq!(renderer.bundled_draw_count(), 0);
         renderer.set_opaque_instancing(true);
@@ -5848,7 +5886,11 @@ mod tests {
         assert_eq!(render(&mut renderer, shifted), right);
         assert_eq!(renderer.bundled_draw_count(), draws.len());
         // The group participates only in color. A depth-only replay is empty.
-        assert!(renderer.opaque_groups.as_ref().unwrap()[0].depth_bundle.is_none());
+        assert!(
+            renderer.opaque_groups.as_ref().unwrap().slots[0][0]
+                .depth_bundle
+                .is_none()
+        );
     }
 
     #[test]

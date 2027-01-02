@@ -173,6 +173,7 @@ impl ImageProcessingConfiguration {
 /// `ImageProcessingPostProcess`: the HDR target through image processing
 /// into the output.
 pub struct ImageProcessingPostProcess {
+    pub(crate) output_format: wgpu::TextureFormat,
     pipeline: wgpu::RenderPipeline,
     layout: wgpu::BindGroupLayout,
     settings: wgpu::Buffer,
@@ -245,6 +246,7 @@ impl ImageProcessingPostProcess {
             usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
         });
         Self {
+            output_format,
             pipeline,
             layout,
             settings,

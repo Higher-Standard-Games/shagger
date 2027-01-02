@@ -40,7 +40,16 @@ pub(crate) fn render_target(
     size: (u32, u32),
     format: wgpu::TextureFormat,
 ) -> wgpu::TextureView {
-    gpu.device
+    render_target_on(&gpu.device, label, size, format)
+}
+
+pub(crate) fn render_target_on(
+    device: &wgpu::Device,
+    label: &str,
+    size: (u32, u32),
+    format: wgpu::TextureFormat,
+) -> wgpu::TextureView {
+    device
         .create_texture(&wgpu::TextureDescriptor {
             label: Some(label),
             size: wgpu::Extent3d {

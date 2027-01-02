@@ -344,8 +344,7 @@ fn film(light: vec3f) -> vec3f {
     return pow(saturate(outset * v), vec3f(2.2));
 }
 
-@fragment
-fn finish_main(@builtin(position) screen: vec4f) -> @location(0) vec4f {
+fn finish_pixel(screen: vec4f) -> vec4f {
     let dims = vec2i(textureDimensions(source));
     let pixel = vec2i(screen.xy);
     var c = textureLoad(source, pixel, 0).rgb;
@@ -371,4 +370,16 @@ fn finish_main(@builtin(position) screen: vec4f) -> @location(0) vec4f {
     let grain = fract(52.9829189 * fract(dot(screen.xy + 5.588238 * (frame.jitter.z % 64.0), vec2f(0.06711056, 0.00583715)))) - 0.5;
     c += grain * frame.finish.z * 2.2 / 255.0 * pow(max(c, vec3f(1e-5)), vec3f(0.5454));
     return vec4f(max(c, vec3f(0.0)), 1.0);
+}
+
+@fragment
+fn finish_main(@builtin(position) screen: vec4f) -> @location(0) vec4f {
+    return finish_pixel(screen);
+}
+
+@fragment
+fn display_main(@builtin(position) screen: vec4f) -> @location(0) vec4f {
+    // Keep the intermediate RGBA16F rounding before the default gamma encode.
+    let c = quantizeToF16(finish_pixel(screen).rgb);
+    return vec4f(saturate(pow(c, vec3f(1.0 / 2.2))), 1.0);
 }

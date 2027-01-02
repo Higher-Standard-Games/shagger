@@ -23,6 +23,9 @@ use glam::{Mat4, Vec2, Vec3};
 use super::post_pass::{
     blank_texture, clamp_sampler, render_target, sampler_entry, texture_entry, uniform_buffer, uniform_entry,
 };
+use crate::babylon::post_processes::image_processing_post_process::{
+    ImageProcessingConfiguration, ImageProcessingPostProcess,
+};
 use crate::rendering::gpu::Gpu;
 use crate::rendering::hdr_target::{HDR_FORMAT, HdrTarget};
 
@@ -91,7 +94,7 @@ struct Targets {
     occlusion: wgpu::TextureView,
     history: [wgpu::TextureView; 2],
     glow: Vec<wgpu::TextureView>,
-    output: wgpu::TextureView,
+    output: std::cell::OnceCell<wgpu::TextureView>,
 }
 
 impl Targets {
@@ -104,7 +107,7 @@ impl Targets {
             occlusion: render_target(gpu, "occlusion", part(2), OCCLUSION_FORMAT),
             history: [hdr("history a", size), hdr("history b", size)],
             glow: (1..=GLOW_SIZES).map(|i| hdr("glow", part(1 << i))).collect(),
-            output: hdr("finished scene", size),
+            output: std::cell::OnceCell::new(),
         }
     }
 }
@@ -117,6 +120,8 @@ struct Pipelines {
     shrink: wgpu::RenderPipeline,
     grow: wgpu::RenderPipeline,
     finish: wgpu::RenderPipeline,
+    rgba: wgpu::RenderPipeline,
+    bgra: wgpu::RenderPipeline,
 }
 
 /// The passes and what they remember of the last frame.
@@ -175,6 +180,8 @@ impl SceneFinish {
             shrink: pipeline("shrink_main", HDR_FORMAT, None),
             grow: pipeline("grow_main", HDR_FORMAT, Some(wgpu::BlendState::ALPHA_BLENDING)),
             finish: pipeline("finish_main", HDR_FORMAT, None),
+            rgba: pipeline("display_main", wgpu::TextureFormat::Rgba8Unorm, None),
+            bgra: pipeline("display_main", wgpu::TextureFormat::Bgra8Unorm, None),
         };
         Self {
             settings,
@@ -296,6 +303,50 @@ impl SceneFinish {
     /// The whole scene finished, for image processing to read. Once a frame.
     #[must_use]
     pub fn finish<'a>(&'a self, encoder: &mut wgpu::CommandEncoder, hdr: &'a HdrTarget) -> &'a wgpu::TextureView {
+        self.finish_into(encoder, hdr, None)
+    }
+
+    /// Finish and apply default image processing. For film going straight
+    /// to an 8-bit display, encode in the last pass instead of writing and
+    /// reading a full-size intermediate HDR target.
+    pub fn display(
+        &self,
+        gpu: &Gpu,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr: &HdrTarget,
+        post: &ImageProcessingPostProcess,
+        output: &wgpu::TextureView,
+    ) {
+        let pipeline = match post.output_format {
+            wgpu::TextureFormat::Rgba8Unorm => Some(&self.pipelines.rgba),
+            wgpu::TextureFormat::Bgra8Unorm => Some(&self.pipelines.bgra),
+            _ => None,
+        };
+        if let Some(pipeline) = pipeline
+            && post.from_linear_space()
+            && self.settings.film.is_some()
+            && self.targets_of(hdr).is_some()
+        {
+            self.finish_into(encoder, hdr, Some((pipeline, output)));
+        } else {
+            let scene = self.finish(encoder, hdr);
+            hdr.resolve_through(
+                gpu,
+                encoder,
+                post,
+                &ImageProcessingConfiguration::default(),
+                Some(scene),
+                output,
+            );
+        }
+    }
+
+    fn finish_into<'a>(
+        &'a self,
+        encoder: &mut wgpu::CommandEncoder,
+        hdr: &'a HdrTarget,
+        display: Option<(&wgpu::RenderPipeline, &'a wgpu::TextureView)>,
+    ) -> &'a wgpu::TextureView {
         let settings = self.settings;
         let Some(targets) = self.targets_of(hdr) else {
             return &hdr.color;
@@ -337,8 +388,14 @@ impl SceneFinish {
             } else {
                 &self.blank
             };
-            pass.draw(encoder, &self.pipelines.finish, scene, glow, &targets.output, false);
-            scene = &targets.output;
+            let (pipeline, output) = display.unwrap_or_else(|| {
+                let view = targets.output.get_or_init(|| {
+                    super::post_pass::render_target_on(&self.device, "finished scene", targets.size, HDR_FORMAT)
+                });
+                (&self.pipelines.finish, view)
+            });
+            pass.draw(encoder, pipeline, scene, glow, output, false);
+            scene = output;
         }
         scene
     }
@@ -507,6 +564,62 @@ fn jitter(n: u32) -> Vec2 {
 mod tests {
     use super::*;
     use crate::rendering::camera::Camera;
+
+    #[test]
+    fn direct_display_matches_the_intermediate_film_target() {
+        use crate::rendering::offscreen::{OFFSCREEN_FORMAT, begin_main_pass, render_encoded_to_rgba};
+        let Ok(gpu) = Gpu::headless() else { return };
+        let settings = SceneFinishSettings {
+            temporal: true,
+            sharpness: 0.5,
+            glow: 0.05,
+            dither: 1.,
+            film: Some(Film {
+                exposure: 1.9,
+                contrast: 1.28,
+                saturation: 1.12,
+                dark_saturation: 0.6,
+            }),
+            ..Default::default()
+        };
+        let post = ImageProcessingPostProcess::new(&gpu, OFFSCREEN_FORMAT);
+        let hdr = HdrTarget::new(&gpu, 127, 65);
+        let mut direct = SceneFinish::new(&gpu, settings);
+        let mut reference = SceneFinish::new(&gpu, settings);
+        for r in [0.003, 0.18, 1.0, 5.0] {
+            let draw = |finish: &mut SceneFinish, fused| {
+                let _ = finish.begin(&gpu, hdr.size, Camera::default().projection(1.95), Mat4::IDENTITY);
+                render_encoded_to_rgba(&gpu, hdr.size.0, hdr.size.1, wgpu::Color::BLACK, |encoder, output| {
+                    let clear = wgpu::Color {
+                        r,
+                        g: 0.17,
+                        b: 0.8,
+                        a: 1.,
+                    };
+                    drop(begin_main_pass(encoder, &hdr.color, &hdr.depth, clear));
+                    if fused {
+                        finish.display(&gpu, encoder, &hdr, &post, output);
+                    } else {
+                        let scene = finish.finish(encoder, &hdr);
+                        hdr.resolve_through(
+                            &gpu,
+                            encoder,
+                            &post,
+                            &ImageProcessingConfiguration::default(),
+                            Some(scene),
+                            output,
+                        );
+                    }
+                })
+            };
+            let a = draw(&mut direct, true);
+            let b = draw(&mut reference, false);
+            assert!(direct.targets.as_ref().unwrap().output.get().is_none());
+            assert!(reference.targets.as_ref().unwrap().output.get().is_some());
+            let max = a.iter().zip(&b).map(|(x, y)| x.abs_diff(*y)).max().unwrap();
+            assert!(max <= 1, "largest channel difference {max}");
+        }
+    }
 
     #[test]
     fn finish_reuses_both_history_bindings_and_replaces_the_hdr_views() {
